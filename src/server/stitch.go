@@ -1,0 +1,1832 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/draw"
+	"image/png"
+	"math"
+	"math/cmplx"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ScrollCandidate describes a detected camera pan/scroll cut in the loaded media.
+type ScrollCandidate struct {
+	ID             int     `json:"id"`
+	Start          float64 `json:"start"`
+	End            float64 `json:"end"`
+	Duration       float64 `json:"duration"`
+	Direction      string  `json:"direction"`
+	DirectionLabel string  `json:"directionLabel"`
+	DX             int     `json:"dx"`
+	DY             int     `json:"dy"`
+	EstWidth       int     `json:"estWidth"`
+	EstHeight      int     `json:"estHeight"`
+	KeyframeCount  int     `json:"keyframeCount"`
+	Confidence     float64 `json:"confidence"`
+	Straightness   float64 `json:"straightness"`
+}
+
+// grayFrame holds a single grayscale frame decoded from FFmpeg PGM output.
+type grayFrame struct {
+	W    int
+	H    int
+	Data []uint8
+}
+
+// rgbFrame holds a single RGB24 frame decoded from FFmpeg PPM output.
+type rgbFrame struct {
+	W    int
+	H    int
+	Data []uint8 // RGBRGB... length = W*H*3
+}
+
+func nextPow2(n int) int {
+	p := 1
+	for p < n {
+		p <<= 1
+	}
+	return p
+}
+
+// fft1D computes an in-place radix-2 Cooley-Tukey FFT (or IFFT when invert is true).
+func fft1D(buf []complex128, invert bool) {
+	n := len(buf)
+	if n <= 1 {
+		return
+	}
+	// Bit-reversal permutation
+	for i, j := 1, 0; i < n; i++ {
+		bit := n >> 1
+		for ; j&bit != 0; bit >>= 1 {
+			j ^= bit
+		}
+		j ^= bit
+		if i < j {
+			buf[i], buf[j] = buf[j], buf[i]
+		}
+	}
+	sign := -2.0 * math.Pi
+	if invert {
+		sign = 2.0 * math.Pi
+	}
+	for size := 2; size <= n; size <<= 1 {
+		half := size >> 1
+		ang := sign / float64(size)
+		wStepSin, wStepCos := math.Sincos(ang)
+		wStep := complex(wStepCos, wStepSin)
+		for start := 0; start < n; start += size {
+			w := complex(1, 0)
+			for k := 0; k < half; k++ {
+				u := buf[start+k]
+				v := buf[start+k+half] * w
+				buf[start+k] = u + v
+				buf[start+k+half] = u - v
+				w *= wStep
+			}
+		}
+	}
+	if invert {
+		invN := 1.0 / float64(n)
+		for i := range buf {
+			buf[i] *= complex(invN, 0)
+		}
+	}
+}
+
+// fft2D computes an in-place 2D radix-2 FFT on row-major data of shape w x h.
+// colScratch must have length >= h to avoid repeated allocations.
+func fft2D(data []complex128, w, h int, invert bool, colScratch []complex128) {
+	for y := 0; y < h; y++ {
+		rowOff := y * w
+		fft1D(data[rowOff:rowOff+w], invert)
+	}
+	for x := 0; x < w; x++ {
+		for y := 0; y < h; y++ {
+			colScratch[y] = data[y*w+x]
+		}
+		fft1D(colScratch[:h], invert)
+		for y := 0; y < h; y++ {
+			data[y*w+x] = colScratch[y]
+		}
+	}
+}
+
+// cornerLogoFactor returns a spatial weight multiplier in [0.12, 1.0] (detect) or [0.001, 1.0] (blend)
+// that attenuates the four corner regions where broadcast station watermarks typically sit.
+func cornerLogoFactor(x, y, w, h int, minCornerW float64) float64 {
+	lx := int(math.Round(float64(w) * 0.18))
+	ly := int(math.Round(float64(h) * 0.13))
+	if lx < 8 || ly < 6 {
+		return 1.0
+	}
+	// Distance inside the corner box from its inner boundary (<= 0 means outside box).
+	distX := 0
+	if x < lx {
+		distX = lx - x
+	} else if x >= w-lx {
+		distX = x - (w - lx) + 1
+	}
+	distY := 0
+	if y < ly {
+		distY = ly - y
+	} else if y >= h-ly {
+		distY = y - (h - ly) + 1
+	}
+	if distX <= 0 || distY <= 0 {
+		return 1.0
+	}
+	ramp := minInt(distX, distY)
+	rampMax := maxInt(4, minInt(lx, ly)/3)
+	if ramp >= rampMax {
+		return minCornerW
+	}
+	t := float64(ramp) / float64(rampMax)
+	return 1.0 - t*(1.0-minCornerW)
+}
+
+func prepareFFTWindowedGray(frame grayFrame, fftW, fftH int, suppressLogos bool, colScratch []complex128) []complex128 {
+	w, h := frame.W, frame.H
+	buf := make([]complex128, fftW*fftH)
+	var sum float64
+	for _, px := range frame.Data {
+		sum += float64(px)
+	}
+	mean := sum / float64(maxInt(1, w*h))
+
+	hannX := make([]float64, w)
+	for x := 0; x < w; x++ {
+		if w > 1 {
+			hannX[x] = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(x)/float64(w-1)))
+		} else {
+			hannX[x] = 1.0
+		}
+	}
+	for y := 0; y < h; y++ {
+		hy := 1.0
+		if h > 1 {
+			hy = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(y)/float64(h-1)))
+		}
+		srcOff := y * w
+		dstOff := y * fftW
+		for x := 0; x < w; x++ {
+			wt := hannX[x] * hy
+			if suppressLogos {
+				wt *= cornerLogoFactor(x, y, w, h, 0.12)
+			}
+			val := (float64(frame.Data[srcOff+x]) - mean) * wt
+			buf[dstOff+x] = complex(val, 0)
+		}
+	}
+	fft2D(buf, fftW, fftH, false, colScratch)
+	return buf
+}
+
+func interiorPixelMAD(a, b grayFrame) float64 {
+	w, h := a.W, a.H
+	if w != b.W || h != b.H || len(a.Data) == 0 {
+		return 255.0
+	}
+	x0 := maxInt(2, w*6/100)
+	x1 := w - x0
+	y0 := maxInt(2, h*6/100)
+	y1 := h - y0
+	lx := w * 18 / 100
+	ly := h * 13 / 100
+	var diffSum float64
+	var cnt int
+	for y := y0; y < y1; y++ {
+		row := y * w
+		inCornerY := y < ly || y >= h-ly
+		for x := x0; x < x1; x++ {
+			if inCornerY && (x < lx || x >= w-lx) {
+				continue
+			}
+			d := int(a.Data[row+x]) - int(b.Data[row+x])
+			if d < 0 {
+				d = -d
+			}
+			diffSum += float64(d)
+			cnt++
+		}
+	}
+	if cnt == 0 {
+		return 0
+	}
+	return diffSum / float64(cnt)
+}
+
+type shiftEval struct {
+	mad          float64
+	quadMAD      [4]float64
+	quadCount    [4]int
+	quadTextured [4]bool
+	overlapFrac  float64
+}
+
+// evaluateShiftMAD measures interior overlap L1 error when shifting curr by (-dx, -dy) onto prev,
+// i.e. comparing prev[x, y] with curr[x + dx, y + dy].
+func evaluateShiftMAD(prev, curr grayFrame, dx, dy int, suppressLogos bool) shiftEval {
+	w, h := prev.W, prev.H
+	res := shiftEval{mad: 255.0}
+	mrgX := maxInt(2, w*5/100)
+	mrgY := maxInt(2, h*5/100)
+
+	xStart := maxInt(mrgX, mrgX-dx)
+	xEnd := minInt(w-mrgX, w-mrgX-dx)
+	yStart := maxInt(mrgY, mrgY-dy)
+	yEnd := minInt(h-mrgY, h-mrgY-dy)
+	if xEnd-xStart < w*35/100 || yEnd-yStart < h*35/100 {
+		return res
+	}
+	res.overlapFrac = float64((xEnd-xStart)*(yEnd-yStart)) / float64(w*h)
+
+	lx := w * 18 / 100
+	ly := h * 13 / 100
+	midX := (xStart + xEnd) / 2
+	midY := (yStart + yEnd) / 2
+
+	var totalDiff float64
+	var totalCnt int
+	var qDiff [4]float64
+	var qGrad [4]float64
+
+	for y := yStart; y < yEnd; y++ {
+		cy := y + dy
+		inCornerPrevY := suppressLogos && (y < ly || y >= h-ly)
+		inCornerCurrY := suppressLogos && (cy < ly || cy >= h-ly)
+		pRow := y * w
+		cRow := cy * w
+		qTop := 0
+		if y >= midY {
+			qTop = 2
+		}
+		for x := xStart; x < xEnd; x++ {
+			cx := x + dx
+			if inCornerPrevY && (x < lx || x >= w-lx) {
+				continue
+			}
+			if inCornerCurrY && (cx < lx || cx >= w-lx) {
+				continue
+			}
+			pv := int(prev.Data[pRow+x])
+			cv := int(curr.Data[cRow+cx])
+			d := pv - cv
+			if d < 0 {
+				d = -d
+			}
+			totalDiff += float64(d)
+			totalCnt++
+
+			qi := qTop
+			if x >= midX {
+				qi++
+			}
+			qDiff[qi] += float64(d)
+			res.quadCount[qi]++
+			if x+1 < xEnd {
+				gx := int(prev.Data[pRow+x+1]) - pv
+				if gx < 0 {
+					gx = -gx
+				}
+				qGrad[qi] += float64(gx)
+			}
+		}
+	}
+	if totalCnt == 0 {
+		return res
+	}
+	res.mad = totalDiff / float64(totalCnt)
+	for q := 0; q < 4; q++ {
+		if res.quadCount[q] > 0 {
+			res.quadMAD[q] = qDiff[q] / float64(res.quadCount[q])
+			res.quadTextured[q] = (qGrad[q] / float64(res.quadCount[q])) >= 1.6
+		} else {
+			res.quadMAD[q] = 255.0
+		}
+	}
+	return res
+}
+
+func sampleBilinearGray(img grayFrame, fx, fy float64) float64 {
+	x0 := int(math.Floor(fx))
+	y0 := int(math.Floor(fy))
+	tx := fx - float64(x0)
+	ty := fy - float64(y0)
+	w, h := img.W, img.H
+	if x0 < 0 || y0 < 0 || x0+1 >= w || y0+1 >= h {
+		return 0
+	}
+	off := y0*w + x0
+	v00 := float64(img.Data[off])
+	v10 := float64(img.Data[off+1])
+	v01 := float64(img.Data[off+w])
+	v11 := float64(img.Data[off+w+1])
+	return (v00*(1-tx)+v10*tx)*(1-ty) + (v01*(1-tx)+v11*tx)*ty
+}
+
+func refineShiftSubpixel(prev, curr grayFrame, initDX, initDY int, suppressLogos bool) (float64, float64, float64) {
+	w, h := prev.W, prev.H
+	mrgX := maxInt(4, w*6/100)
+	mrgY := maxInt(4, h*6/100)
+	lx := w * 18 / 100
+	ly := h * 13 / 100
+
+	bestDX := float64(initDX)
+	bestDY := float64(initDY)
+	bestMAD := 1e9
+
+	evalSub := func(sdx, sdy float64) float64 {
+		x0 := maxInt(mrgX, mrgX-int(math.Floor(sdx)))
+		x1 := minInt(w-mrgX, w-mrgX-int(math.Ceil(sdx)))
+		y0 := maxInt(mrgY, mrgY-int(math.Floor(sdy)))
+		y1 := minInt(h-mrgY, h-mrgY-int(math.Ceil(sdy)))
+		if x1-x0 < w*35/100 || y1-y0 < h*35/100 {
+			return 1e9
+		}
+		var sum float64
+		var cnt int
+		for y := y0; y < y1; y += 2 {
+			fy := float64(y) + sdy
+			cy := int(math.Round(fy))
+			inCornerPrevY := suppressLogos && (y < ly || y >= h-ly)
+			inCornerCurrY := suppressLogos && (cy < ly || cy >= h-ly)
+			pRow := y * w
+			for x := x0; x < x1; x += 2 {
+				fx := float64(x) + sdx
+				cx := int(math.Round(fx))
+				if inCornerPrevY && (x < lx || x >= w-lx) {
+					continue
+				}
+				if inCornerCurrY && (cx < lx || cx >= w-lx) {
+					continue
+				}
+				d := math.Abs(float64(prev.Data[pRow+x]) - sampleBilinearGray(curr, fx, fy))
+				sum += d
+				cnt++
+			}
+		}
+		if cnt == 0 {
+			return 1e9
+		}
+		return sum / float64(cnt)
+	}
+
+	// Stage 1: +-1.0 px at 0.5 px step, then +-0.5 px at 0.25 px step
+	for _, step := range []float64{0.5, 0.25} {
+		centerX, centerY := bestDX, bestDY
+		for oy := -2; oy <= 2; oy++ {
+			for ox := -2; ox <= 2; ox++ {
+				candX := centerX + float64(ox)*step
+				candY := centerY + float64(oy)*step
+				m := evalSub(candX, candY)
+				if m < bestMAD {
+					bestMAD = m
+					bestDX = candX
+					bestDY = candY
+				}
+			}
+		}
+	}
+	return bestDX, bestDY, bestMAD
+}
+
+// estimateShiftPhaseCorr estimates the frame-to-frame shift (dx, dy) such that
+// prev[x, y] aligns with curr[x + dx, y + dy].
+// Consequently, curr's world canvas origin shifts by (-dx, -dy) relative to prev.
+func estimateShiftPhaseCorr(
+	prev, curr grayFrame,
+	prevFFT, currFFT []complex128,
+	fftW, fftH int,
+	suppressLogos bool,
+	hintDX, hintDY int,
+	hasHint bool,
+	colScratch []complex128,
+) (dx float64, dy float64, mad float64, rigid bool) {
+	w, h := prev.W, prev.H
+	rawZeroMAD := interiorPixelMAD(prev, curr)
+	if rawZeroMAD < 0.75 {
+		return 0, 0, rawZeroMAD, true
+	}
+
+	// Normalized cross-power spectrum: C = F_curr * conj(F_prev) / |...|
+	// Shift property: curr(x) = prev(x - s) => F_curr = F_prev * e^{-i 2pi k s / N}
+	// Peak of IFFT(C) lands at wrapped index (s_x, s_y), where curr(x,y) = prev(x-s_x, y-s_y),
+	// i.e. prev(x,y) == curr(x+s_x, y+s_y). Wait: test directly!
+	// If mountain at x=100 in prev moves to x=90 in curr (camera pans right),
+	// curr(90) = prev(100) => curr(x) = prev(x - (-10)) => s_x = -10 => peak at -10 => prev(100) == curr(100 + (-10)) = curr(90)! Exact!
+	surf := make([]complex128, fftW*fftH)
+	for i := range surf {
+		prod := currFFT[i] * cmplx.Conj(prevFFT[i])
+		mag := cmplx.Abs(prod)
+		if mag > 1e-12 {
+			surf[i] = prod / complex(mag, 0)
+		}
+	}
+	fft2D(surf, fftW, fftH, true, colScratch)
+
+	maxDX := w * 45 / 100
+	maxDY := h * 45 / 100
+
+	type peakCand struct {
+		dx, dy int
+		score  float64
+	}
+	var allPeaks []peakCand
+	for py := -maxDY; py <= maxDY; py++ {
+		wy := py
+		if wy < 0 {
+			wy += fftH
+		}
+		rowOff := wy * fftW
+		for px := -maxDX; px <= maxDX; px++ {
+			wx := px
+			if wx < 0 {
+				wx += fftW
+			}
+			val := real(surf[rowOff+wx])
+			if val > 0 {
+				allPeaks = append(allPeaks, peakCand{dx: px, dy: py, score: val})
+			}
+		}
+	}
+	sort.Slice(allPeaks, func(i, j int) bool {
+		return allPeaks[i].score > allPeaks[j].score
+	})
+
+	var candidates [][2]int
+	addCand := func(cx, cy int) {
+		if cx < -maxDX || cx > maxDX || cy < -maxDY || cy > maxDY {
+			return
+		}
+		for _, ex := range candidates {
+			if ex[0] == cx && ex[1] == cy {
+				return
+			}
+		}
+		candidates = append(candidates, [2]int{cx, cy})
+	}
+	addCand(0, 0)
+	if hasHint && (hintDX != 0 || hintDY != 0) {
+		addCand(hintDX, hintDY)
+	}
+	pickedPeaks := 0
+	for _, p := range allPeaks {
+		if pickedPeaks >= 4 {
+			break
+		}
+		tooClose := false
+		for _, ex := range candidates[1:] {
+			if absInt(p.dx-ex[0]) <= 3 && absInt(p.dy-ex[1]) <= 3 {
+				tooClose = true
+				break
+			}
+		}
+		if tooClose {
+			continue
+		}
+		addCand(p.dx, p.dy)
+		pickedPeaks++
+	}
+
+	zeroEval := evaluateShiftMAD(prev, curr, 0, 0, suppressLogos)
+	bestDX, bestDY := 0, 0
+	bestEval := zeroEval
+	foundShift := false
+
+	for _, c := range candidates {
+		cx, cy := c[0], c[1]
+		if cx == 0 && cy == 0 {
+			continue
+		}
+		ev := evaluateShiftMAD(prev, curr, cx, cy, suppressLogos)
+		// Must substantially outperform stationary zero-shift and stay sharp globally
+		if ev.mad >= 16.0 || ev.mad >= 0.72*zeroEval.mad {
+			continue
+		}
+		// 4-quadrant rigidity test (rejects zoom, cut, or partial foreground object)
+		contradict := 0
+		improvedTextured := 0
+		validQuads := 0
+		for q := 0; q < 4; q++ {
+			if ev.quadCount[q] < 40 {
+				continue
+			}
+			validQuads++
+			if ev.quadMAD[q] > 18.0 || (ev.quadTextured[q] && ev.quadMAD[q] > zeroEval.quadMAD[q]*1.15+1.5) {
+				contradict++
+			}
+			if ev.quadTextured[q] && ev.quadMAD[q] < 14.0 && ev.quadMAD[q] < 0.78*zeroEval.quadMAD[q] {
+				improvedTextured++
+			}
+		}
+		if validQuads < 3 || contradict > 0 || improvedTextured < 2 {
+			// Fallback check: if at least 3 of 4 quads improved significantly and no quad is huge
+			if !(validQuads == 4 && contradict <= 1 && improvedTextured >= 3 && ev.mad < 11.0) {
+				continue
+			}
+		}
+		if !foundShift || ev.mad < bestEval.mad {
+			foundShift = true
+			bestDX = cx
+			bestDY = cy
+			bestEval = ev
+		}
+	}
+
+	if !foundShift {
+		// Stationary scene?
+		if zeroEval.mad < 15.0 {
+			return 0, 0, zeroEval.mad, true
+		}
+		// Scene cut / unaligned change
+		return 0, 0, zeroEval.mad, false
+	}
+
+	sdx, sdy, subMAD := refineShiftSubpixel(prev, curr, bestDX, bestDY, suppressLogos)
+	if subMAD > bestEval.mad+1.0 {
+		return float64(bestDX), float64(bestDY), bestEval.mad, true
+	}
+	return sdx, sdy, subMAD, true
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func parseNetpbmHeader(data []byte, pos int, expectedMagic string) (w, h, dataStart, nextPos int, ok bool) {
+	n := len(data)
+	for pos < n && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') {
+		pos++
+	}
+	if pos+2 > n || string(data[pos:pos+2]) != expectedMagic {
+		return 0, 0, 0, n, false
+	}
+	pos += 2
+
+	readInt := func() (int, bool) {
+		for pos < n {
+			c := data[pos]
+			if c == '#' {
+				for pos < n && data[pos] != '\n' {
+					pos++
+				}
+				continue
+			}
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				pos++
+				continue
+			}
+			break
+		}
+		start := pos
+		for pos < n && data[pos] >= '0' && data[pos] <= '9' {
+			pos++
+		}
+		if pos == start {
+			return 0, false
+		}
+		v, err := strconv.Atoi(string(data[start:pos]))
+		return v, err == nil
+	}
+
+	var maxv int
+	if w, ok = readInt(); !ok || w <= 0 {
+		return 0, 0, 0, n, false
+	}
+	if h, ok = readInt(); !ok || h <= 0 {
+		return 0, 0, 0, n, false
+	}
+	if maxv, ok = readInt(); !ok || maxv <= 0 || maxv > 255 {
+		return 0, 0, 0, n, false
+	}
+	if pos >= n {
+		return 0, 0, 0, n, false
+	}
+	// Single whitespace byte precedes raster data in Netpbm
+	pos++
+	bpp := 1
+	if expectedMagic == "P6" {
+		bpp = 3
+	}
+	byteLen := w * h * bpp
+	if pos+byteLen > n {
+		return 0, 0, 0, n, false
+	}
+	return w, h, pos, pos + byteLen, true
+}
+
+func parsePGMStream(raw []byte) []grayFrame {
+	var frames []grayFrame
+	pos := 0
+	for pos < len(raw) {
+		w, h, start, next, ok := parseNetpbmHeader(raw, pos, "P5")
+		if !ok {
+			break
+		}
+		buf := make([]uint8, w*h)
+		copy(buf, raw[start:next])
+		frames = append(frames, grayFrame{W: w, H: h, Data: buf})
+		pos = next
+	}
+	return frames
+}
+
+func parsePPMStream(raw []byte) []rgbFrame {
+	var frames []rgbFrame
+	pos := 0
+	for pos < len(raw) {
+		w, h, start, next, ok := parseNetpbmHeader(raw, pos, "P6")
+		if !ok {
+			break
+		}
+		buf := make([]uint8, w*h*3)
+		copy(buf, raw[start:next])
+		frames = append(frames, rgbFrame{W: w, H: h, Data: buf})
+		pos = next
+	}
+	return frames
+}
+
+func extractGrayFramesPGM(
+	probe MediaProbe,
+	startSec, endSec float64,
+	targetW, targetH int,
+	sampleFPS float64,
+	deintMode string,
+	cropBox *CropBox,
+) ([]grayFrame, error) {
+	vSpec := ffmpegStreamSpec(probe, "video")
+	dur := math.Max(0.05, probe.Duration)
+	if startSec < 0 {
+		startSec = 0
+	}
+	if endSec <= 0 || endSec > dur {
+		endSec = dur
+	}
+	segDur := math.Max(0.05, endSec-startSec)
+	preSS := 0.0
+	relSS := startSec
+	if startSec > 2.5 {
+		preSS = startSec - 2.0
+		relSS = 2.0
+	}
+
+	deintFilter := BuildFFmpegDeintFilter(deintMode)
+	var parts []string
+	if deintFilter != "" {
+		parts = append(parts, deintFilter)
+	}
+	parts = append(parts,
+		fmt.Sprintf("trim=start=%.3f:duration=%.3f", relSS, segDur+0.02),
+		"setpts=PTS-STARTPTS",
+		fmt.Sprintf("fps=%.4f", sampleFPS),
+	)
+	if cropBox != nil {
+		parts = append(parts,
+			fmt.Sprintf("scale=w=%d:h=%d:flags=bilinear:in_color_matrix=bt709:in_range=tv:out_range=pc", probe.DisplayWidth, probe.DisplayHeight),
+			fmt.Sprintf("crop=%d:%d:%d:%d", cropBox.W, cropBox.H, cropBox.X, cropBox.Y),
+			fmt.Sprintf("scale=w=%d:h=%d:flags=bilinear", targetW, targetH),
+		)
+	} else {
+		parts = append(parts,
+			fmt.Sprintf("scale=w=%d:h=%d:flags=bilinear:in_color_matrix=bt709:in_range=tv:out_range=pc", targetW, targetH),
+		)
+	}
+	parts = append(parts, "format=gray")
+
+	args := []string{
+		"-analyzeduration", "8000000", "-probesize", "10000000",
+		"-ss", fmt.Sprintf("%.3f", preSS),
+		"-i", probe.Path,
+		"-map", vSpec,
+		"-vf", strings.Join(parts, ","),
+		"-an", "-sn",
+		"-f", "image2pipe", "-vcodec", "pgm", "-",
+	}
+	raw, err := runFFmpegPipe(args...)
+	if err != nil {
+		return nil, err
+	}
+	frames := parsePGMStream(raw)
+	if len(frames) == 0 {
+		return nil, fmt.Errorf("スクロール解析用フレームを取得できませんでした")
+	}
+	return frames, nil
+}
+
+func classifyScrollDirection(dx, dy float64) (string, string) {
+	ax := math.Abs(dx)
+	ay := math.Abs(dy)
+	// dx, dy here are canvas coordinates:
+	// +dx means camera panned right (canvas grew right)
+	// +dy means camera panned down (canvas grew down)
+	if ax >= 0.35*ay && ay >= 0.35*ax {
+		return "diagonal", "斜めスクロール ↗"
+	}
+	if ay >= ax {
+		if dy >= 0 {
+			return "down", "下スクロール ↓"
+		}
+		return "up", "上スクロール ↑"
+	}
+	if dx >= 0 {
+		return "right", "右スクロール →"
+	}
+	return "left", "左スクロール ←"
+}
+
+// DetectScrollScenes scans [startSec, endSec] (or full clip if endSec <= startSec)
+// and detects rigid camera pan/scroll cuts suitable for panorama stitching.
+func DetectScrollScenes(probe MediaProbe, startSec, endSec float64, suppressLogos bool) ([]ScrollCandidate, error) {
+	dur := math.Max(0.05, probe.Duration)
+	noExplicitRange := endSec <= startSec
+	if startSec < 0 {
+		startSec = 0
+	}
+	if noExplicitRange || endSec > dur {
+		endSec = dur
+	}
+	// Protect memory and latency on long (up to 30-min) TS captures:
+	// default to trailing 120s when full clip >120s, and cap any scan window at 300s.
+	if noExplicitRange && endSec-startSec > 120.0 {
+		startSec = math.Max(0, endSec-120.0)
+	}
+	if endSec-startSec > 300.0 {
+		endSec = math.Min(dur, startSec+300.0)
+	}
+	if endSec-startSec < 0.45 {
+		return []ScrollCandidate{}, nil
+	}
+
+	dispW := maxInt(64, probe.DisplayWidth)
+	dispH := maxInt(64, probe.DisplayHeight)
+	detW := 320
+	detH := maxInt(90, int(math.Round(float64(detW)*float64(dispH)/float64(dispW))))
+	if detH%2 == 1 {
+		detH++
+	}
+	sampleFPS := 6.0
+	frames, err := extractGrayFramesPGM(probe, startSec, endSec, detW, detH, sampleFPS, "bwdif30", nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(frames) < 4 {
+		return []ScrollCandidate{}, nil
+	}
+
+	fftW := nextPow2(detW)
+	fftH := nextPow2(detH)
+	colScratch := make([]complex128, maxInt(fftW, fftH))
+
+	type stepMotion struct {
+		rigid   bool
+		isDup   bool
+		hasMove bool
+		// Canvas delta (curr origin minus prev origin): (-shiftX, -shiftY)
+		cdx, cdy float64
+		mad      float64
+	}
+
+	n := len(frames)
+	steps := make([]stepMotion, n)
+	prevFFT := prepareFFTWindowedGray(frames[0], fftW, fftH, suppressLogos, colScratch)
+	var hintShiftX, hintShiftY int
+	hasHint := false
+
+	for i := 1; i < n; i++ {
+		currFFT := prepareFFTWindowedGray(frames[i], fftW, fftH, suppressLogos, colScratch)
+		sdx, sdy, mad, rigid := estimateShiftPhaseCorr(
+			frames[i-1], frames[i], prevFFT, currFFT, fftW, fftH,
+			suppressLogos, hintShiftX, hintShiftY, hasHint, colScratch,
+		)
+		prevFFT = currFFT
+
+		moveDist := math.Hypot(sdx, sdy)
+		if !rigid {
+			steps[i] = stepMotion{rigid: false, mad: mad}
+			hasHint = false
+			continue
+		}
+		if moveDist < 1.3 {
+			steps[i] = stepMotion{rigid: true, isDup: true, mad: mad}
+			continue
+		}
+		steps[i] = stepMotion{
+			rigid:   true,
+			hasMove: true,
+			cdx:     -sdx,
+			cdy:     -sdy,
+			mad:     mad,
+		}
+		hintShiftX = int(math.Round(sdx))
+		hintShiftY = int(math.Round(sdy))
+		hasHint = true
+	}
+
+	scaleX := float64(dispW) / float64(detW)
+	scaleY := float64(dispH) / float64(detH)
+	minTravelDisp := math.Max(140.0, 0.12*float64(minInt(dispW, dispH)))
+
+	type activeSeg struct {
+		firstFrame int
+		lastMove   int
+		moveSteps  int
+		holdRun    int
+		sumCDX     float64
+		sumCDY     float64
+		pathLen    float64
+		madSum     float64
+		madCount   int
+		lastDirX   float64
+		lastDirY   float64
+	}
+
+	var candidates []ScrollCandidate
+	var cur *activeSeg
+
+	flushSeg := func() {
+		if cur == nil {
+			return
+		}
+		defer func() { cur = nil }()
+		if cur.moveSteps < 3 {
+			return
+		}
+		tStart := startSec + float64(cur.firstFrame)/sampleFPS
+		tEnd := startSec + (float64(cur.lastMove)+0.9)/sampleFPS
+		// Align nicely without clipping edges
+		tStart = math.Max(startSec, math.Floor(tStart*100.0)/100.0)
+		tEnd = math.Min(endSec, math.Ceil(tEnd*100.0)/100.0)
+		segDur := tEnd - tStart
+		if segDur < 0.45 {
+			return
+		}
+
+		netLen := math.Hypot(cur.sumCDX, cur.sumCDY)
+		straightness := 0.0
+		if cur.pathLen > 0 {
+			straightness = netLen / cur.pathLen
+		}
+		if straightness < 0.78 {
+			return
+		}
+
+		dispDX := cur.sumCDX * scaleX
+		dispDY := cur.sumCDY * scaleY
+		dispTravel := math.Hypot(dispDX, dispDY)
+		if dispTravel < minTravelDisp {
+			return
+		}
+
+		dir, dirLabel := classifyScrollDirection(dispDX, dispDY)
+		estW := dispW + int(math.Round(math.Abs(dispDX)))
+		estH := dispH + int(math.Round(math.Abs(dispDY)))
+		if estW%2 == 1 {
+			estW++
+		}
+		if estH%2 == 1 {
+			estH++
+		}
+		avgMAD := cur.madSum / float64(maxInt(1, cur.madCount))
+		conf := math.Min(0.99, math.Max(0.4, straightness*(1.0-avgMAD/32.0)))
+		stepPx := math.Max(1.0, 0.14*float64(minInt(dispW, dispH)))
+		estKF := maxInt(2, minInt(48, int(math.Ceil(dispTravel/stepPx))+1))
+
+		candidates = append(candidates, ScrollCandidate{
+			ID:             len(candidates) + 1,
+			Start:          math.Round(tStart*1000) / 1000,
+			End:            math.Round(tEnd*1000) / 1000,
+			Duration:       math.Round(segDur*1000) / 1000,
+			Direction:      dir,
+			DirectionLabel: dirLabel,
+			DX:             int(math.Round(dispDX)),
+			DY:             int(math.Round(dispDY)),
+			EstWidth:       estW,
+			EstHeight:      estH,
+			KeyframeCount:  estKF,
+			Confidence:     math.Round(conf*100) / 100,
+			Straightness:   math.Round(straightness*100) / 100,
+		})
+	}
+
+	const maxHoldSteps = 3 // tolerate up to ~0.5s duplicate frame holds inside anime pans
+	for i := 1; i < n; i++ {
+		st := steps[i]
+		if !st.rigid {
+			flushSeg()
+			continue
+		}
+		if st.isDup {
+			if cur != nil {
+				cur.holdRun++
+				if cur.holdRun > maxHoldSteps {
+					flushSeg()
+				}
+			}
+			continue
+		}
+		// st.hasMove == true
+		stepLen := math.Hypot(st.cdx, st.cdy)
+		dirX := st.cdx / stepLen
+		dirY := st.cdy / stepLen
+
+		if cur == nil {
+			cur = &activeSeg{
+				firstFrame: i - 1,
+				lastMove:   i,
+				moveSteps:  1,
+				sumCDX:     st.cdx,
+				sumCDY:     st.cdy,
+				pathLen:    stepLen,
+				madSum:     st.mad,
+				madCount:   1,
+				lastDirX:   dirX,
+				lastDirY:   dirY,
+			}
+			continue
+		}
+
+		// Check directional consistency against overall segment direction
+		netLen := math.Hypot(cur.sumCDX, cur.sumCDY)
+		netDirX, netDirY := cur.sumCDX/math.Max(1e-6, netLen), cur.sumCDY/math.Max(1e-6, netLen)
+		dotNet := dirX*netDirX + dirY*netDirY
+		dotPrev := dirX*cur.lastDirX + dirY*cur.lastDirY
+		if dotNet < 0.50 || dotPrev < 0.45 {
+			// Direction changed abruptly -> finalize old pan and start new pan from i-1
+			flushSeg()
+			cur = &activeSeg{
+				firstFrame: i - 1,
+				lastMove:   i,
+				moveSteps:  1,
+				sumCDX:     st.cdx,
+				sumCDY:     st.cdy,
+				pathLen:    stepLen,
+				madSum:     st.mad,
+				madCount:   1,
+				lastDirX:   dirX,
+				lastDirY:   dirY,
+			}
+			continue
+		}
+
+		cur.holdRun = 0
+		cur.lastMove = i
+		cur.moveSteps++
+		cur.sumCDX += st.cdx
+		cur.sumCDY += st.cdy
+		cur.pathLen += stepLen
+		cur.madSum += st.mad
+		cur.madCount++
+		cur.lastDirX = dirX
+		cur.lastDirY = dirY
+	}
+	flushSeg()
+
+	if candidates == nil {
+		candidates = []ScrollCandidate{}
+	}
+	return candidates, nil
+}
+
+func extractFullResKeyframesPPM(
+	probe MediaProbe,
+	startSec, endSec float64,
+	sampleFPS float64,
+	deintMode string,
+	keyIndices []int,
+	cropBox *CropBox,
+	burnSubtitles bool,
+	preset string,
+) ([]rgbFrame, error) {
+	vSpec := ffmpegStreamSpec(probe, "video")
+	sSpec := ""
+	if burnSubtitles && probe.SubtitleStreamIndex != nil {
+		sSpec = ffmpegStreamSpec(probe, "subtitle")
+	}
+
+	dur := math.Max(0.05, probe.Duration)
+	if startSec < 0 {
+		startSec = 0
+	}
+	if endSec <= startSec || endSec > dur {
+		endSec = dur
+	}
+	segDur := math.Max(0.05, endSec-startSec)
+	preSS := 0.0
+	relSS := startSec
+	if startSec > 2.5 {
+		preSS = startSec - 2.0
+		relSS = 2.0
+	}
+
+	deintFilter := BuildFFmpegDeintFilter(deintMode)
+	var eqParts []string
+	for _, idx := range keyIndices {
+		eqParts = append(eqParts, fmt.Sprintf("eq(n\\,%d)", idx))
+	}
+	selectExpr := fmt.Sprintf("select='%s'", strings.Join(eqParts, "+"))
+
+	trimOps := []string{
+		fmt.Sprintf("trim=start=%.3f:duration=%.3f", relSS, segDur+0.02),
+		"setpts=PTS-STARTPTS",
+		fmt.Sprintf("fps=%.4f", sampleFPS),
+		selectExpr,
+	}
+	var tailOps []string
+	if preset != "pure" {
+		tailOps = append(tailOps, "deblock=filter=weak:block=8")
+	}
+	scaleExpr := fmt.Sprintf("scale=w=%d:h=%d:flags=lanczos+accurate_rnd+full_chroma_int:in_color_matrix=bt709:in_range=tv:out_range=pc", probe.DisplayWidth, probe.DisplayHeight)
+
+	args := []string{
+		"-analyzeduration", "8000000", "-probesize", "10000000",
+		"-ss", fmt.Sprintf("%.3f", preSS),
+		"-i", probe.Path,
+	}
+
+	if sSpec != "" {
+		var preOverlay []string
+		if deintFilter != "" {
+			preOverlay = append(preOverlay, deintFilter)
+		}
+		preOverlay = append(preOverlay, scaleExpr)
+		postOverlay := append([]string{}, trimOps...)
+		postOverlay = append(postOverlay, tailOps...)
+		if cropBox != nil {
+			postOverlay = append(postOverlay, fmt.Sprintf("crop=%d:%d:%d:%d", cropBox.W, cropBox.H, cropBox.X, cropBox.Y))
+		}
+		postOverlay = append(postOverlay, "format=rgb24")
+		subTarget := fmt.Sprintf("scale=w=%d:h=%d", probe.DisplayWidth, probe.DisplayHeight)
+		fcParts := []string{
+			fmt.Sprintf("[%s]%s[vd]", vSpec, strings.Join(preOverlay, ",")),
+			fmt.Sprintf("[%s]%s[sub]", sSpec, subTarget),
+			fmt.Sprintf("[vd][sub]overlay=shortest=0:eof_action=pass,%s[vout]", strings.Join(postOverlay, ",")),
+		}
+		args = append(args, "-filter_complex", strings.Join(fcParts, ";"), "-map", "[vout]")
+	} else {
+		var parts []string
+		if deintFilter != "" {
+			parts = append(parts, deintFilter)
+		}
+		parts = append(parts, trimOps...)
+		parts = append(parts, tailOps...)
+		parts = append(parts, scaleExpr)
+		if cropBox != nil {
+			parts = append(parts, fmt.Sprintf("crop=%d:%d:%d:%d", cropBox.W, cropBox.H, cropBox.X, cropBox.Y))
+		}
+		parts = append(parts, "format=rgb24")
+		args = append(args, "-map", vSpec, "-vf", strings.Join(parts, ","))
+	}
+
+	args = append(args,
+		"-vsync", "vfr",
+		"-an", "-sn",
+		"-f", "image2pipe", "-vcodec", "ppm", "-",
+	)
+
+	raw, err := runFFmpegPipe(args...)
+	if err != nil {
+		return nil, err
+	}
+	frames := parsePPMStream(raw)
+	if len(frames) < 2 {
+		return nil, fmt.Errorf("結合に必要なフル解像度キーフレームが不足しています (%dフレーム)", len(frames))
+	}
+	return frames, nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func rgbToDownsampledGray(f rgbFrame, step int) grayFrame {
+	gw := f.W / step
+	gh := f.H / step
+	out := make([]uint8, gw*gh)
+	for gy := 0; gy < gh; gy++ {
+		sy := gy * step
+		sRow := sy * f.W * 3
+		dRow := gy * gw
+		for gx := 0; gx < gw; gx++ {
+			off := sRow + gx*step*3
+			y := (77*int(f.Data[off]) + 150*int(f.Data[off+1]) + 29*int(f.Data[off+2])) >> 8
+			out[dRow+gx] = uint8(y)
+		}
+	}
+	return grayFrame{W: gw, H: gh, Data: out}
+}
+
+// refinePairOffset searches around predicted world displacement (predRelX, predRelY),
+// where curr's world origin relative to prev is (relX, relY), so prev[x, y] aligns with curr[x - relX, y - relY].
+func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRelX, predRelY int, suppressLogos bool) (int, int) {
+	w, h := prev.W, prev.H
+	// Stage 1: Half-res +-10 full-res px => +-5 half-res px
+	hw, hh := prevHalf.W, prevHalf.H
+	initHalfX := int(math.Round(float64(predRelX) / 2.0))
+	initHalfY := int(math.Round(float64(predRelY) / 2.0))
+	bestHalfX := initHalfX
+	bestHalfY := initHalfY
+	bestHalfMAD := 1e9
+	halfRange := 5
+	for oy := -halfRange; oy <= halfRange; oy++ {
+		for ox := -halfRange; ox <= halfRange; ox++ {
+			candRelX := initHalfX + ox
+			candRelY := initHalfY + oy
+			// In evaluateShiftMAD: prev[x, y] vs curr[x + dx, y + dy]. Here curr[x - relX, y - relY] => dx = -relX
+			ev := evaluateShiftMAD(prevHalf, currHalf, -candRelX, -candRelY, suppressLogos)
+			if ev.overlapFrac >= 0.15 && ev.mad < bestHalfMAD {
+				bestHalfMAD = ev.mad
+				bestHalfX = candRelX
+				bestHalfY = candRelY
+			}
+		}
+	}
+
+	//Wait: update base center from half-res winner
+	centerX := bestHalfX * 2
+	centerY := bestHalfY * 2
+	// Stage 2: Full-res +-4 px on strided interior pixels (step 3x3 for speed & precision)
+	bestX, bestY := centerX, centerY
+	bestMAD := 1e9
+	mrgX := maxInt(8, w*4/100)
+	mrgY := maxInt(8, h*4/100)
+	lx := w * 18 / 100
+	ly := h * 13 / 100
+
+	for oy := -4; oy <= 4; oy++ {
+		for ox := -4; ox <= 4; ox++ {
+			rx := centerX + ox
+			ry := centerY + oy
+			dx := -rx
+			dy := -ry
+			x0 := maxInt(mrgX, mrgX-dx)
+			x1 := minInt(w-mrgX, w-mrgX-dx)
+			y0 := maxInt(mrgY, mrgY-dy)
+			y1 := minInt(h-mrgY, h-mrgY-dy)
+			if x1-x0 < w*30/100 || y1-y0 < h*30/100 {
+				continue
+			}
+			var sum float64
+			var cnt int
+			for y := y0; y < y1; y += 3 {
+				cy := y + dy
+				inCornerPY := suppressLogos && (y < ly || y >= h-ly)
+				inCornerCY := suppressLogos && (cy < ly || cy >= h-ly)
+				pRow := y * w * 3
+				cRow := cy * w * 3
+				for x := x0; x < x1; x += 3 {
+					cx := x + dx
+					if inCornerPY && (x < lx || x >= w-lx) {
+						continue
+					}
+					if inCornerCY && (cx < lx || cx >= w-lx) {
+						continue
+					}
+					pOff := pRow + x*3
+					cOff := cRow + cx*3
+					dr := int(prev.Data[pOff]) - int(curr.Data[cOff])
+					dg := int(prev.Data[pOff+1]) - int(curr.Data[cOff+1])
+					db := int(prev.Data[pOff+2]) - int(curr.Data[cOff+2])
+					if dr < 0 {
+						dr = -dr
+					}
+					if dg < 0 {
+						dg = -dg
+					}
+					if db < 0 {
+						db = -db
+					}
+					sum += float64(dr + dg + db)
+					cnt++
+				}
+			}
+			if cnt > 0 {
+				m := sum / float64(cnt)
+				if m < bestMAD {
+					bestMAD = m
+					bestX = rx
+					bestY = ry
+				}
+			}
+		}
+	}
+	if hw == 0 || hh == 0 {
+		return predRelX, predRelY
+	}
+	return bestX, bestY
+}
+
+func buildBlendWeightMask(w, h int, suppressLogos bool) []float32 {
+	mask := make([]float32, w*h)
+	ramp := float64(minInt(48, minInt(w, h)/6))
+	if ramp < 4 {
+		ramp = 4
+	}
+	for y := 0; y < h; y++ {
+		dy := float64(minInt(y+1, h-y))
+		wy := 1.0
+		if dy < ramp {
+			wy = 0.04 + 0.96*(dy/ramp)
+		}
+		row := y * w
+		for x := 0; x < w; x++ {
+			dx := float64(minInt(x+1, w-x))
+			wx := 1.0
+			if dx < ramp {
+				wx = 0.04 + 0.96*(dx/ramp)
+			}
+			wt := wx * wy
+			if suppressLogos {
+				wt *= cornerLogoFactor(x, y, w, h, 0.001)
+			}
+			mask[row+x] = float32(wt)
+		}
+	}
+	return mask
+}
+
+// ExportStitch combines a scrolling camera cut [startSec, endSec] into one seamless panorama image.
+func ExportStitch(
+	baseDir string,
+	probe MediaProbe,
+	cfg StudioConfig,
+	channel, event string,
+	startSec, endSec float64,
+	sampleFPS float64,
+	deintMode, preset, fmtName string,
+	crop map[string]any,
+	burnSubtitles, suppressLogos, autoCrop, copyClipboard bool,
+	outDirOverride, folderStructure, capturedAt, sceneNote, sceneTagsRaw string,
+	sceneTagsList []string,
+	embedMetadataPtr, includeScenePtr *bool,
+) (map[string]any, error) {
+	t0 := time.Now()
+	if preset == "" {
+		preset = cfg.CapturePreset
+	}
+	if preset == "" {
+		preset = "anime_ai"
+	}
+	if deintMode == "" {
+		deintMode = "bwdif30"
+	}
+	if fmtName == "" {
+		fmtName = "png"
+	}
+	if sampleFPS < 4 {
+		sampleFPS = 12
+	} else if sampleFPS > 30 {
+		sampleFPS = 30
+	}
+
+	dur := math.Max(0.05, probe.Duration)
+	if startSec < 0 {
+		startSec = 0
+	}
+	if endSec <= startSec || endSec > dur {
+		endSec = dur
+	}
+	if endSec-startSec < 0.25 {
+		return nil, fmt.Errorf("選択範囲が短すぎます (%.2fs)", endSec-startSec)
+	}
+
+	dispW := maxInt(64, probe.DisplayWidth)
+	dispH := maxInt(64, probe.DisplayHeight)
+	cropBox := NormalizeCrop(crop, dispW, dispH)
+	frameDispW, frameDispH := dispW, dispH
+	if cropBox != nil {
+		frameDispW, frameDispH = cropBox.W, cropBox.H
+	}
+
+	// Pass 1: Fast grayscale trajectory at ~480px width
+	p1W := minInt(480, frameDispW)
+	if p1W%2 == 1 {
+		p1W++
+	}
+	p1H := maxInt(64, int(math.Round(float64(p1W)*float64(frameDispH)/float64(frameDispW))))
+	if p1H%2 == 1 {
+		p1H++
+	}
+	p1Frames, err := extractGrayFramesPGM(probe, startSec, endSec, p1W, p1H, sampleFPS, deintMode, cropBox)
+	if err != nil {
+		return nil, err
+	}
+	if len(p1Frames) < 2 {
+		return nil, fmt.Errorf("パノラマ結合に必要なフレーム数に満たしません")
+	}
+
+	fftW := nextPow2(p1W)
+	fftH := nextPow2(p1H)
+	colScratch := make([]complex128, maxInt(fftW, fftH))
+	nP1 := len(p1Frames)
+	worldX := make([]float64, nP1)
+	worldY := make([]float64, nP1)
+	stepOK := make([]bool, nP1)
+	stepOK[0] = true
+
+	scaleX := float64(frameDispW) / float64(p1W)
+	scaleY := float64(frameDispH) / float64(p1H)
+
+	type rigidComp struct {
+		start int
+		end   int
+	}
+	var comps []rigidComp
+	compStart := 0
+	compEnd := 0
+	prevIdx := 0
+	prevFFT := prepareFFTWindowedGray(p1Frames[0], fftW, fftH, suppressLogos, colScratch)
+	lastRawFFT := prevFFT
+	failRun := 0
+	var hintDX, hintDY int
+	hasHint := false
+
+	for i := 1; i < nP1; i++ {
+		currFFT := prepareFFTWindowedGray(p1Frames[i], fftW, fftH, suppressLogos, colScratch)
+		sdx, sdy, _, rigid := estimateShiftPhaseCorr(
+			p1Frames[prevIdx], p1Frames[i], prevFFT, currFFT, fftW, fftH,
+			suppressLogos, hintDX, hintDY, hasHint, colScratch,
+		)
+		if rigid {
+			worldX[i] = worldX[prevIdx] - sdx*scaleX
+			worldY[i] = worldY[prevIdx] - sdy*scaleY
+			stepOK[i] = true
+			prevIdx = i
+			prevFFT = currFFT
+			compEnd = i
+			failRun = 0
+			if math.Hypot(sdx, sdy) >= 1.0 {
+				hintDX = int(math.Round(sdx))
+				hintDY = int(math.Round(sdy))
+				hasHint = true
+			}
+			lastRawFFT = currFFT
+			continue
+		}
+
+		failRun++
+		if failRun == 1 {
+			// Hold previous anchor for 1 frame in case of brief flash/occlusion
+			worldX[i] = worldX[prevIdx]
+			worldY[i] = worldY[prevIdx]
+			lastRawFFT = currFFT
+			continue
+		}
+
+		// >= 2 consecutive rigid failures => scene cut. Close previous component and anchor a new one.
+		comps = append(comps, rigidComp{start: compStart, end: compEnd})
+		sdx2, sdy2, _, rigid2 := estimateShiftPhaseCorr(
+			p1Frames[i-1], p1Frames[i], lastRawFFT, currFFT, fftW, fftH,
+			suppressLogos, 0, 0, false, colScratch,
+		)
+		hasHint = false
+		if rigid2 {
+			compStart = i - 1
+			compEnd = i
+			worldX[i-1] = 0
+			worldY[i-1] = 0
+			stepOK[i-1] = true
+			worldX[i] = -sdx2 * scaleX
+			worldY[i] = -sdy2 * scaleY
+			stepOK[i] = true
+			if math.Hypot(sdx2, sdy2) >= 1.0 {
+				hintDX = int(math.Round(sdx2))
+				hintDY = int(math.Round(sdy2))
+				hasHint = true
+			}
+		} else {
+			compStart = i
+			compEnd = i
+			worldX[i] = 0
+			worldY[i] = 0
+			stepOK[i] = true
+		}
+		prevIdx = i
+		prevFFT = currFFT
+		lastRawFFT = currFFT
+		failRun = 0
+	}
+	comps = append(comps, rigidComp{start: compStart, end: compEnd})
+
+	bestComp := comps[0]
+	bestCompTravel := -1.0
+	for _, c := range comps {
+		travel := math.Hypot(worldX[c.end]-worldX[c.start], worldY[c.end]-worldY[c.start])
+		if travel > bestCompTravel {
+			bestCompTravel = travel
+			bestComp = c
+		}
+	}
+
+	// Collect valid frame indices within bestComp and trim leading/trailing static frames
+	var validCompIdx []int
+	for i := bestComp.start; i <= bestComp.end; i++ {
+		if stepOK[i] {
+			validCompIdx = append(validCompIdx, i)
+		}
+	}
+	if len(validCompIdx) < 2 {
+		return nil, fmt.Errorf("パノラマ結合に必要な連続フレームが不足しています")
+	}
+	vStart := 0
+	vEnd := len(validCompIdx) - 1
+	for vStart < vEnd && math.Hypot(worldX[validCompIdx[vStart+1]]-worldX[validCompIdx[vStart]], worldY[validCompIdx[vStart+1]]-worldY[validCompIdx[vStart]]) < 1.5 {
+		vStart++
+	}
+	for vEnd > vStart && math.Hypot(worldX[validCompIdx[vEnd]]-worldX[validCompIdx[vEnd-1]], worldY[validCompIdx[vEnd]]-worldY[validCompIdx[vEnd-1]]) < 1.5 {
+		vEnd--
+	}
+	if vEnd <= vStart {
+		vStart = 0
+		vEnd = len(validCompIdx) - 1
+	}
+
+	// Keyframe selection (~14% minDim step -> ~86% overlap, capped at 48)
+	minStepPx := math.Max(48.0, 0.14*float64(minInt(frameDispW, frameDispH)))
+	var keyIndices []int
+	firstK := validCompIdx[vStart]
+	lastK := validCompIdx[vEnd]
+	keyIndices = append(keyIndices, firstK)
+	lastKX, lastKY := worldX[firstK], worldY[firstK]
+	for p := vStart + 1; p < vEnd; p++ {
+		idx := validCompIdx[p]
+		if math.Hypot(worldX[idx]-lastKX, worldY[idx]-lastKY) >= minStepPx {
+			keyIndices = append(keyIndices, idx)
+			lastKX, lastKY = worldX[idx], worldY[idx]
+		}
+	}
+	if keyIndices[len(keyIndices)-1] != lastK {
+		keyIndices = append(keyIndices, lastK)
+	}
+	if len(keyIndices) > 48 {
+		var sampled []int
+		for j := 0; j < 47; j++ {
+			pos := int(math.Round(float64(j) * float64(len(keyIndices)-1) / 47.0))
+			if len(sampled) == 0 || sampled[len(sampled)-1] != keyIndices[pos] {
+				sampled = append(sampled, keyIndices[pos])
+			}
+		}
+		if sampled[len(sampled)-1] != keyIndices[len(keyIndices)-1] {
+			sampled = append(sampled, keyIndices[len(keyIndices)-1])
+		}
+		keyIndices = sampled
+	}
+
+	if len(keyIndices) < 2 {
+		return nil, fmt.Errorf("スクロール移動量が小さすぎるためパノラマ結合できません")
+	}
+
+	// Pass 2: Extract full-res keyframes in a single FFmpeg pipe pass
+	keyFrames, err := extractFullResKeyframesPPM(
+		probe, startSec, endSec, sampleFPS, deintMode,
+		keyIndices, cropBox, burnSubtitles, preset,
+	)
+	if err != nil {
+		return nil, err
+	}
+	mCount := minInt(len(keyFrames), len(keyIndices))
+	keyFrames = keyFrames[:mCount]
+	keyIndices = keyIndices[:mCount]
+
+	fw, fh := keyFrames[0].W, keyFrames[0].H
+	posX := make([]int, mCount)
+	posY := make([]int, mCount)
+	prevHalf := rgbToDownsampledGray(keyFrames[0], 2)
+
+	for j := 1; j < mCount; j++ {
+		currHalf := rgbToDownsampledGray(keyFrames[j], 2)
+		predRelX := int(math.Round(worldX[keyIndices[j]] - worldX[keyIndices[j-1]]))
+		predRelY := int(math.Round(worldY[keyIndices[j]] - worldY[keyIndices[j-1]]))
+		relX, relY := refinePairOffset(keyFrames[j-1], keyFrames[j], prevHalf, currHalf, predRelX, predRelY, suppressLogos)
+		posX[j] = posX[j-1] + relX
+		posY[j] = posY[j-1] + relY
+		prevHalf = currHalf
+	}
+
+	minX, minY := posX[0], posY[0]
+	maxX, maxY := posX[0]+fw, posY[0]+fh
+	for j := 1; j < mCount; j++ {
+		if posX[j] < minX {
+			minX = posX[j]
+		}
+		if posY[j] < minY {
+			minY = posY[j]
+		}
+		if posX[j]+fw > maxX {
+			maxX = posX[j] + fw
+		}
+		if posY[j]+fh > maxY {
+			maxY = posY[j] + fh
+		}
+	}
+
+	canvasW := maxX - minX
+	canvasH := maxY - minY
+	const maxCanvasDim = 12000
+	if canvasW > maxCanvasDim || canvasH > maxCanvasDim || canvasW <= 0 || canvasH <= 0 {
+		return nil, fmt.Errorf("パノラマサイズが大きすぎます (%dx%d, 上限 %dpx)", canvasW, canvasH, maxCanvasDim)
+	}
+
+	logMsg("[stitch] start=%.2f end=%.2f nP1=%d comps=%v keyIdx=%v gotPPM=%d posX=%v posY=%v canvas=%dx%d",
+		startSec, endSec, nP1, comps, keyIndices, len(keyFrames), posX, posY, canvasW, canvasH)
+
+	// Feather-blend frames onto float32 canvas
+	accR := make([]float32, canvasW*canvasH)
+	accG := make([]float32, canvasW*canvasH)
+	accB := make([]float32, canvasW*canvasH)
+	accW := make([]float32, canvasW*canvasH)
+	blendMask := buildBlendWeightMask(fw, fh, suppressLogos)
+
+	for j := 0; j < mCount; j++ {
+		ox := posX[j] - minX
+		oy := posY[j] - minY
+		fData := keyFrames[j].Data
+		for y := 0; y < fh; y++ {
+			cRow := (oy + y) * canvasW
+			fRow := y * fw
+			for x := 0; x < fw; x++ {
+				wVal := blendMask[fRow+x]
+				fOff := (fRow + x) * 3
+				cIdx := cRow + ox + x
+				accR[cIdx] += float32(fData[fOff]) * wVal
+				accG[cIdx] += float32(fData[fOff+1]) * wVal
+				accB[cIdx] += float32(fData[fOff+2]) * wVal
+				accW[cIdx] += wVal
+			}
+		}
+	}
+
+	cropL, cropT, cropR, cropB := 0, 0, canvasW, canvasH
+	if autoCrop {
+		// Trim minor-axis frame jitter first so outer empty triangles don't eat major-axis span.
+		spanX := absInt(posX[mCount-1] - posX[0])
+		spanY := absInt(posY[mCount-1] - posY[0])
+		if spanY >= spanX {
+			safeL, safeR := 0, canvasW
+			for j := 0; j < mCount; j++ {
+				ox := posX[j] - minX
+				if ox > safeL {
+					safeL = ox
+				}
+				if ox+fw < safeR {
+					safeR = ox + fw
+				}
+			}
+			if safeR-safeL >= 64 && safeL < canvasW/3 && canvasW-safeR < canvasW/3 {
+				cropL, cropR = safeL, safeR
+			}
+		} else {
+			safeT, safeB := 0, canvasH
+			for j := 0; j < mCount; j++ {
+				oy := posY[j] - minY
+				if oy > safeT {
+					safeT = oy
+				}
+				if oy+fh < safeB {
+					safeB = oy + fh
+				}
+			}
+			if safeB-safeT >= 64 && safeT < canvasH/3 && canvasH-safeB < canvasH/3 {
+				cropT, cropB = safeT, safeB
+			}
+		}
+
+		rowValid := func(y int) bool {
+			row := y * canvasW
+			for x := cropL; x < cropR; x++ {
+				if accW[row+x] <= 0 {
+					return false
+				}
+			}
+			return true
+		}
+		colValid := func(x int) bool {
+			for y := cropT; y < cropB; y++ {
+				if accW[y*canvasW+x] <= 0 {
+					return false
+				}
+			}
+			return true
+		}
+		maxTrimY := canvasH / 3
+		maxTrimX := canvasW / 3
+		for cropT < maxTrimY && cropB-cropT > 64 && !rowValid(cropT) {
+			cropT++
+		}
+		for canvasH-cropB < maxTrimY && cropB-cropT > 64 && !rowValid(cropB-1) {
+			cropB--
+		}
+		for cropL < maxTrimX && cropR-cropL > 64 && !colValid(cropL) {
+			cropL++
+		}
+		for canvasW-cropR < maxTrimX && cropR-cropL > 64 && !colValid(cropR-1) {
+			cropR--
+		}
+	}
+
+	outW := cropR - cropL
+	outH := cropB - cropT
+	stitched := image.NewNRGBA(image.Rect(0, 0, outW, outH))
+	for y := 0; y < outH; y++ {
+		srcRow := (cropT + y) * canvasW
+		dstRow := y * stitched.Stride
+		for x := 0; x < outW; x++ {
+			idx := srcRow + cropL + x
+			wVal := accW[idx]
+			dOff := dstRow + x*4
+			if wVal > 0 {
+				r := int(math.Round(float64(accR[idx] / wVal)))
+				g := int(math.Round(float64(accG[idx] / wVal)))
+				b := int(math.Round(float64(accB[idx] / wVal)))
+				stitched.Pix[dOff] = uint8(minInt(255, maxInt(0, r)))
+				stitched.Pix[dOff+1] = uint8(minInt(255, maxInt(0, g)))
+				stitched.Pix[dOff+2] = uint8(minInt(255, maxInt(0, b)))
+				stitched.Pix[dOff+3] = 255
+			} else {
+				stitched.Pix[dOff+3] = 255
+			}
+		}
+	}
+
+	tmpWorkDir, err := os.MkdirTemp(cfg.TempDir, "tvtstitch_")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpWorkDir)
+
+	workPNG := filepath.Join(tmpWorkDir, "stitched.png")
+	{
+		f, err := os.Create(workPNG)
+		if err != nil {
+			return nil, err
+		}
+		enc := png.Encoder{CompressionLevel: png.BestSpeed}
+		err = enc.Encode(f, stitched)
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	useAI := (preset == "anime_ai" || preset == "live_ai") && maxInt(outW, outH) <= 5000
+	if useAI {
+		aiPNG := filepath.Join(tmpWorkDir, "stitched_ai.png")
+		if runVulkanESRGAN(baseDir, workPNG, aiPNG, preset, outW, outH) {
+			workPNG = aiPNG
+		} else {
+			useAI = false
+		}
+	} else if preset == "sharp_deblock" {
+		sharpPNG := filepath.Join(tmpWorkDir, "stitched_sharp.png")
+		if err := runFFmpeg("-i", workPNG, "-vf", "cas=strength=0.30", "-c:v", "png", "-compression_level", "1", sharpPNG); err == nil {
+			workPNG = sharpPNG
+		}
+	}
+
+	rawPNG, err := os.ReadFile(workPNG)
+	if err != nil {
+		return nil, err
+	}
+	decImg, _, err := image.Decode(bytes.NewReader(rawPNG))
+	if err != nil {
+		return nil, err
+	}
+	outW, outH = decImg.Bounds().Dx(), decImg.Bounds().Dy()
+
+	useEmbed := cfg.EmbedSearchMetadata
+	if embedMetadataPtr != nil {
+		useEmbed = *embedMetadataPtr
+	}
+	useSceneFn := cfg.IncludeSceneInFilename
+	if includeScenePtr != nil {
+		useSceneFn = *includeScenePtr
+	}
+	userTags := append([]string{}, sceneTagsList...)
+	if sceneTagsRaw != "" {
+		userTags = append(userTags, splitSceneTags(sceneTagsRaw)...)
+	}
+
+	dt := ResolveCaptureDateTime(capturedAt, &startSec, dur)
+	rangeText := fmt.Sprintf("%.2fs-%.2fs", startSec, endSec)
+	dir, _ := classifyScrollDirection(float64(posX[mCount-1]), float64(posY[mCount-1]))
+	sceneInfo := AnalyzeStillScene(decImg, cropBox != nil, preset, false, event, "パノラマ結合")
+	sceneInfo.CutType = "パノラマ結合"
+
+	var metaVal *StillMetadata
+	if useEmbed {
+		m := BuildStillMetadata(channel, event, dt, outW, outH, &sceneInfo, sceneNote, userTags, &startSec, false, rangeText)
+		metaVal = &m
+	}
+
+	sceneTok := SanitizeFilename("パノラマ結合")
+	fnTag := buildSceneFilenameTag(cfg, folderStructure, event, channel, sceneTok, useSceneFn)
+	outDir := strings.TrimSpace(outDirOverride)
+	if outDir == "" {
+		outDir = cfg.StillOutputDir
+	}
+	ext, encArgs := formatStillExtAndArgs(fmtName)
+	outPath, err := BuildOutputPath(outDir, ext, channel, event, fnTag, nil, folderStructure, &cfg, sceneTok)
+	if err != nil {
+		return nil, err
+	}
+
+	if ext == "png" {
+		if metaVal != nil {
+			rawPNG = EmbedPNGMetadata(rawPNG, *metaVal)
+		}
+		if err := os.WriteFile(outPath, rawPNG, 0644); err != nil {
+			return nil, err
+		}
+	} else {
+		convArgs := append([]string{"-i", workPNG}, encArgs...)
+		convArgs = append(convArgs, outPath)
+		if err := runFFmpeg(convArgs...); err != nil {
+			return nil, err
+		}
+		if metaVal != nil {
+			_ = EmbedMetadataOnFile(outPath, ext, *metaVal)
+		}
+	}
+	if metaVal != nil {
+		_ = os.Chtimes(outPath, metaVal.DT, metaVal.DT)
+	}
+
+	copied := false
+	if copyClipboard {
+		nrgba := image.NewNRGBA(decImg.Bounds())
+		draw.Draw(nrgba, nrgba.Bounds(), decImg, decImg.Bounds().Min, draw.Src)
+		copied = CopyImageToClipboard(nrgba)
+	}
+
+	stOut, _ := os.Stat(outPath)
+	var sz int64
+	if stOut != nil {
+		sz = stOut.Size()
+	}
+	progDir, epDir := ParseProgramAndEpisode(event, channel)
+	cutTags := []string{}
+	metaText := ""
+	if metaVal != nil {
+		cutTags = metaVal.CutTags
+		metaText = metaVal.Description
+	}
+
+	res := map[string]any{
+		"ok":               true,
+		"kind":             "image",
+		"isAnimated":       false,
+		"path":             outPath,
+		"paths":            []string{outPath},
+		"folder":           filepath.Dir(outPath),
+		"program":          progDir,
+		"episode":          epDir,
+		"filename":         filepath.Base(outPath),
+		"width":            outW,
+		"height":           outH,
+		"sizeBytes":        sz,
+		"preset":           preset,
+		"keyframes":        mCount,
+		"direction":        dir,
+		"usedAI":           useAI,
+		"clipboardCopied":  copied,
+		"copied":           copied,
+		"metadataEmbedded": metaVal != nil,
+		"metadataText":     metaText,
+		"capturedAt":       dt.Format("2006-01-02 15:04:05"),
+		"sceneTags":        cutTags,
+		"sceneCut":         "パノラマ結合",
+		"elapsedSec":       math.Round(time.Since(t0).Seconds()*1000) / 1000,
+	}
+	if metaVal != nil {
+		tVal := startSec
+		res["_aiJob"] = AIEnrichJob{
+			FilePath:       outPath,
+			Ext:            ext,
+			Channel:        channel,
+			Event:          event,
+			DT:             metaVal.DT,
+			Width:          outW,
+			Height:         outH,
+			CutType:        "パノラマ結合",
+			SceneNote:      sceneNote,
+			RangeText:      rangeText,
+			BaseVisualTags: append([]string{}, sceneInfo.VisualTags...),
+			UserTags:       append([]string{}, userTags...),
+			TimeSec:        &tVal,
+		}
+	}
+	return res, nil
+}

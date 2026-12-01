@@ -1,0 +1,44 @@
+[Settings]
+; On-demand chunked RAM ring buffer (16MB chunks, RingBufferMB=6144 caps RAM at 6GB; MaxRewindMinutes=30 caps duration at 30 min)
+RingBufferMB=6144
+MaxRewindMinutes=30
+DefaultDumpSeconds=300
+QuickClipSeconds=30
+InstantCaptureSeconds=2
+BurstCaptureSeconds=3
+ServerPort=48099
+AutoStartServer=1
+TempDir=..\Temp
+MaxTempFiles=10
+
+; Output directories (FolderStructure: program_episode | program | date_program | flat | custom)
+StillOutputDir=..\Output\Capture
+GifOutputDir=..\Output\GIF
+ClipOutputDir=..\Output\Clips
+CatalogDBPath=..\Data\catalog.duckdb
+StillCopyClipboard=1
+OrganizeByProgram=1
+FolderStructure=program_episode
+CustomSubdirTemplate={program}\{episode}
+CustomFilenameTemplate={date}_{time}_{ms}
+EmbedSearchMetadata=1
+IncludeSceneInFilename=0
+AutoLocalAIMetadata=1
+LocalAIMode=llama_server
+LocalAIEndpoint=
+LocalAIModel=Qwen3VL-4B-Instruct-Q4_K_M.gguf
+LocalAIIdleSec=180
+
+; Near-real-time quality presets: anime_ai | live_ai | fast_deblock | sharp_deblock | pure
+CapturePreset=anime_ai
+AutoCapturePreset=anime_ai
+CaptureDelayMs=300
+
+; Automatic continuous capture ([F8]=interval, [F9]=scene)
+AutoCaptureIntervalMs=2000
+AutoCaptureMode=interval
+AutoCaptureSkipDuplicate=1
+AutoCaptureSkipBlack=1
+AutoCaptureDuplicateThreshold=3.5
+AutoCaptureSceneThreshold=12.0
+AutoCaptureStopOnChannelChange=0

@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: src/server/go.mod
+      - name: Run Go tests and vet
+        shell: pwsh
+        working-directory: src/server
+        run: |
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          $env:CGO_ENABLED = '0'
+          go test -count=1 ./...
+          go vet ./...
+      - name: Run C++20 plugin tests
+        shell: cmd
+        working-directory: src/plugin
+        run: test_plugin.bat
+      - name: Verify install.ps1 UTF-8 BOM and PowerShell AST syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Resolve-Path 'scripts\install.ps1'
+          $bytes = [System.IO.File]::ReadAllBytes($path)
+          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+            throw 'scripts/install.ps1 must start with UTF-8 BOM (EF BB BF).'
+          }
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile($path.Path, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors -and $errors.Count -gt 0) {
+            throw "PowerShell syntax check failed with $($errors.Count) error(s)."
+          }
+
+  release:
+    name: release
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: src/server/go.mod
+
+      - name: Compute next Conventional Commits tag
+        id: tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headTags = @(git tag --points-at HEAD "v*" | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
+          if ($headTags.Count -gt 0) {
+            $tag = $headTags[0]
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Release $tag already exists for HEAD; skipping."
+              "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              "next_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              exit 0
+            }
+            Write-Host "Using existing HEAD tag $tag for release."
+            "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "next_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+
+          $latestTag = (git tag --list "v*" --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1)
+          if (-not $latestTag) {
+            $nextTag = 'v0.1.0'
+          } else {
+            if ($latestTag -notmatch '^v(\d+)\.(\d+)\.(\d+)$') {
+              throw "Unexpected tag format: $latestTag"
+            }
+            $major = [int]$Matches[1]
+            $minor = [int]$Matches[2]
+            $patch = [int]$Matches[3]
+
+            $subject = (git log -1 --pretty=%s).Trim()
+            if ($subject -match '^feat(\([^)]+\))?!?:') {
+              $nextTag = "v$major.$($minor + 1).0"
+            } else {
+              $nextTag = "v$major.$minor.$($patch + 1)"
+            }
+          }
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a $nextTag -m "Release $nextTag"
+          git push origin $nextTag
+
+          Write-Host "Created and pushed tag $nextTag (previous: $latestTag)"
+          "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "next_tag=$nextTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build TVTClipStudio.tvtp (x64)
+        if: steps.tag.outputs.skip != 'true'
+        shell: cmd
+        working-directory: src/plugin
+        run: |
+          if not exist ..\..\build mkdir ..\..\build
+          g++ -O3 -std=c++20 -s -Wall -Wextra -Wno-unused-parameter -shared -DUNICODE -D_UNICODE -static -static-libgcc -static-libstdc++ TVTClipStudio.cpp -o ..\..\build\TVTClipStudio.tvtp -lwinhttp -lws2_32 -lshell32 -lole32 -lshlwapi
+          if errorlevel 1 exit /b 1
+          objdump -p ..\..\build\TVTClipStudio.tvtp | findstr /R /C:"DLL Name:" /C:"TVTGet" /C:"TVTInit" /C:"TVTFin"
+
+      - name: Run GoReleaser
+        if: steps.tag.outputs.skip != 'true'
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify release ZIP layout
+        if: steps.tag.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = "dist/tvt-clip-studio-$($env:NEXT_TAG)-win64.zip"
+          if (-not (Test-Path -LiteralPath $zipPath)) {
+            throw "Expected archive not found: $zipPath"
+          }
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath).Path)
+          try {
+            $entries = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+            Write-Host "Archive entries ($($entries.Count)):"
+            $entries | Sort-Object | ForEach-Object { Write-Host "  $_" }
+            foreach ($req in @('dist/tvtclipstudio.exe', 'dist/TVTClipStudio.tvtp', 'Setup_TVTClipStudio.bat', 'scripts/install.ps1')) {
+              if ($entries -notcontains $req) {
+                throw "Missing required archive entry: $req"
+              }
+            }
+            $srcEntries = @($entries | Where-Object { $_ -like 'src/*' })
+            if ($srcEntries.Count -gt 0) {
+              throw "Unexpected src/ entries in release archive: $($srcEntries -join ', ')"
+            }
+          } finally {
+            $zip.Dispose()
+          }
+        env:
+          NEXT_TAG: ${{ steps.tag.outputs.next_tag }}

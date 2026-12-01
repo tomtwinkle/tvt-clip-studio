@@ -1,0 +1,1077 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+type StudioConfig struct {
+	ServerPort                  int     `json:"serverPort"`
+	RingBufferMB                int     `json:"ringBufferMB"`
+	MaxRewindMinutes            int     `json:"maxRewindMinutes"`
+	DefaultDumpSeconds          int     `json:"defaultDumpSeconds"`
+	QuickClipSeconds            int     `json:"quickClipSeconds"`
+	StillOutputDir              string  `json:"stillOutputDir"`
+	GifOutputDir                string  `json:"gifOutputDir"`
+	ClipOutputDir               string  `json:"clipOutputDir"`
+	StillCopyClipboard          bool    `json:"stillCopyClipboard"`
+	TempDir                     string  `json:"tempDir"`
+	CapturePreset               string  `json:"capturePreset"`
+	AutoCapturePreset           string  `json:"autoCapturePreset"`
+	AutoCaptureIntervalMs       int     `json:"autoCaptureIntervalMs"`
+	AutoCaptureMode             string  `json:"autoCaptureMode"`
+	AutoCaptureSkipDuplicate    bool    `json:"autoCaptureSkipDuplicate"`
+	AutoCaptureSkipBlack        bool    `json:"autoCaptureSkipBlack"`
+	AutoCaptureDuplicateThresh  float64 `json:"autoCaptureDuplicateThreshold"`
+	AutoCaptureSceneThresh      float64 `json:"autoCaptureSceneThreshold"`
+	CaptureDelayMs              int     `json:"captureDelayMs"`
+	OrganizeByProgram           bool    `json:"organizeByProgram"`
+	FolderStructure             string  `json:"folderStructure"`
+	CustomSubdirTemplate        string  `json:"customSubdirTemplate"`
+	CustomFilenameTemplate      string  `json:"customFilenameTemplate"`
+	EmbedSearchMetadata         bool    `json:"embedSearchMetadata"`
+	IncludeSceneInFilename      bool    `json:"includeSceneInFilename"`
+	AutoLocalAIMetadata         bool    `json:"autoLocalAIMetadata"`
+	LocalAIMode                 string  `json:"localAIMode"`
+	LocalAIEndpoint             string  `json:"localAIEndpoint"`
+	LocalAIModel                string  `json:"localAIModel"`
+	LocalAIIdleSec              int     `json:"localAIIdleSec"`
+	CatalogDBPath               string  `json:"catalogDbPath"`
+}
+
+var validFolderStructures = map[string]bool{
+	"program_episode": true,
+	"flat":            true,
+	"program":         true,
+	"date_program":    true,
+	"custom":          true,
+}
+
+func ResolveEffectiveStructure(cfg *StudioConfig, folderStructure string, organizePtr *bool) string {
+	if validFolderStructures[folderStructure] {
+		return folderStructure
+	}
+	if organizePtr != nil {
+		if *organizePtr {
+			return "program_episode"
+		}
+		return "flat"
+	}
+	if cfg != nil {
+		fs := strings.TrimSpace(cfg.FolderStructure)
+		if validFolderStructures[fs] {
+			return fs
+		}
+		if cfg.OrganizeByProgram {
+			return "program_episode"
+		}
+		return "flat"
+	}
+	return "program_episode"
+}
+
+func defaultConfig(baseDir string) StudioConfig {
+	return StudioConfig{
+		ServerPort:                 48099,
+		RingBufferMB:               6144,
+		MaxRewindMinutes:           30,
+		DefaultDumpSeconds:         300,
+		QuickClipSeconds:           30,
+		StillOutputDir:             filepath.Join(baseDir, "Output", "Capture"),
+		GifOutputDir:               filepath.Join(baseDir, "Output", "GIF"),
+		ClipOutputDir:              filepath.Join(baseDir, "Output", "Clips"),
+		StillCopyClipboard:         true,
+		TempDir:                    filepath.Join(baseDir, "Temp"),
+		CapturePreset:              "anime_ai",
+		AutoCapturePreset:          "anime_ai",
+		AutoCaptureIntervalMs:      2000,
+		AutoCaptureMode:            "interval",
+		AutoCaptureSkipDuplicate:   true,
+		AutoCaptureSkipBlack:       true,
+		AutoCaptureDuplicateThresh: 3.5,
+		AutoCaptureSceneThresh:     12.0,
+		CaptureDelayMs:             300,
+		OrganizeByProgram:          true,
+		FolderStructure:            "program_episode",
+		CustomSubdirTemplate:       `{program}\{episode}`,
+		CustomFilenameTemplate:     "{date}_{time}_{ms}",
+		EmbedSearchMetadata:        true,
+		IncludeSceneInFilename:     false,
+		AutoLocalAIMetadata:        true,
+		LocalAIMode:                "llama_server",
+		LocalAIEndpoint:            "",
+		LocalAIModel:               "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+		LocalAIIdleSec:             180,
+		CatalogDBPath:              filepath.Join(baseDir, "Data", "catalog.duckdb"),
+	}
+}
+
+func parseIniBool(v string, def bool) bool {
+	s := strings.ToLower(strings.TrimSpace(v))
+	if s == "" {
+		return def
+	}
+	return s != "0" && s != "false" && s != "no"
+}
+
+func LoadIniConfig(baseDir, iniPath string) StudioConfig {
+	cfg := defaultConfig(baseDir)
+	raw, err := os.ReadFile(iniPath)
+	if err != nil {
+		return cfg
+	}
+	kv := make(map[string]string)
+	inSettings := false
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	for sc.Scan() {
+		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), "\xef\xbb\xbf"))
+		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			sec := strings.TrimSpace(line[1 : len(line)-1])
+			inSettings = strings.EqualFold(sec, "Settings")
+			continue
+		}
+		if !inSettings {
+			continue
+		}
+		if idx := strings.IndexByte(line, '='); idx > 0 {
+			k := strings.TrimSpace(line[:idx])
+			v := strings.TrimSpace(line[idx+1:])
+			kv[k] = v
+		}
+	}
+
+	if v, ok := kv["ServerPort"]; ok {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.ServerPort = n
+		}
+	}
+	if v, ok := kv["RingBufferMB"]; ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.RingBufferMB = maxInt(64, minInt(8192, n))
+		}
+	}
+	if v, ok := kv["MaxRewindMinutes"]; ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.MaxRewindMinutes = maxInt(1, minInt(30, n))
+		}
+	}
+	if v, ok := kv["DefaultDumpSeconds"]; ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.DefaultDumpSeconds = maxInt(5, minInt(1800, n))
+		}
+	}
+	if v, ok := kv["QuickClipSeconds"]; ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.QuickClipSeconds = maxInt(3, minInt(1800, n))
+		}
+	}
+	if v := kv["StillOutputDir"]; v != "" {
+		cfg.StillOutputDir = v
+	}
+	if v := kv["GifOutputDir"]; v != "" {
+		cfg.GifOutputDir = v
+	}
+	if v := kv["ClipOutputDir"]; v != "" {
+		cfg.ClipOutputDir = v
+	}
+	if v, ok := kv["StillCopyClipboard"]; ok {
+		cfg.StillCopyClipboard = parseIniBool(v, cfg.StillCopyClipboard)
+	}
+	if v := kv["CapturePreset"]; v != "" {
+		cfg.CapturePreset = v
+	}
+	if v := kv["AutoCapturePreset"]; v != "" {
+		cfg.AutoCapturePreset = v
+	}
+	if v, ok := kv["AutoCaptureIntervalMs"]; ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.AutoCaptureIntervalMs = n
+		}
+	}
+	if v := kv["AutoCaptureMode"]; v != "" {
+		cfg.AutoCaptureMode = v
+	}
+	if v, ok := kv["AutoCaptureSkipDuplicate"]; ok {
+		cfg.AutoCaptureSkipDuplicate = parseIniBool(v, cfg.AutoCaptureSkipDuplicate)
+	}
+	if v, ok := kv["AutoCaptureSkipBlack"]; ok {
+		cfg.AutoCaptureSkipBlack = parseIniBool(v, cfg.AutoCaptureSkipBlack)
+	}
+	if v, ok := kv["AutoCaptureDuplicateThreshold"]; ok {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			cfg.AutoCaptureDuplicateThresh = f
+		}
+	}
+	if v, ok := kv["AutoCaptureSceneThreshold"]; ok {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			cfg.AutoCaptureSceneThresh = f
+		}
+	}
+	if v, ok := kv["CaptureDelayMs"]; ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.CaptureDelayMs = n
+		}
+	}
+	org := parseIniBool(kv["OrganizeByProgram"], true)
+	if fs := kv["FolderStructure"]; validFolderStructures[fs] {
+		cfg.FolderStructure = fs
+		cfg.OrganizeByProgram = fs != "flat"
+	} else {
+		if org {
+			cfg.FolderStructure = "program_episode"
+		} else {
+			cfg.FolderStructure = "flat"
+		}
+		cfg.OrganizeByProgram = org
+	}
+	if v, ok := kv["CustomSubdirTemplate"]; ok {
+		cfg.CustomSubdirTemplate = v
+	}
+	if v := kv["CustomFilenameTemplate"]; v != "" {
+		cfg.CustomFilenameTemplate = v
+	}
+	if v, ok := kv["EmbedSearchMetadata"]; ok {
+		cfg.EmbedSearchMetadata = parseIniBool(v, true)
+	}
+	if v, ok := kv["IncludeSceneInFilename"]; ok {
+		cfg.IncludeSceneInFilename = parseIniBool(v, false)
+	}
+	if v, ok := kv["AutoLocalAIMetadata"]; ok {
+		cfg.AutoLocalAIMetadata = parseIniBool(v, true)
+	}
+	if v := strings.TrimSpace(kv["LocalAIMode"]); v == "llama_server" || v == "openai_api" || v == "off" {
+		cfg.LocalAIMode = v
+	}
+	if v, ok := kv["LocalAIEndpoint"]; ok {
+		cfg.LocalAIEndpoint = strings.TrimSpace(v)
+	}
+	if v := strings.TrimSpace(kv["LocalAIModel"]); v != "" {
+		cfg.LocalAIModel = v
+	}
+	if v, ok := kv["LocalAIIdleSec"]; ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.LocalAIIdleSec = maxInt(30, minInt(1800, n))
+		}
+	}
+	rawTemp := kv["TempDir"]
+	if rawTemp == "" {
+		rawTemp = `..\Temp`
+	}
+	if filepath.IsAbs(rawTemp) {
+		cfg.TempDir = filepath.Clean(rawTemp)
+	} else {
+		cfg.TempDir = filepath.Clean(filepath.Join(filepath.Dir(iniPath), rawTemp))
+	}
+	if rawCat := strings.TrimSpace(kv["CatalogDBPath"]); rawCat != "" {
+		if filepath.IsAbs(rawCat) {
+			cfg.CatalogDBPath = filepath.Clean(rawCat)
+		} else {
+			cfg.CatalogDBPath = filepath.Clean(filepath.Join(filepath.Dir(iniPath), rawCat))
+		}
+	}
+	return cfg
+}
+
+func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
+	var lines []string
+	if raw, err := os.ReadFile(iniPath); err == nil {
+		s := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		lines = strings.Split(strings.TrimRight(s, "\n"), "\n")
+	}
+	fs := ResolveEffectiveStructure(&cfg, "", nil)
+	defaultTemp := filepath.Clean(filepath.Join(baseDir, "Temp"))
+	curTemp := filepath.Clean(cfg.TempDir)
+	tempVal := curTemp
+	if strings.EqualFold(curTemp, defaultTemp) {
+		tempVal = `..\Temp`
+	}
+	defaultCat := filepath.Clean(filepath.Join(baseDir, "Data", "catalog.duckdb"))
+	curCat := filepath.Clean(cfg.CatalogDBPath)
+	catVal := curCat
+	if curCat == "" || strings.EqualFold(curCat, defaultCat) {
+		catVal = `..\Data\catalog.duckdb`
+	}
+	orgVal := "1"
+	if fs == "flat" {
+		orgVal = "0"
+	}
+	bool01 := func(b bool) string {
+		if b {
+			return "1"
+		}
+		return "0"
+	}
+	orderedKeys := []string{
+		"RingBufferMB", "MaxRewindMinutes", "DefaultDumpSeconds", "QuickClipSeconds",
+		"StillOutputDir", "GifOutputDir", "ClipOutputDir", "TempDir",
+		"StillCopyClipboard", "CapturePreset", "AutoCapturePreset",
+		"AutoCaptureIntervalMs", "AutoCaptureMode",
+		"AutoCaptureSkipDuplicate", "AutoCaptureSkipBlack",
+		"OrganizeByProgram", "FolderStructure",
+		"CustomSubdirTemplate", "CustomFilenameTemplate",
+		"EmbedSearchMetadata", "IncludeSceneInFilename",
+		"AutoLocalAIMetadata", "LocalAIMode", "LocalAIEndpoint", "LocalAIModel", "LocalAIIdleSec",
+		"CatalogDBPath",
+	}
+	updates := map[string]string{
+		"RingBufferMB":             strconv.Itoa(maxInt(64, minInt(8192, cfg.RingBufferMB))),
+		"MaxRewindMinutes":         strconv.Itoa(maxInt(1, minInt(30, cfg.MaxRewindMinutes))),
+		"DefaultDumpSeconds":       strconv.Itoa(maxInt(5, minInt(1800, cfg.DefaultDumpSeconds))),
+		"QuickClipSeconds":         strconv.Itoa(maxInt(3, minInt(1800, cfg.QuickClipSeconds))),
+		"StillOutputDir":           cfg.StillOutputDir,
+		"GifOutputDir":             cfg.GifOutputDir,
+		"ClipOutputDir":            cfg.ClipOutputDir,
+		"TempDir":                  tempVal,
+		"CatalogDBPath":            catVal,
+		"StillCopyClipboard":       bool01(cfg.StillCopyClipboard),
+		"CapturePreset":            cfg.CapturePreset,
+		"AutoCapturePreset":        cfg.AutoCapturePreset,
+		"AutoCaptureIntervalMs":    strconv.Itoa(cfg.AutoCaptureIntervalMs),
+		"AutoCaptureMode":          cfg.AutoCaptureMode,
+		"AutoCaptureSkipDuplicate": bool01(cfg.AutoCaptureSkipDuplicate),
+		"AutoCaptureSkipBlack":     bool01(cfg.AutoCaptureSkipBlack),
+		"OrganizeByProgram":        orgVal,
+		"FolderStructure":          fs,
+		"CustomSubdirTemplate":     cfg.CustomSubdirTemplate,
+		"CustomFilenameTemplate":   cfg.CustomFilenameTemplate,
+		"EmbedSearchMetadata":      bool01(cfg.EmbedSearchMetadata),
+		"IncludeSceneInFilename":   bool01(cfg.IncludeSceneInFilename),
+		"AutoLocalAIMetadata":      bool01(cfg.AutoLocalAIMetadata),
+		"LocalAIMode":              cfg.LocalAIMode,
+		"LocalAIEndpoint":          cfg.LocalAIEndpoint,
+		"LocalAIModel":             cfg.LocalAIModel,
+		"LocalAIIdleSec":           strconv.Itoa(maxInt(30, minInt(1800, cfg.LocalAIIdleSec))),
+	}
+
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(lines)+len(orderedKeys))
+	for _, line := range lines {
+		st := strings.TrimSpace(line)
+		if st != "" && !strings.HasPrefix(st, ";") && !strings.HasPrefix(st, "[") {
+			if idx := strings.IndexByte(line, '='); idx > 0 {
+				k := strings.TrimSpace(line[:idx])
+				if val, ok := updates[k]; ok {
+					out = append(out, k+"="+val)
+					seen[k] = true
+					continue
+				}
+			}
+		}
+		out = append(out, line)
+	}
+	for _, k := range orderedKeys {
+		if !seen[k] {
+			out = append(out, k+"="+updates[k])
+		}
+	}
+	return os.WriteFile(iniPath, []byte(strings.Join(out, "\n")+"\n"), 0644)
+}
+
+var (
+	reInvalidChars   = regexp.MustCompile(`[\\/:*?"<>|\x00-\x1f]`)
+	reMultiSpace     = regexp.MustCompile(`\s+`)
+	reMultiUnderscore = regexp.MustCompile(`_{2,}`)
+	reEpgStrip       = regexp.MustCompile(`(?i)(?:\[(?:字|新|終|再|解|二|デ|S|SS|多|無|無料|生|初|HV|映|手|双|N|B|MV|5\.1|22\.2)\]|【(?:新|終|再|字|二|解|無|無料|生|初|映|HV)】|[\x{1F100}-\x{1F2FF}])`)
+	reCanonStrip     = regexp.MustCompile(`[\s\-_・･:：!！?？「」『』()（）\[\]/\\~～〜]+`)
+	reEpRangeCanon   = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?:[-~～〜・、,/&]+\s*(?:\d+(?:\.\d+)?\s*[-~～〜・、,/&]+\s*)*)(?P<n2>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])(?:\s*[_\s]\s*(?P<sub>.+))?$`)
+	reEpLegacyMulti  = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])\s*(?:[_\s]*(?:[-~～〜・、,/&]+\s*)?(?:#|第)\s*)(?P<n2>\d+(?:\.\d+)?)\s*(?:[話回夜幕章編講戦])?(?:\s*[_\s]\s*(?P<sub>.+))?$`)
+	reEpSingle       = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])(?:\s*[_\s]\s*(?P<sub>.+))?$`)
+	reRangeA         = regexp.MustCompile(`^(?P<prog>.+?)\s*[#＃]\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)(?:\s*[-－~～〜・、,/&＆]\s*[#＃]?\s*[0-9０-９]+(?:\.[0-9０-９]+)?)*\s*[-－~～〜・、,/&＆]\s*(?:[#＃]\s*)?(?P<num2>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
+	reRangeB         = regexp.MustCompile(`^(?P<prog>.+?)\s*第\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[話回夜幕章編講戦]\s*)?(?:[-－~～〜・、,/&＆]\s*(?:第\s*)?[0-9０-９]+(?:\.[0-9０-９]+)?\s*(?:[話回夜幕章編講戦]\s*)?)*[-－~～〜・、,/&＆]\s*(?:第\s*)?(?P<num2>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?P<unit>[話回夜幕章編講戦])\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
+	rePat1           = regexp.MustCompile(`^(?P<prog>.+?)\s*[#＃]\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
+	rePat2           = regexp.MustCompile(`^(?P<prog>.+?)\s*第\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?P<unit>[話回夜幕章編講戦])\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
+	rePat3           = regexp.MustCompile(`(?i)^(?P<prog>.+?)\s*(?:Episode|EP\.?|Ep\.?|STAGE|Story|Phase|Act|Case|Mission|Turn)\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[「『](?P<sub>[^」』]+)[」』]|[:：\-\s]+(?P<sub2>.+))?$`)
+	rePat4           = regexp.MustCompile(`^(?P<prog>.+?)\s*[（(]\s*(?P<num>[0-9０-９]{1,3})\s*[）)]\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
+	reHighlightSplit = regexp.MustCompile(`[▽▼]`)
+	reTemplateToken  = regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
+)
+
+func toHalfWidthASCII(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\u3000':
+			b.WriteByte(' ')
+		case r >= 0xFF01 && r <= 0xFF5E:
+			b.WriteRune(r - 0xFEE0)
+		case r == '～' || r == '〜':
+			b.WriteRune('~')
+		case r == '－' || r == '−':
+			b.WriteByte('-')
+		case r == '・' || r == '･':
+			b.WriteRune('・')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func SanitizeFilename(name string) string {
+	cleaned := reInvalidChars.ReplaceAllString(name, "_")
+	cleaned = reMultiSpace.ReplaceAllString(cleaned, " ")
+	cleaned = strings.TrimSpace(cleaned)
+	cleaned = strings.Trim(cleaned, ".")
+	runes := []rune(cleaned)
+	if len(runes) > 80 {
+		return string(runes[:80])
+	}
+	return cleaned
+}
+
+func formatEpNum(raw string) string {
+	norm := strings.TrimSpace(toHalfWidthASCII(raw))
+	if a, b, ok := strings.Cut(norm, "."); ok {
+		if n, err := strconv.Atoi(a); err == nil {
+			return fmt.Sprintf("%02d.%s", n, b)
+		}
+		return norm
+	}
+	if n, err := strconv.Atoi(norm); err == nil {
+		return fmt.Sprintf("%02d", n)
+	}
+	return norm
+}
+
+func NormalizeProgramName(name string) string {
+	cleaned := reEpgStrip.ReplaceAllString(name, "")
+	var b strings.Builder
+	for _, ch := range cleaned {
+		switch {
+		case (ch >= 0xFF10 && ch <= 0xFF19) || (ch >= 0xFF21 && ch <= 0xFF3A) || (ch >= 0xFF41 && ch <= 0xFF5A):
+			b.WriteRune(ch - 0xFEE0)
+		case ch == '\u3000':
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(ch)
+		}
+	}
+	norm := reMultiSpace.ReplaceAllString(b.String(), " ")
+	norm = strings.Trim(norm, " 　-ー:：・")
+	return SanitizeFilename(norm)
+}
+
+func CanonicalProgramKey(name string) string {
+	base := strings.ToLower(toHalfWidthASCII(reEpgStrip.ReplaceAllString(name, "")))
+	return reCanonStrip.ReplaceAllString(base, "")
+}
+
+func matchNamed(re *regexp.Regexp, s string) map[string]string {
+	m := re.FindStringSubmatch(s)
+	if m == nil {
+		return nil
+	}
+	res := make(map[string]string)
+	for i, name := range re.SubexpNames() {
+		if name != "" && i < len(m) {
+			res[name] = m[i]
+		}
+	}
+	return res
+}
+
+func NormalizeEpisodeDirName(epDir string) (string, string) {
+	raw := strings.TrimSpace(epDir)
+	if raw == "" {
+		return "", ""
+	}
+	norm := strings.TrimSpace(toHalfWidthASCII(raw))
+	for _, pat := range []*regexp.Regexp{reEpRangeCanon, reEpLegacyMulti} {
+		if gd := matchNamed(pat, norm); gd != nil {
+			n1 := formatEpNum(gd["n1"])
+			n2 := formatEpNum(gd["n2"])
+			unit := gd["unit"]
+			if unit == "" {
+				unit = "話"
+			}
+			sub := strings.Trim(gd["sub"], " _　:：-")
+			canon := fmt.Sprintf("第%s-%s%s", n1, n2, unit)
+			if sub != "" {
+				canon += "_" + sub
+			}
+			return SanitizeFilename(canon), fmt.Sprintf("ep:%s-%s%s", n1, n2, unit)
+		}
+	}
+	if gd := matchNamed(reEpSingle, norm); gd != nil {
+		n1 := formatEpNum(gd["n1"])
+		unit := gd["unit"]
+		if unit == "" {
+			unit = "話"
+		}
+		sub := strings.Trim(gd["sub"], " _　:：-")
+		canon := fmt.Sprintf("第%s%s", n1, unit)
+		if sub != "" {
+			canon += "_" + sub
+		}
+		return SanitizeFilename(canon), fmt.Sprintf("ep:%s%s", n1, unit)
+	}
+	return SanitizeFilename(raw), "raw:" + CanonicalProgramKey(raw)
+}
+
+func CanonicalEpisodeKey(epDir string) string {
+	_, key := NormalizeEpisodeDirName(epDir)
+	return key
+}
+
+func ParseProgramAndEpisode(eventName, channelName string) (string, string) {
+	raw := strings.TrimSpace(eventName)
+	cleaned := reEpgStrip.ReplaceAllString(raw, "")
+	cleaned = reMultiSpace.ReplaceAllString(strings.ReplaceAll(cleaned, "　", " "), " ")
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		prog := NormalizeProgramName(channelName)
+		if prog == "" {
+			prog = "Uncategorized"
+		}
+		return prog, time.Now().Format("20060102")
+	}
+
+	pats := []struct {
+		re          *regexp.Regexp
+		defaultUnit string
+	}{
+		{reRangeA, "話"},
+		{reRangeB, ""},
+		{rePat1, "話"},
+		{rePat2, ""},
+		{rePat3, "話"},
+		{rePat4, "話"},
+	}
+
+	for _, item := range pats {
+		gd := matchNamed(item.re, cleaned)
+		if gd == nil {
+			continue
+		}
+		prog := NormalizeProgramName(gd["prog"])
+		if prog == "" {
+			prog = "Uncategorized"
+		}
+		numStr := formatEpNum(gd["num"])
+		if gd["num2"] != "" {
+			numStr = numStr + "-" + formatEpNum(gd["num2"])
+		}
+		unit := gd["unit"]
+		if unit == "" {
+			unit = item.defaultUnit
+		}
+		if unit == "" {
+			unit = "話"
+		}
+		sub := gd["sub"]
+		if sub == "" {
+			sub = gd["sub2"]
+		}
+		sub = strings.Trim(sub, " 　:：-")
+		sub = strings.TrimSpace(reHighlightSplit.Split(sub, 2)[0])
+		epDir := fmt.Sprintf("第%s%s", numStr, unit)
+		if sub != "" {
+			epDir += "_" + sub
+		}
+		epCanon, _ := NormalizeEpisodeDirName(epDir)
+		return prog, epCanon
+	}
+
+	baseProg := reHighlightSplit.Split(cleaned, 2)[0]
+	prog := NormalizeProgramName(baseProg)
+	if prog == "" {
+		prog = NormalizeProgramName(channelName)
+	}
+	if prog == "" {
+		prog = "Uncategorized"
+	}
+	return prog, ""
+}
+
+func matchExistingSubdir(parent, targetName string, keyFn func(string) string) string {
+	if targetName == "" {
+		return targetName
+	}
+	if info, err := os.Stat(filepath.Join(parent, targetName)); err == nil && info.IsDir() {
+		return targetName
+	}
+	tgtKey := keyFn(targetName)
+	if tgtKey == "" {
+		return targetName
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return targetName
+	}
+	var matches []string
+	for _, ent := range entries {
+		if ent.IsDir() && keyFn(ent.Name()) == tgtKey {
+			matches = append(matches, ent.Name())
+		}
+	}
+	if len(matches) == 0 {
+		return targetName
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		a, b := matches[i], matches[j]
+		aDiff := a != targetName
+		bDiff := b != targetName
+		if aDiff != bDiff {
+			return !aDiff
+		}
+		aNoUnder := !strings.Contains(a, "_")
+		bNoUnder := !strings.Contains(b, "_")
+		if aNoUnder != bNoUnder {
+			return !aNoUnder
+		}
+		return len([]rune(a)) < len([]rune(b))
+	})
+	return matches[0]
+}
+
+func buildTemplateTokens(channel, event, tag, scene string, now time.Time) (map[string]string, string, string) {
+	progDir, epDir := ParseProgramAndEpisode(event, channel)
+	progClean := SanitizeFilename(progDir)
+	if progClean == "" {
+		progClean = "Uncategorized"
+	}
+	epClean := SanitizeFilename(epDir)
+	chClean := SanitizeFilename(channel)
+	if chClean == "" {
+		chClean = "UnknownCh"
+	}
+	evClean := SanitizeFilename(event)
+	if evClean == "" {
+		evClean = progClean
+	}
+	tokens := map[string]string{
+		"date":      now.Format("20060102"),
+		"date_dash": now.Format("2006-01-02"),
+		"year":      now.Format("2006"),
+		"month":     now.Format("01"),
+		"day":       now.Format("02"),
+		"time":      now.Format("150405"),
+		"ms":        fmt.Sprintf("%03d", now.Nanosecond()/1e6),
+		"program":   progClean,
+		"episode":   epClean,
+		"channel":   chClean,
+		"event":     evClean,
+		"tag":       SanitizeFilename(tag),
+		"scene":     SanitizeFilename(scene),
+	}
+	return tokens, progClean, epClean
+}
+
+func renderTokenStr(tmpl string, tokens map[string]string) string {
+	return reTemplateToken.ReplaceAllStringFunc(tmpl, func(m string) string {
+		key := m[1 : len(m)-1]
+		return tokens[key]
+	})
+}
+
+func ResolveOutputPathParts(
+	outDir, channel, event, tag string,
+	organizePtr *bool,
+	folderStructure string,
+	cfg *StudioConfig,
+	customSubdirTmpl, customFilenameTmpl *string,
+	scene string,
+	now time.Time,
+) (string, string, string, string) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	fs := ResolveEffectiveStructure(cfg, folderStructure, organizePtr)
+	tokens, progDir, epDir := buildTemplateTokens(channel, event, tag, scene, now)
+	stamp := tokens["date"] + "_" + tokens["time"] + "_" + tokens["ms"]
+	tagClean := tokens["tag"]
+
+	d := outDir
+	var parts []string
+
+	switch fs {
+	case "program_episode":
+		if progDir != "" {
+			progDir = matchExistingSubdir(d, progDir, CanonicalProgramKey)
+			d = filepath.Join(d, progDir)
+		}
+		if epDir != "" {
+			epDir = matchExistingSubdir(d, epDir, CanonicalEpisodeKey)
+			d = filepath.Join(d, epDir)
+		}
+		parts = []string{stamp}
+		if tagClean != "" {
+			parts = append(parts, tagClean)
+		}
+	case "flat":
+		parts = []string{stamp}
+		if ch := SanitizeFilename(channel); ch != "" {
+			parts = append(parts, ch)
+		}
+		if ev := SanitizeFilename(event); ev != "" {
+			parts = append(parts, ev)
+		}
+		if tagClean != "" {
+			parts = append(parts, tagClean)
+		}
+	case "program":
+		if progDir != "" {
+			progDir = matchExistingSubdir(d, progDir, CanonicalProgramKey)
+			d = filepath.Join(d, progDir)
+		}
+		parts = []string{stamp}
+		if epDir != "" {
+			parts = append(parts, epDir)
+		}
+		if tagClean != "" {
+			parts = append(parts, tagClean)
+		}
+	case "date_program":
+		d = filepath.Join(d, tokens["date_dash"])
+		if progDir != "" {
+			progDir = matchExistingSubdir(d, progDir, CanonicalProgramKey)
+			d = filepath.Join(d, progDir)
+		}
+		parts = []string{stamp}
+		if epDir != "" {
+			parts = append(parts, epDir)
+		}
+		if tagClean != "" {
+			parts = append(parts, tagClean)
+		}
+	case "custom":
+		subTmpl := `{program}\{episode}`
+		fileTmpl := "{date}_{time}_{ms}"
+		if cfg != nil {
+			subTmpl = cfg.CustomSubdirTemplate
+			if cfg.CustomFilenameTemplate != "" {
+				fileTmpl = cfg.CustomFilenameTemplate
+			}
+		}
+		if customSubdirTmpl != nil {
+			subTmpl = *customSubdirTmpl
+		}
+		if customFilenameTmpl != nil && *customFilenameTmpl != "" {
+			fileTmpl = *customFilenameTmpl
+		}
+		for _, rawSeg := range strings.FieldsFunc(subTmpl, func(r rune) bool { return r == '\\' || r == '/' }) {
+			rendered := strings.Trim(renderTokenStr(rawSeg, tokens), " 　._-")
+			rendered = reMultiUnderscore.ReplaceAllString(rendered, "_")
+			segClean := SanitizeFilename(rendered)
+			if segClean != "" && segClean != "." && segClean != ".." {
+				d = filepath.Join(d, segClean)
+			}
+		}
+		rawStem := renderTokenStr(fileTmpl, tokens)
+		rawStem = reMultiUnderscore.ReplaceAllString(rawStem, "_")
+		rawStem = strings.Trim(rawStem, " 　._-")
+		stemClean := SanitizeFilename(rawStem)
+		if stemClean == "" {
+			stemClean = stamp
+		}
+		if tagClean != "" && !strings.Contains(fileTmpl, "{tag}") {
+			stemClean += "_" + tagClean
+		}
+		return d, stemClean, progDir, epDir
+	default:
+		parts = []string{stamp}
+	}
+
+	var nonEmpty []string
+	for _, p := range parts {
+		if p != "" {
+			nonEmpty = append(nonEmpty, p)
+		}
+	}
+	base := strings.Join(nonEmpty, "_")
+	if base == "" {
+		base = stamp
+	}
+	return d, base, progDir, epDir
+}
+
+func BuildOutputPath(
+	outDir, ext, channel, event, tag string,
+	organizePtr *bool,
+	folderStructure string,
+	cfg *StudioConfig,
+	scene string,
+) (string, error) {
+	d, base, _, _ := ResolveOutputPathParts(outDir, channel, event, tag, organizePtr, folderStructure, cfg, nil, nil, scene, time.Now())
+	if err := os.MkdirAll(d, 0755); err != nil {
+		return "", err
+	}
+	ext = strings.TrimPrefix(ext, ".")
+	cand := filepath.Join(d, base+"."+ext)
+	idx := 2
+	for {
+		if _, err := os.Stat(cand); os.IsNotExist(err) {
+			return cand, nil
+		}
+		cand = filepath.Join(d, fmt.Sprintf("%s_%d.%s", base, idx, ext))
+		idx++
+	}
+}
+
+func ResolveOutputPreview(
+	cfg StudioConfig,
+	kind, channel, event, outDirOverride, folderStructure string,
+	customSubdirTmpl, customFilenameTmpl *string,
+	ext, tag string,
+) map[string]any {
+	outDir := strings.TrimSpace(outDirOverride)
+	if outDir == "" {
+		switch kind {
+		case "gif":
+			outDir = cfg.GifOutputDir
+		case "clip":
+			outDir = cfg.ClipOutputDir
+		default:
+			outDir = cfg.StillOutputDir
+		}
+	}
+	useExt := strings.TrimPrefix(strings.TrimSpace(ext), ".")
+	if useExt == "" {
+		switch kind {
+		case "gif":
+			useExt = "gif"
+		case "clip":
+			useExt = "mp4"
+		default:
+			useExt = "png"
+		}
+	}
+	fs := ResolveEffectiveStructure(&cfg, folderStructure, nil)
+	dir, stem, progDir, epDir := ResolveOutputPathParts(
+		outDir, channel, event, tag, nil, fs, &cfg, customSubdirTmpl, customFilenameTmpl, "", time.Now(),
+	)
+	fname := stem + "." + useExt
+	return map[string]any{
+		"ok":              true,
+		"kind":            kind,
+		"baseDir":         outDir,
+		"dir":             dir,
+		"filename":        fname,
+		"fullPath":        filepath.Join(dir, fname),
+		"program":         progDir,
+		"episode":         epDir,
+		"folderStructure": fs,
+	}
+}
+
+func safeMoveTree(srcDir, dstDir string) int {
+	absSrc, _ := filepath.Abs(srcDir)
+	absDst, _ := filepath.Abs(dstDir)
+	if strings.EqualFold(absSrc, absDst) {
+		return 0
+	}
+	_ = os.MkdirAll(dstDir, 0755)
+	moved := 0
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return 0
+	}
+	for _, ent := range entries {
+		sp := filepath.Join(srcDir, ent.Name())
+		if ent.IsDir() {
+			moved += safeMoveTree(sp, filepath.Join(dstDir, ent.Name()))
+			_ = os.Remove(sp)
+		} else {
+			ext := filepath.Ext(ent.Name())
+			stem := strings.TrimSuffix(ent.Name(), ext)
+			cand := filepath.Join(dstDir, ent.Name())
+			idx := 2
+			for {
+				if _, err := os.Stat(cand); os.IsNotExist(err) {
+					break
+				}
+				cand = filepath.Join(dstDir, fmt.Sprintf("%s_%d%s", stem, idx, ext))
+				idx++
+			}
+			if os.Rename(sp, cand) == nil {
+				moved++
+			}
+		}
+	}
+	_ = os.Remove(srcDir)
+	return moved
+}
+
+func NormalizeAndMergeOutputDirs(baseDir string, skipAbs map[string]bool) map[string]any {
+	renamed := []string{}
+	merged := []string{}
+	movedFiles := 0
+	info, err := os.Stat(baseDir)
+	if err != nil || !info.IsDir() {
+		return map[string]any{"baseDir": baseDir, "renamedDirs": renamed, "mergedDirs": merged, "movedFiles": 0}
+	}
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return map[string]any{"baseDir": baseDir, "renamedDirs": renamed, "mergedDirs": merged, "movedFiles": 0}
+	}
+	progGroups := make(map[string][]string)
+	for _, ent := range entries {
+		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		p := filepath.Join(baseDir, ent.Name())
+		abs, _ := filepath.Abs(p)
+		if skipAbs[strings.ToLower(abs)] {
+			continue
+		}
+		k := CanonicalProgramKey(ent.Name())
+		if k != "" {
+			progGroups[k] = append(progGroups[k], p)
+		}
+	}
+	var mergedProgDirs []string
+	for _, dirs := range progGroups {
+		sort.Strings(dirs)
+		bestName := filepath.Base(dirs[0])
+		bestScore := [3]int{99, 99, 9999}
+		for _, d := range dirs {
+			orig := filepath.Base(d)
+			canon := NormalizeProgramName(orig)
+			if canon == "" {
+				canon = orig
+			}
+			sc := [3]int{b2i(strings.Contains(canon, " ")), b2i(canon != orig), len([]rune(canon))}
+			if lessScore(sc, bestScore) {
+				bestScore = sc
+				bestName = canon
+			}
+		}
+		targetDir := filepath.Join(baseDir, bestName)
+		if len(dirs) > 1 || filepath.Base(dirs[0]) != bestName {
+			for _, src := range dirs {
+				absS, _ := filepath.Abs(src)
+				absT, _ := filepath.Abs(targetDir)
+				if strings.EqualFold(absS, absT) {
+					continue
+				}
+				if st, err := os.Stat(targetDir); err == nil && st.IsDir() {
+					movedFiles += safeMoveTree(src, targetDir)
+					merged = append(merged, filepath.Base(src)+" -> "+bestName)
+				} else if os.Rename(src, targetDir) == nil {
+					renamed = append(renamed, filepath.Base(src)+" -> "+bestName)
+				}
+			}
+		}
+		mergedProgDirs = append(mergedProgDirs, targetDir)
+	}
+
+	for _, pdir := range mergedProgDirs {
+		absP, _ := filepath.Abs(pdir)
+		if skipAbs[strings.ToLower(absP)] {
+			continue
+		}
+		subs, err := os.ReadDir(pdir)
+		if err != nil {
+			continue
+		}
+		epGroups := make(map[string][]string)
+		for _, sub := range subs {
+			if !sub.IsDir() {
+				continue
+			}
+			sp := filepath.Join(pdir, sub.Name())
+			absS, _ := filepath.Abs(sp)
+			if skipAbs[strings.ToLower(absS)] {
+				continue
+			}
+			_, ek := NormalizeEpisodeDirName(sub.Name())
+			if ek != "" {
+				epGroups[ek] = append(epGroups[ek], sp)
+			}
+		}
+		for _, edirs := range epGroups {
+			sort.Strings(edirs)
+			bestEp := filepath.Base(edirs[0])
+			bestScore := [3]int{99, 99, 9999}
+			for _, d := range edirs {
+				orig := filepath.Base(d)
+				canon, _ := NormalizeEpisodeDirName(orig)
+				if canon == "" {
+					canon = orig
+				}
+				sc := [3]int{b2i(!strings.Contains(canon, "_")), b2i(canon != orig), len([]rune(canon))}
+				if lessScore(sc, bestScore) {
+					bestScore = sc
+					bestEp = canon
+				}
+			}
+			targetEp := filepath.Join(pdir, bestEp)
+			if len(edirs) > 1 || filepath.Base(edirs[0]) != bestEp {
+				for _, src := range edirs {
+					absS, _ := filepath.Abs(src)
+					absT, _ := filepath.Abs(targetEp)
+					if strings.EqualFold(absS, absT) {
+						continue
+					}
+					if st, err := os.Stat(targetEp); err == nil && st.IsDir() {
+						movedFiles += safeMoveTree(src, targetEp)
+						merged = append(merged, filepath.Base(pdir)+`\`+filepath.Base(src)+" -> "+filepath.Base(pdir)+`\`+bestEp)
+					} else if os.Rename(src, targetEp) == nil {
+						renamed = append(renamed, filepath.Base(pdir)+`\`+filepath.Base(src)+" -> "+filepath.Base(pdir)+`\`+bestEp)
+					}
+				}
+			}
+		}
+	}
+
+	return map[string]any{
+		"baseDir":     baseDir,
+		"renamedDirs": renamed,
+		"mergedDirs":  merged,
+		"movedFiles":  movedFiles,
+	}
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func lessScore(a, b [3]int) bool {
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
+func atomicWriteJSON(path string, v any) error {
+	_ = os.MkdirAll(filepath.Dir(path), 0755)
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := strings.TrimSuffix(path, filepath.Ext(path)) + ".tmp.json"
+	if err := os.WriteFile(tmp, b, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func IsNumericASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}

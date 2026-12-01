@@ -1,0 +1,57 @@
+version: 2
+
+project_name: tvt-clip-studio
+
+builds:
+  - id: tvtclipstudio
+    dir: src/server
+    main: .
+    binary: dist/tvtclipstudio
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - windows
+    goarch:
+      - amd64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -H=windowsgui
+
+archives:
+  - id: win64-bundle
+    ids:
+      - tvtclipstudio
+    formats:
+      - zip
+    name_template: "tvt-clip-studio-{{ .Tag }}-win64"
+    wrap_in_directory: false
+    files:
+      - src: build/TVTClipStudio.tvtp
+        dst: dist
+        strip_parent: true
+      - Setup_TVTClipStudio.bat
+      - Uninstall_TVTClipStudio.bat
+      - TVTClipStudio.ini.example
+      - README.md
+      - docs/*
+      - scripts/*
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+release:
+  github:
+    owner: tomtwinkle
+    name: tvt-clip-studio
+  draft: false
+  prerelease: auto

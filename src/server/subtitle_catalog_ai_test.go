@@ -1,0 +1,164 @@
+package main
+
+import (
+	"image"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSubtitleSRTAndLookup(t *testing.T) {
+	rawSRT := strings.Join([]string{
+		"1",
+		"00:00:05,000 --> 00:00:08,500",
+		"<b>こんにちは</b>",
+		"今日の放送",
+		"",
+		"2",
+		"00:00:12,000 --> 00:00:14,000",
+		"次のシーンです",
+	}, "\n")
+
+	cues := parseSRTCues(rawSRT)
+	if len(cues) != 2 {
+		t.Fatalf("expected 2 cues, got %d", len(cues))
+	}
+	if !strings.Contains(cues[0].Text, "こんにちは") || strings.Contains(cues[0].Text, "<b>") {
+		t.Errorf("unexpected cue[0] text: %q", cues[0].Text)
+	}
+	if got := LookupDialogueAt(cues, 6.0); !strings.Contains(got, "こんにちは") {
+		t.Errorf("LookupDialogueAt(6.0): got %q", got)
+	}
+	// Nearest cue fallback within +-1.8s
+	if got := LookupDialogueAt(cues, 11.0); !strings.Contains(got, "次のシーン") {
+		t.Errorf("LookupDialogueAt nearest fallback(11.0): got %q", got)
+	}
+	if got := LookupDialogueRange(cues, 4.0, 15.0); !strings.Contains(got, "こんにちは") || !strings.Contains(got, "次のシーン") {
+		t.Errorf("LookupDialogueRange: got %q", got)
+	}
+	if merged := MergeDialogueText("A\nB", "B\nC"); merged != "A\nB\nC" {
+		t.Errorf("MergeDialogueText dedupe failed: %q", merged)
+	}
+}
+
+func TestLocalAIHelpers(t *testing.T) {
+	fenced := "<think>思考中</think>\n```json\n{\"caption\":\"笑顔の人物\",\"cutType\":\"表情・アップ\",\"tags\":[\"#笑顔\",\"風景\",\"笑顔\"],\"ocr\":\"第1話\"}\n```"
+	res := parseAIAnalysisJSON(fenced)
+	if res.Caption != "笑顔の人物" || res.CutType != "表情・アップ" || res.OCR != "第1話" || len(res.Tags) != 2 {
+		t.Fatalf("parseAIAnalysisJSON fenced failed: %+v", res)
+	}
+
+	plain := parseAIAnalysisJSON("ただのテキスト応答")
+	if plain.Caption != "ただのテキスト応答" {
+		t.Errorf("parseAIAnalysisJSON plain fallback failed: %+v", plain)
+	}
+
+	tags := cleanAITags([]string{"#ABC", "ABC", "", "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふ", " 有効 "})
+	if len(tags) != 2 || tags[0] != "ABC" || tags[1] != "有効" {
+		t.Errorf("cleanAITags failed: %v", tags)
+	}
+
+	big := image.NewRGBA(image.Rect(0, 0, 1600, 900))
+	resized := resizeForVision(big, 800)
+	if resized.Bounds().Dx() != 800 || resized.Bounds().Dy() != 450 {
+		t.Errorf("resizeForVision failed: %v", resized.Bounds())
+	}
+
+	// resolveVLMModels prefers matching model and Q8_0 mmproj over F16
+	baseDir := t.TempDir()
+	vlmDir := filepath.Join(baseDir, "Tools", "models", "vlm")
+	if err := os.MkdirAll(vlmDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mkGGUF := func(name string) string {
+		p := filepath.Join(vlmDir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(32 * 1024 * 1024); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		return p
+	}
+	mPath := mkGGUF("Qwen3VL-4B-Instruct-Q4_K_M.gguf")
+	q8MM := mkGGUF("mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf")
+	_ = mkGGUF("mmproj-Qwen3VL-4B-Instruct-F16.gguf")
+
+	gotM, gotMM := resolveVLMModels(baseDir, "Qwen3VL-4B-Instruct-Q4_K_M.gguf")
+	if gotM != mPath || gotMM != q8MM {
+		t.Errorf("resolveVLMModels got (%q, %q), want (%q, %q)", gotM, gotMM, mPath, q8MM)
+	}
+}
+
+func TestCatalogPureHelpers(t *testing.T) {
+	// sqlText wraps UTF-8 via Base64 decode() so SQL quotes & Japanese text never inject/corrupt
+	s := sqlText("O'Reilly 日本語'; DROP TABLE media_items;--")
+	if !strings.HasPrefix(s, "decode(from_base64('") || strings.Contains(s, "DROP TABLE") {
+		t.Errorf("sqlText not base64-encoded: %s", s)
+	}
+
+	if normalizeSearchText("ｻﾝﾌﾟﾙ ﾄﾞﾗﾏ　０１") == "" {
+		t.Errorf("normalizeSearchText returned empty")
+	}
+	if CanonicalFileID(`C:\test\a.png`) != CanonicalFileID(`c:\test\a.png`) {
+		t.Errorf("CanonicalFileID should be case-insensitive on Windows paths")
+	}
+
+	blob := buildSearchBlob(CatalogRecord{
+		Program:  "サンプルドラマ",
+		Episode:  "第01話",
+		Dialogue: "おはよう",
+		Tags:     "笑顔, 屋外",
+	})
+	if !strings.Contains(blob, "サンプルドラマ") || !strings.Contains(blob, "おはよう") {
+		t.Errorf("buildSearchBlob missing terms: %q", blob)
+	}
+
+	where := buildWhereClause(CatalogQuery{
+		MediaType: "still",
+		Program:   "サンプルドラマ",
+		Episode:   "1",
+		DateFrom:  "2026-12-01",
+		DateTo:    "2026-12-02",
+		Dialogue:  "おはよう",
+		Q:         "笑顔",
+	})
+	for _, want := range []string{"media_type =", "capture_date >= DATE '2026-12-01'", "capture_date <= DATE '2026-12-02'", "AND"} {
+		if !strings.Contains(where, want) {
+			t.Errorf("buildWhereClause missing %q in %q", want, where)
+		}
+	}
+
+	// Regression: parseXMPPacketFields must unwrap <rdf:Bag><rdf:li>...</rdf:li></rdf:Bag> inside Scene
+	xmp := `<x:xmpmeta><rdf:RDF><rdf:Description>` +
+		`<dc:title><rdf:Alt><rdf:li>サンプルドラマ &amp; テスト</rdf:li></rdf:Alt></dc:title>` +
+		`<Iptc4xmpCore:Scene><rdf:Bag><rdf:li>通常カット</rdf:li></rdf:Bag></Iptc4xmpCore:Scene>` +
+		`<dc:subject><rdf:Bag><rdf:li>笑顔</rdf:li><rdf:li>屋外</rdf:li></rdf:Bag></dc:subject>` +
+		`</rdf:Description></rdf:RDF></x:xmpmeta>`
+	title, _, sceneCut, _, subjects := parseXMPPacketFields(xmp)
+	if title != "サンプルドラマ & テスト" {
+		t.Errorf("title got %q", title)
+	}
+	if sceneCut != "通常カット" || strings.Contains(sceneCut, "<rdf:") {
+		t.Errorf("sceneCut rdf:Bag regression: got %q", sceneCut)
+	}
+	if len(subjects) != 2 || subjects[0] != "笑顔" {
+		t.Errorf("subjects got %v", subjects)
+	}
+
+	rootDir := filepath.Join(t.TempDir(), "Capture")
+	fp := filepath.Join(rootDir, "サンプルドラマ", "第01話_はじまり", "img.png")
+	prog, ep := inferProgramEpisodeFromPath(fp, []string{rootDir})
+	if prog != "サンプルドラマ" || ep != "第01話_はじまり" {
+		t.Errorf("inferProgramEpisodeFromPath got (%q, %q)", prog, ep)
+	}
+	if mt := inferMediaTypeFromPathAndMeta("out_panorama.png", "png", "", ""); mt != "panorama" {
+		t.Errorf("inferMediaType panorama got %q", mt)
+	}
+	if mt := inferMediaTypeFromPathAndMeta("clip.gif", "gif", "", ""); mt != "gif" {
+		t.Errorf("inferMediaType gif got %q", mt)
+	}
+}

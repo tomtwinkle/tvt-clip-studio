@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server-test:
+    name: server-test
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: src/server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: src/server/go.mod
+      - name: Run Go tests
+        shell: pwsh
+        run: |
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          $env:CGO_ENABLED = '0'
+          go test -count=1 -v -cover ./...
+      - name: Run go vet and build binary
+        shell: pwsh
+        run: |
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          $env:CGO_ENABLED = '0'
+          go vet ./...
+          New-Item -ItemType Directory -Force -Path ..\..\dist | Out-Null
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o ..\..\dist\tvtclipstudio.exe .
+          go version -m ..\..\dist\tvtclipstudio.exe
+
+  plugin-test:
+    name: plugin-test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify x86_64 g++ toolchain
+        shell: cmd
+        run: |
+          g++ --version
+          g++ -dumpmachine
+      - name: Run C++20 plugin test suite
+        shell: cmd
+        working-directory: src/plugin
+        run: test_plugin.bat
+      - name: Build TVTClipStudio.tvtp and verify exports
+        shell: cmd
+        working-directory: src/plugin
+        run: build_plugin.bat
+
+  installer-check:
+    name: installer-check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify install.ps1 UTF-8 BOM and PowerShell AST syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Resolve-Path 'scripts\install.ps1'
+          $bytes = [System.IO.File]::ReadAllBytes($path)
+          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+            throw 'scripts/install.ps1 must start with UTF-8 BOM (EF BB BF) for PowerShell 5.1 compatibility.'
+          }
+          if ($bytes.Length -ge 6 -and $bytes[3] -eq 0xEF -and $bytes[4] -eq 0xBB -and $bytes[5] -eq 0xBF) {
+            throw 'scripts/install.ps1 has duplicate UTF-8 BOM.'
+          }
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile($path.Path, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            throw "PowerShell syntax check failed with $($errors.Count) error(s)."
+          }
+          Write-Host 'install.ps1 UTF-8 BOM and PowerShell AST syntax verified (0 errors).'

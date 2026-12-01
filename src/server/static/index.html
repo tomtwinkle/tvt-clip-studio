@@ -1,0 +1,840 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TVT Clip Studio</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">TVT</span>
+        <div>
+          <div class="brand-title-row">
+            <span class="brand-title">TVT Clip Studio</span>
+            <span class="status-pill ok" id="connBadge">接続OK</span>
+          </div>
+          <div class="meta-line" id="mediaMeta">待機中 — TVTest64 から [X] で取り込むかファイルを開いてください</div>
+        </div>
+      </div>
+
+      <nav class="view-nav" aria-label="画面切替">
+        <button type="button" id="navStudio" class="view-nav-btn active">🎬 スタジオ</button>
+        <button type="button" id="navCatalog" class="view-nav-btn">🔎 ライブラリ</button>
+        <button type="button" id="navOptions" class="view-nav-btn">⚙ オプション</button>
+      </nav>
+
+      <div class="topbar-controls studio-only-ctrl">
+        <label class="ctrl-group">
+          <span>クロップ</span>
+          <select id="cropAspectSelect">
+            <option value="off" selected>解除</option>
+            <option value="free">自由選択</option>
+            <option value="16:9">16:9</option>
+            <option value="4:3">4:3</option>
+            <option value="1:1">1:1</option>
+            <option value="9:16">9:16 (縦長)</option>
+          </select>
+        </label>
+
+        <select id="snapshotSelect" class="snap-select" title="保持されたXスナップショット履歴">
+          <option value="">直近スナップショット...</option>
+        </select>
+        <button type="button" id="btnPinSession" class="btn btn-secondary" title="このスナップショットを自動削除から保護">📌 保護</button>
+        <button type="button" id="btnOpenFile" class="btn btn-secondary">ファイルを開く</button>
+      </div>
+    </header>
+
+    <!-- Main Studio Workspace -->
+    <main class="workspace" id="studioView">
+      <!-- Left: Viewer & Timeline -->
+      <section class="stage-col">
+        <div class="viewer-wrap" id="viewerWrap">
+          <canvas id="previewCanvas" width="1920" height="1080"></canvas>
+          <div class="empty-overlay" id="emptyOverlay">
+            <div class="empty-card">
+              <h2>TS / 動画がまだ読み込まれていません</h2>
+              <p>TVTest64 で視聴中に <b>[X]</b> キーで設定時間分（初期5分）、<b>[Shift + X]</b> で最大30分のTSが瞬時に読み込まれます。<br>録画済み <code>.ts</code> / <code>.mp4</code> ファイルを開くこともできます。</p>
+              <button type="button" id="btnEmptyOpen" class="btn btn-primary">TS / 動画ファイルを選択</button>
+            </div>
+          </div>
+          <div class="hud-badge" id="hudTime">00:00.000 / 00:00.000</div>
+          <div class="hud-crop" id="hudCrop" style="display:none;"></div>
+        </div>
+
+        <!-- Frame Picker Drawer -->
+        <div class="picker-drawer" id="pickerDrawer" style="display:none;">
+          <div class="picker-header">
+            <span>ベストフレーム連続ピッカー (クリックで即移動)</span>
+            <div class="picker-actions">
+              <button type="button" id="btnRefreshPicker" class="btn btn-sm btn-secondary">前後15コマ更新</button>
+              <button type="button" id="btnClosePicker" class="btn btn-sm btn-secondary">閉じる</button>
+            </div>
+          </div>
+          <div class="picker-strip" id="pickerStrip"></div>
+        </div>
+
+        <!-- Transport + Audio + Range Status -->
+        <div class="transport-bar">
+          <div class="transport-btns">
+            <button type="button" class="btn btn-sm btn-secondary long-vid-only" data-step="-60.0" style="display:none;">-1m</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-step="-5.0">-5s</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-step="-1.0">-1s</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-frames="-10">-10f</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-frames="-1" title="← キー">◀ -1f</button>
+            <button type="button" id="btnPlay" class="btn btn-sm btn-primary" title="Space">▶ 再生</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-frames="1" title="→ キー">+1f ▶</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-frames="10">+10f</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-step="1.0">+1s</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-step="5.0">+5s</button>
+            <button type="button" class="btn btn-sm btn-secondary long-vid-only" data-step="60.0" style="display:none;">+1m</button>
+            <button type="button" id="btnLatest" class="btn btn-sm btn-secondary">最新</button>
+          </div>
+
+          <div class="audio-controls">
+            <button type="button" id="btnAudioMute" class="btn btn-sm btn-secondary" title="音声ミュート切替 (M)">🔊</button>
+            <input type="range" id="audioVolume" class="audio-vol" min="0" max="1" step="0.05" value="0.8" title="プレビュー音量" />
+            <span id="audioStatus" class="audio-status"></span>
+          </div>
+
+          <div class="range-btns">
+            <span class="range-readout" id="rangeReadout">区間: 0.00s 〜 0.00s (0.00s)</span>
+            <div class="zoom-group long-vid-only" id="timelineZoomGroup" style="display:none;" title="タイムライン表示倍率">
+              <button type="button" class="btn btn-xs btn-secondary zoom-btn active" data-zoom="all">全体</button>
+              <button type="button" class="btn btn-xs btn-secondary zoom-btn" data-zoom="2m">±1分</button>
+              <button type="button" class="btn btn-xs btn-secondary zoom-btn" data-zoom="20s">±10秒</button>
+            </div>
+            <button type="button" id="btnTogglePicker" class="btn btn-sm btn-secondary">連写ピッカー</button>
+          </div>
+        </div>
+
+        <audio id="previewAudio" preload="auto" style="display:none;"></audio>
+
+        <!-- Timeline with Filmstrip, Audio Waveform & Multi-Segment Selector -->
+        <div class="timeline-box" id="timelineTrack" title="ドラッグ: 開始/終了選択 / Ctrl+ドラッグ: 離れた区間を追加 / 端ドラッグ: フレーム微調整">
+          <div class="filmstrip-bg" id="filmstripBg"></div>
+          <canvas id="waveformCanvas" class="waveform-bg"></canvas>
+          <div id="timelineSegments"></div>
+          <div class="timeline-playhead" id="timelinePlayhead">
+            <div class="playhead-cap"></div>
+          </div>
+        </div>
+
+        <!-- Multi-Segment & Frame-Fine-Tune Bar -->
+        <div class="segment-bar" id="segmentBar">
+          <div class="seg-chips" id="segmentChips"></div>
+          <div class="seg-controls">
+            <div class="seg-nudge-group">
+              <span class="seg-lbl">開始</span>
+              <button type="button" id="btnSetIn" class="btn btn-xs btn-accent" title="現在表示中のフレームを開始フレームに揃える (I)">現在へ (I)</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="btnStartMinus">-1f</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="btnStartPlus">+1f</button>
+            </div>
+            <div class="seg-nudge-group">
+              <span class="seg-lbl">移動</span>
+              <button type="button" class="btn btn-xs btn-secondary" id="btnMoveMinus">◀1f</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="btnMovePlus">1f▶</button>
+            </div>
+            <div class="seg-nudge-group">
+              <span class="seg-lbl">終了</span>
+              <button type="button" class="btn btn-xs btn-secondary" id="btnEndMinus">-1f</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="btnEndPlus">+1f</button>
+              <button type="button" id="btnSetOut" class="btn btn-xs btn-accent" title="現在表示中のフレームを終了フレームに揃える (O)">現在へ (O)</button>
+            </div>
+            <button type="button" class="btn btn-xs btn-accent" id="btnAddSeg" title="現在位置から離れた別区間を追加">+ 区間追加</button>
+            <button type="button" class="btn btn-xs btn-primary" id="btnPlaySegments" title="選択区間を連続プレビュー再生">▶ 結合再生</button>
+            <button type="button" class="btn btn-xs btn-secondary" id="btnResetSegs" title="区間を1つにリセット">リセット</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Streamlined Export Panel -->
+      <aside class="panel-col">
+        <div class="tabs">
+          <button type="button" class="tab-btn active" data-tab="still">静止画</button>
+          <button type="button" class="tab-btn" data-tab="stitch">パノラマ</button>
+          <button type="button" class="tab-btn" data-tab="gif">GIF</button>
+          <button type="button" class="tab-btn" data-tab="clip">動画</button>
+        </div>
+
+        <!-- Compact Save Path Summary Bar -->
+        <div class="save-mini-bar">
+          <div class="save-mini-info">
+            <span class="save-card-title" id="saveCardLabel">保存先 (静止画)</span>
+            <div class="save-preview compact" id="savePathPreview" title="">保存先プレビュー読み込み中...</div>
+          </div>
+          <div class="save-mini-actions">
+            <button type="button" id="btnQuickOpenDir" class="btn btn-xs btn-secondary">開く</button>
+            <button type="button" class="btn btn-xs btn-secondary" data-open-options="paths">⚙ 変更</button>
+          </div>
+        </div>
+
+        <!-- TAB 1: STILL -->
+        <div class="tab-pane active" id="tab-still">
+          <div class="opt-summary-bar">
+            <span id="stillSummaryText" class="opt-summary-text">AI アニメ高画質 / PNG / メタ埋込ON</span>
+            <button type="button" class="btn btn-xs btn-secondary" data-open-options="still">⚙ 設定</button>
+          </div>
+
+          <div class="meta-card">
+            <div class="meta-card-head">
+              <span>検索メタデータ (Googleフォト / Drive)</span>
+              <button type="button" id="btnClearSceneMeta" class="btn btn-xs btn-secondary">クリア</button>
+            </div>
+            <div class="scene-chips" id="sceneChips">
+              <button type="button" class="scene-chip" data-scene-tag="名シーン">名シーン</button>
+              <button type="button" class="scene-chip" data-scene-tag="表情・アップ">表情・アップ</button>
+              <button type="button" class="scene-chip" data-scene-tag="全身">全身</button>
+              <button type="button" class="scene-chip" data-scene-tag="OP">OP</button>
+              <button type="button" class="scene-chip" data-scene-tag="ED">ED</button>
+              <button type="button" class="scene-chip" data-scene-tag="アイキャッチ">アイキャッチ</button>
+              <button type="button" class="scene-chip" data-scene-tag="予告">予告</button>
+              <button type="button" class="scene-chip" data-scene-tag="テロップ・字幕">テロップ・字幕</button>
+              <button type="button" class="scene-chip" data-scene-tag="背景・風景">背景・風景</button>
+              <button type="button" class="scene-chip" data-scene-tag="アクション">アクション</button>
+            </div>
+            <div class="meta-note-row">
+              <input type="text" id="stillSceneNote" placeholder="シーン・画像内容メモ (例: キャラ名・解説)" />
+              <button type="button" id="btnAiAnalyzeFrame" class="btn btn-xs btn-accent" title="ローカルAI (VLM) で現在のフレームを分析してメモ・タグ自動入力">🤖 AI分析</button>
+              <button type="button" id="btnOcrFrame" class="btn btn-xs btn-secondary" title="画面内の字幕・テロップ文字をWindows OCRで読取">文字OCR</button>
+            </div>
+            <div class="meta-note-row">
+              <input type="text" id="stillDialogue" placeholder="セリフ・字幕 (ARIB字幕があれば保存時に自動取得)" />
+              <button type="button" id="btnLoadSubtitle" class="btn btn-xs btn-secondary" title="現在位置付近のARIB放送字幕を読み込む">💬 字幕読込</button>
+            </div>
+            <input type="text" id="stillSceneTags" placeholder="追加検索タグ (スペース/カンマ区切り)" />
+          </div>
+
+          <div class="action-stack">
+            <button type="button" id="btnSaveStill" class="btn btn-primary btn-lg">静止画を保存 (S)</button>
+            <button type="button" id="btnCopyFrame" class="btn btn-secondary">現在のフレームをコピー (Ctrl+C)</button>
+            <button type="button" id="btnBurstSave" class="btn btn-secondary">前後9コマを連番PNG保存</button>
+          </div>
+        </div>
+
+        <!-- TAB 2: STITCH (PANORAMA) -->
+        <div class="tab-pane" id="tab-stitch">
+          <div class="opt-summary-bar">
+            <span id="stitchSummaryText" class="opt-summary-text">12fps解析 / ロゴ軽減ON / 自動トリムON / PNG</span>
+            <button type="button" class="btn btn-xs btn-secondary" data-open-options="still">⚙ 設定</button>
+          </div>
+
+          <div class="action-stack">
+            <button type="button" id="btnDetectScroll" class="btn btn-secondary">🔍 スクロールシーンを自動検知</button>
+          </div>
+
+          <div class="stitch-list" id="stitchCandidates">
+            <div class="stitch-empty">アニメの背景パン・スクロールカットを自動検知して1枚のパノラマ画像に結合します。「🔍 スクロールシーンを自動検知」を押すか、手動で区間を指定してください。</div>
+          </div>
+
+          <div class="seg-summary" id="stitchSegSummary">結合区間: 0.00s 〜 0.00s (0.00s)</div>
+          <div class="snap-range-row">
+            <button type="button" class="btn btn-sm btn-accent" data-snap-edge="start" title="現在表示中のフレームを開始フレームに揃える (I)">⏮ 現在フレームを開始に</button>
+            <button type="button" class="btn btn-sm btn-accent" data-snap-edge="end" title="現在表示中のフレームを終了フレームに揃える (O)">現在フレームを終了に ⏭</button>
+          </div>
+
+          <div class="action-stack">
+            <button type="button" id="btnExportStitch" class="btn btn-primary btn-lg">選択範囲をパノラマ結合して保存</button>
+          </div>
+        </div>
+
+        <!-- TAB 3: GIF / ANIM -->
+        <div class="tab-pane" id="tab-gif">
+          <div class="preset-grid">
+            <button type="button" class="preset-chip" data-gif-preset="anime">アニメ最高画質 24fps</button>
+            <button type="button" class="preset-chip" data-gif-preset="smooth">滑らか 50fps</button>
+            <button type="button" class="preset-chip" data-gif-preset="sns">軽量 15MB以内</button>
+            <button type="button" class="preset-chip" data-gif-preset="webp">高画質 WebPアニメ</button>
+          </div>
+
+          <div class="opt-summary-bar">
+            <span id="gifSummaryText" class="opt-summary-text">gifski / 24fps / 720px / 1.0x</span>
+            <button type="button" class="btn btn-xs btn-secondary" data-open-options="export">⚙ 詳細設定</button>
+          </div>
+
+          <div class="seg-summary" id="gifSegSummary">選択区間: 1区間 (0.00s)</div>
+          <div class="snap-range-row">
+            <button type="button" class="btn btn-sm btn-accent" data-snap-edge="start" title="現在表示中のフレームを開始フレームに揃える (I)">⏮ 現在フレームを開始に</button>
+            <button type="button" class="btn btn-sm btn-accent" data-snap-edge="end" title="現在表示中のフレームを終了フレームに揃える (O)">現在フレームを終了に ⏭</button>
+          </div>
+          <div class="action-stack">
+            <button type="button" id="btnExportGif" class="btn btn-primary btn-lg">GIF / アニメ書き出し (G)</button>
+          </div>
+        </div>
+
+        <!-- TAB 3: VIDEO CLIP -->
+        <div class="tab-pane" id="tab-clip">
+          <div class="form-row">
+            <label>書き出しプリセット</label>
+            <select id="clipPreset">
+              <option value="nvenc_h264_60" selected>GPU超高速 NVENC 60fps MP4 (H.264・最高速度)</option>
+              <option value="nvenc_h264_24">アニメ 24fps IVTC MP4 (NVENC)</option>
+              <option value="nvenc_hevc_60">GPU高圧縮 NVENC 60fps HEVC MP4</option>
+              <option value="lossless_ts">無劣化 TS 切り出し (無再エンコード・最速)</option>
+              <option value="x264_hq">最高画質 CPU x264 60fps MP4</option>
+              <option value="sns_mp4">軽量 720p30 MP4</option>
+            </select>
+          </div>
+
+          <div class="opt-summary-bar">
+            <span id="clipSummaryText" class="opt-summary-text">品質 CQ 17 / 字幕OFF</span>
+            <button type="button" class="btn btn-xs btn-secondary" data-open-options="export">⚙ 詳細設定</button>
+          </div>
+
+          <div class="seg-summary" id="clipSegSummary">切り出し区間: 00:00.000 〜 00:00.000 (0.00s)</div>
+          <div class="snap-range-row">
+            <button type="button" class="btn btn-sm btn-accent" data-snap-edge="start" title="現在表示中のフレームを開始フレームに揃える (I)">⏮ 現在フレームを開始に</button>
+            <button type="button" class="btn btn-sm btn-accent" data-snap-edge="end" title="現在表示中のフレームを終了フレームに揃える (O)">現在フレームを終了に ⏭</button>
+          </div>
+          <div class="action-stack">
+            <button type="button" id="btnExportClip" class="btn btn-primary btn-lg">動画切り出し実行 (E)</button>
+          </div>
+        </div>
+
+        <!-- Output Result Preview Box -->
+        <div class="result-box" id="resultBox">
+          <div class="result-header">
+            <span id="resultTitle">書き出し結果</span>
+            <span id="resultStats" class="result-stats"></span>
+          </div>
+          <div class="result-path" id="resultPath" style="display:none;"></div>
+          <div class="result-media" id="resultMedia">
+            <span class="result-placeholder">ここに書き出した静止画・GIF・動画が表示されます</span>
+          </div>
+          <div class="result-actions" id="resultActions" style="display:none;">
+            <button type="button" id="btnOpenFolder" class="btn btn-sm btn-secondary">フォルダで開く</button>
+            <button type="button" id="btnCopyResultImg" class="btn btn-sm btn-secondary">コピー</button>
+            <button type="button" id="btnCompressResultGif" class="btn btn-sm btn-accent" style="display:none;">15MB以内に圧縮</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- DuckDB Searchable Capture Library View -->
+    <section class="catalog-view" id="catalogView" style="display:none;">
+      <div class="catalog-toolbar">
+        <div class="catalog-search-row">
+          <input type="text" id="catQuery" class="cat-query-input" placeholder="🔍 全文検索 (番組タイトル・話数・セリフ・シーン・OCR文字・タグ・日時・ファイル名)" />
+          <div class="cat-type-pills" id="catTypePills">
+            <button type="button" class="btn btn-xs cat-pill active" data-cat-type="all">すべて (<span id="catCntAll">0</span>)</button>
+            <button type="button" class="btn btn-xs cat-pill" data-cat-type="still">静止画 (<span id="catCntStill">0</span>)</button>
+            <button type="button" class="btn btn-xs cat-pill" data-cat-type="panorama">パノラマ (<span id="catCntPano">0</span>)</button>
+            <button type="button" class="btn btn-xs cat-pill" data-cat-type="gif">GIF/アニメ (<span id="catCntGif">0</span>)</button>
+            <button type="button" class="btn btn-xs cat-pill" data-cat-type="video">動画 (<span id="catCntVideo">0</span>)</button>
+          </div>
+          <button type="button" id="btnCatSearch" class="btn btn-sm btn-primary">検索</button>
+          <button type="button" id="btnCatReset" class="btn btn-sm btn-secondary">条件クリア</button>
+          <button type="button" id="btnCatScan" class="btn btn-sm btn-accent" title="保存フォルダ内の既存ファイルをスキャンしてDuckDBへ登録・更新">🔄 フォルダ再スキャン</button>
+        </div>
+
+        <div class="catalog-filter-row">
+          <label class="cat-field">
+            <span>作品・アニメタイトル</span>
+            <select id="catProgram"><option value="">すべての番組</option></select>
+          </label>
+          <label class="cat-field cat-ep-field">
+            <span>話数</span>
+            <input type="text" id="catEpisode" list="catEpisodeList" placeholder="例: 9 / 第09話" />
+            <datalist id="catEpisodeList"></datalist>
+          </label>
+          <label class="cat-field cat-date-field">
+            <span>日付 (開始)</span>
+            <input type="date" id="catDateFrom" />
+          </label>
+          <label class="cat-field cat-date-field">
+            <span>日付 (終了)</span>
+            <input type="date" id="catDateTo" />
+          </label>
+          <div class="cat-quick-dates">
+            <button type="button" class="btn btn-xs btn-secondary" data-cat-days="0">今日</button>
+            <button type="button" class="btn btn-xs btn-secondary" data-cat-days="7">7日</button>
+            <button type="button" class="btn btn-xs btn-secondary" data-cat-days="30">30日</button>
+            <button type="button" class="btn btn-xs btn-secondary" data-cat-days="all">全期間</button>
+          </div>
+          <label class="cat-field">
+            <span>セリフ・字幕</span>
+            <input type="text" id="catDialogue" placeholder="例: 好き / 告白" />
+          </label>
+          <label class="cat-field">
+            <span>シーン・タグ</span>
+            <input type="text" id="catScene" placeholder="例: 表情・アップ / 名シーン" />
+          </label>
+          <label class="cat-field cat-sort-field">
+            <span>並び順</span>
+            <select id="catSort">
+              <option value="newest" selected>新しい順</option>
+              <option value="oldest">古い順</option>
+              <option value="program">番組・話数順</option>
+              <option value="size">サイズ大きい順</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="catalog-status-row">
+          <div class="cat-tag-chips" id="catTagChips"></div>
+          <span class="cat-status-badge" id="catStatusBadge">DuckDB 検索待機中</span>
+        </div>
+      </div>
+
+      <div class="catalog-body">
+        <div class="catalog-grid-wrap">
+          <div class="catalog-grid" id="catGrid"></div>
+          <div class="catalog-load-more" id="catLoadMoreRow" style="display:none;">
+            <button type="button" id="btnCatLoadMore" class="btn btn-secondary">さらに読み込む</button>
+          </div>
+        </div>
+
+        <aside class="catalog-detail" id="catDetailPane" style="display:none;">
+          <div class="cat-detail-head">
+            <span id="catDetailTitle">詳細情報</span>
+            <button type="button" id="btnCatCloseDetail" class="btn btn-xs btn-secondary">✕</button>
+          </div>
+          <div class="cat-detail-media" id="catDetailMedia"></div>
+          <div class="cat-detail-meta" id="catDetailMeta"></div>
+          <div class="cat-detail-form">
+            <label><span>番組タイトル</span><input type="text" id="catEditProgram" /></label>
+            <div class="cat-edit-2col">
+              <label><span>話数</span><input type="text" id="catEditEpisode" /></label>
+              <label><span>放送局</span><input type="text" id="catEditChannel" /></label>
+            </div>
+            <label><span>セリフ・字幕</span><textarea id="catEditDialogue" rows="2"></textarea></label>
+            <div class="cat-edit-2col">
+              <label><span>シーン種別</span><input type="text" id="catEditSceneCut" /></label>
+              <label><span>検索タグ</span><input type="text" id="catEditTags" /></label>
+            </div>
+            <label><span>場面・内容メモ</span><textarea id="catEditSceneNote" rows="2"></textarea></label>
+            <label><span>画面内テキスト (OCR)</span><input type="text" id="catEditOcrText" /></label>
+          </div>
+          <div class="cat-detail-actions">
+            <button type="button" id="btnCatSaveEdit" class="btn btn-sm btn-primary">💾 メタデータ保存</button>
+            <button type="button" id="btnCatAiAnalyzeItem" class="btn btn-sm btn-accent">🤖 AI分析で補完</button>
+            <button type="button" id="btnCatOpenFolder" class="btn btn-sm btn-secondary">フォルダを開く</button>
+            <button type="button" id="btnCatCopyFile" class="btn btn-sm btn-secondary">コピー</button>
+            <button type="button" id="btnCatOpenInStudio" class="btn btn-sm btn-secondary" style="display:none;">🎬 スタジオで開く</button>
+            <button type="button" id="btnCatRemoveEntry" class="btn btn-sm btn-secondary" title="ファイル本体は削除せず検索DBからのみ除外">DBから除外</button>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Dedicated Options Screen -->
+    <section class="options-view" id="optionsView" style="display:none;">
+      <aside class="options-nav">
+        <button type="button" id="btnBackToStudio" class="btn btn-secondary options-back-btn">← スタジオへ戻る (Esc)</button>
+        <div class="options-nav-list">
+          <button type="button" class="opt-nav-btn active" data-opt-sec="paths">📁 保存先・フォルダ</button>
+          <button type="button" class="opt-nav-btn" data-opt-sec="still">🖼️ 映像・静止画・メタデータ</button>
+          <button type="button" class="opt-nav-btn" data-opt-sec="export">🎞️ GIF / 動画切り出し詳細</button>
+          <button type="button" class="opt-nav-btn" data-opt-sec="auto">⚡ 自動連続キャプチャ</button>
+          <button type="button" class="opt-nav-btn" data-opt-sec="shortcuts">⌨️ ショートカット一覧</button>
+        </div>
+      </aside>
+
+      <div class="options-content">
+        <div class="options-scroll">
+          <!-- Section 1: Paths & Folder Organization -->
+          <div class="opt-section active" id="opt-sec-paths">
+            <div class="opt-card">
+              <h3>保存先・作業フォルダ</h3>
+              <div class="form-row">
+                <label>静止画保存フォルダ</label>
+                <div class="input-browse-row">
+                  <input type="text" id="cfgStillDir" />
+                  <button type="button" class="btn btn-sm btn-secondary btn-browse-dir" data-target="cfgStillDir" data-title="静止画の保存フォルダを選択">参照...</button>
+                  <button type="button" class="btn btn-sm btn-secondary btn-open-cfg-dir" data-target="cfgStillDir">開く</button>
+                </div>
+              </div>
+              <div class="form-row">
+                <label>GIF / アニメ保存フォルダ</label>
+                <div class="input-browse-row">
+                  <input type="text" id="cfgGifDir" />
+                  <button type="button" class="btn btn-sm btn-secondary btn-browse-dir" data-target="cfgGifDir" data-title="GIF/アニメの保存フォルダを選択">参照...</button>
+                  <button type="button" class="btn btn-sm btn-secondary btn-open-cfg-dir" data-target="cfgGifDir">開く</button>
+                </div>
+              </div>
+              <div class="form-row">
+                <label>動画切り出し保存フォルダ</label>
+                <div class="input-browse-row">
+                  <input type="text" id="cfgClipDir" />
+                  <button type="button" class="btn btn-sm btn-secondary btn-browse-dir" data-target="cfgClipDir" data-title="動画切り出しの保存フォルダを選択">参照...</button>
+                  <button type="button" class="btn btn-sm btn-secondary btn-open-cfg-dir" data-target="cfgClipDir">開く</button>
+                </div>
+              </div>
+              <div class="form-row">
+                <label>作業用 Temp フォルダ (スナップショット・音声キャッシュ・Edgeプロファイル)</label>
+                <div class="input-browse-row">
+                  <input type="text" id="cfgTempDir" />
+                  <button type="button" class="btn btn-sm btn-secondary btn-browse-dir" data-target="cfgTempDir" data-title="作業用Tempフォルダを選択">参照...</button>
+                  <button type="button" class="btn btn-sm btn-secondary btn-open-cfg-dir" data-target="cfgTempDir">開く</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="opt-card">
+              <h3>番組・話数別フォルダ構成</h3>
+              <div class="form-row">
+                <label>フォルダ分け構成</label>
+                <select id="cfgFolderStructure">
+                  <option value="program_episode">番組名 / 話数 サブフォルダ分け</option>
+                  <option value="program">番組名フォルダのみ (ファイル名に話数)</option>
+                  <option value="date_program">日付 / 番組名 フォルダ</option>
+                  <option value="flat">直下にそのまま保存 (サブフォルダなし)</option>
+                  <option value="custom">カスタムテンプレート</option>
+                </select>
+              </div>
+              <div class="custom-template-box" id="cfgCustomTemplateBox" style="display:none;">
+                <div class="form-row">
+                  <label>サブフォルダ書式 (空欄で直下保存)</label>
+                  <input type="text" id="cfgCustomSubdirTemplate" placeholder="{program}\{episode}" />
+                </div>
+                <div class="form-row">
+                  <label>ファイル名書式 (拡張子除く)</label>
+                  <input type="text" id="cfgCustomFilenameTemplate" placeholder="{date}_{time}_{ms}" />
+                </div>
+                <p class="hint">変数: <code>{program}</code> <code>{episode}</code> <code>{channel}</code> <code>{event}</code> <code>{scene}</code> <code>{date}</code> <code>{date_dash}</code> <code>{time}</code> <code>{ms}</code> <code>{tag}</code></p>
+              </div>
+              <div class="save-preview" id="cfgPathPreview">プレビュー...</div>
+              <div class="opt-inline-actions">
+                <button type="button" id="btnNormalizeFolders" class="btn btn-secondary" title="重複・表記ゆれのある番組/話数フォルダを1つに統合">既存フォルダを正規化・統合</button>
+              </div>
+            </div>
+
+            <div class="opt-card">
+              <h3>DuckDB 検索カタログデータベース</h3>
+              <div class="form-row">
+                <label>DuckDB データベースファイルパス</label>
+                <div class="input-browse-row">
+                  <input type="text" id="cfgCatalogDbPath" />
+                  <button type="button" id="btnOptRescanCatalog" class="btn btn-sm btn-accent">🔄 フォルダ再スキャン</button>
+                </div>
+              </div>
+              <div class="hint" id="cfgCatalogStatus">DuckDB 状態を確認中...</div>
+            </div>
+          </div>
+
+          <!-- Section 2: Deinterlace, Still & Metadata -->
+          <div class="opt-section" id="opt-sec-still">
+            <div class="opt-card">
+              <h3>映像解析・I/P解除・静止画補正</h3>
+              <div class="form-row">
+                <label>I/P解除方式 (プレビュー &amp; 書き出し共通)</label>
+                <select id="deintSelect">
+                  <option value="bwdif60" selected>BWDIF 60fps (放送・動き滑らか)</option>
+                  <option value="ivtc24">アニメ 24fps IVTC (fieldmatch+decimate)</option>
+                  <option value="bwdif30">BWDIF 30fps (静止画・軽量)</option>
+                  <option value="estdif">ESTDIF (斜め線・エッジ超精密)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>静止画保存・ショートカット撮影 [V] の画質補正 (Vulkan Real-ESRGAN)</label>
+                <select id="cfgCapturePreset">
+                  <option value="anime_ai">AI アニメ高画質 (Real-ESRGAN)</option>
+                  <option value="live_ai">AI 実写高画質 (Real-ESRGAN)</option>
+                  <option value="fast_deblock">高速デブロック＋ノイズ除去</option>
+                  <option value="sharp_deblock">デブロック＋CAS鮮鋭化</option>
+                  <option value="pure">無補正 (BWDIFのみ)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>保存フォーマット</label>
+                <select id="stillFormat">
+                  <option value="png" selected>PNG (完全無劣化・最高画質)</option>
+                  <option value="webp_lossless">WebP (可逆・高効率)</option>
+                  <option value="webp_q95">WebP (Q95 高画質軽量)</option>
+                  <option value="jpg_q98">JPEG (Q98 最高品質)</option>
+                </select>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="stillClipboard" checked /> 静止画保存時にクリップボードへコピー</label>
+              </div>
+              <div class="check-row" id="subRowStill">
+                <label><input type="checkbox" id="stillBurnSub" /> ARIB字幕を静止画へ焼き込む</label>
+              </div>
+            </div>
+
+            <div class="opt-card">
+              <h3>検索用メタデータ &amp; ローカルAI画像解析</h3>
+              <div class="check-row">
+                <label><input type="checkbox" id="cfgEmbedSearchMetadata" checked /> Googleフォト / Drive 検索用メタデータ (EXIF / XMP / IPTC / PNG iTXt) を自動埋め込み</label>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="cfgIncludeSceneInFilename" /> 保存ファイル名にも番組名・シーンタグを含める (Drive検索強化)</label>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="cfgAutoLocalAIMetadata" checked /> 保存後にローカルAI (VLM) で画像を自動解析して検索メタデータ (場面説明・タグ・文字) を追記</label>
+              </div>
+              <div class="form-2col">
+                <div class="form-row">
+                  <label>ローカルAI 実行エンジン</label>
+                  <select id="cfgLocalAIMode">
+                    <option value="llama_server" selected>llama-server GPU オンデマンド (自動起動・自動停止)</option>
+                    <option value="openai_api">外部 OpenAI互換 API (LM Studio / Ollama 等)</option>
+                    <option value="off">無効 (軽量統計タグのみ)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>未使用時 VRAM解放タイムアウト (秒)</label>
+                  <input type="number" id="cfgLocalAIIdleSec" min="30" max="1800" step="30" value="180" />
+                </div>
+              </div>
+              <div class="form-row" id="cfgLocalAIEndpointRow" style="display:none;">
+                <label>OpenAI互換 エンドポイント URL (例: http://127.0.0.1:1234/v1)</label>
+                <input type="text" id="cfgLocalAIEndpoint" placeholder="http://127.0.0.1:1234/v1" />
+              </div>
+              <div class="form-row">
+                <label>VLM モデルファイル (.gguf / API モデル名)</label>
+                <input type="text" id="cfgLocalAIModel" value="Qwen3VL-4B-Instruct-Q4_K_M.gguf" />
+              </div>
+              <div class="hint" id="localAiStatusText">ローカルAI状態を確認中...</div>
+            </div>
+
+            <div class="opt-card">
+              <h3>巻き戻し・TSリングバッファ設定 (再起動 / Ch変更で反映)</h3>
+              <div class="form-2col">
+                <div class="form-row">
+                  <label>最大巻き戻し保持時間</label>
+                  <select id="cfgMaxRewindMin">
+                    <option value="5">5分</option>
+                    <option value="10">10分</option>
+                    <option value="15">15分</option>
+                    <option value="20">20分</option>
+                    <option value="30" selected>30分 (最大)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>[X] キーの標準切り出し時間</label>
+                  <select id="cfgDefaultDumpSec">
+                    <option value="60">60秒 (1分)</option>
+                    <option value="180">180秒 (3分)</option>
+                    <option value="300" selected>300秒 (5分)</option>
+                    <option value="600">600秒 (10分)</option>
+                    <option value="900">900秒 (15分)</option>
+                    <option value="1800">1800秒 (30分)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-row">
+                <label>RAM リングバッファ上限 (必要分だけ 16MB 単位で動的確保)</label>
+                <select id="cfgRingBufferMB">
+                  <option value="1024">1024 MB (約1GB)</option>
+                  <option value="2048">2048 MB (約2GB)</option>
+                  <option value="4096">4096 MB (約4GB)</option>
+                  <option value="6144" selected>6144 MB (約6GB / BS・地デジ30分推奨)</option>
+                  <option value="8192">8192 MB (約8GB)</option>
+                </select>
+              </div>
+              <p class="hint">デブロック・BT.709正確な色変換＋オンデマンド Vulkan Real-ESRGAN で高画質保存します。</p>
+            </div>
+
+            <div class="opt-card">
+              <h3>パノラマ・スクロール結合設定</h3>
+              <div class="form-row">
+                <label>スクロール解析サンプルレート</label>
+                <select id="stitchSampleFps">
+                  <option value="8">8 fps (高速・軽量)</option>
+                  <option value="12" selected>12 fps (標準・推奨)</option>
+                  <option value="18">18 fps (高精度・高速パン向け)</option>
+                  <option value="24">24 fps (最高精度・アニメ全コマ)</option>
+                </select>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="stitchSuppressLogos" checked /> 画面四隅の放送局ロゴ・透かしを自動軽減</label>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="stitchAutoCrop" checked /> 結合後の端の欠けを自動トリミング</label>
+              </div>
+              <p class="hint">画質補正・保存フォーマット・メタデータ・クリップボードコピー設定は上の静止画設定を共通利用します。</p>
+            </div>
+          </div>
+
+          <!-- Section 3: GIF & Clip Details -->
+          <div class="opt-section" id="opt-sec-export">
+            <div class="opt-card">
+              <h3>GIF / アニメーション詳細設定</h3>
+              <div class="form-row">
+                <label>エンコーダ</label>
+                <select id="gifEncoder">
+                  <option value="gifski" selected>gifski 1.34 (最高画質・クロスフレーム最適化)</option>
+                  <option value="ffmpeg_palette">FFmpeg PaletteGen (標準GIF・高速)</option>
+                  <option value="webp_anim">WebP アニメーション (フルカラー高圧縮)</option>
+                  <option value="apng">APNG (完全無劣化・フルカラー)</option>
+                </select>
+              </div>
+              <div class="form-2col">
+                <div class="form-row">
+                  <label>FPS</label>
+                  <select id="gifFps">
+                    <option value="15">15 fps</option>
+                    <option value="20">20 fps</option>
+                    <option value="24" selected>24 fps</option>
+                    <option value="25">25 fps</option>
+                    <option value="30">30 fps</option>
+                    <option value="50">50 fps</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>横幅 (px)</label>
+                  <select id="gifWidth">
+                    <option value="480">480 px</option>
+                    <option value="640">640 px</option>
+                    <option value="720" selected>720 px</option>
+                    <option value="960">960 px</option>
+                    <option value="1280">1280 px</option>
+                    <option value="1920">1920 px (原寸)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-row">
+                <label>画質 (<span id="gifQualityVal">95</span>)</label>
+                <input type="range" id="gifQuality" min="50" max="100" value="95" />
+              </div>
+              <div class="form-2col">
+                <div class="form-row">
+                  <label>再生速度</label>
+                  <select id="gifSpeed">
+                    <option value="0.5">0.5x</option>
+                    <option value="0.75">0.75x</option>
+                    <option value="1.0" selected>1.0x</option>
+                    <option value="1.5">1.5x</option>
+                    <option value="2.0">2.0x</option>
+                  </select>
+                </div>
+                <div class="check-row align-end">
+                  <label><input type="checkbox" id="gifBoomerang" /> 往復ループ</label>
+                </div>
+              </div>
+              <div class="form-2col">
+                <div class="form-row">
+                  <label>容量上限</label>
+                  <select id="gifMaxSizeMB">
+                    <option value="0">制限なし (最高画質)</option>
+                    <option value="15">15 MB以内 (標準上限)</option>
+                    <option value="10">10 MB以内</option>
+                    <option value="8">8 MB以内</option>
+                    <option value="5">5 MB以内</option>
+                    <option value="3">3 MB以内</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>圧縮モード</label>
+                  <select id="gifCompressLevel">
+                    <option value="none">無圧縮寄り (最高画質)</option>
+                    <option value="balanced" selected>標準圧縮 (画質維持)</option>
+                    <option value="high">高圧縮 (小サイズ優先)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="gifBurnSub" /> ARIB字幕を焼き込む</label>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="gifXCompat" checked /> 標準 GIF89a 互換モード (最大15MB / 350フレーム / 1280×1080 / 3億px / 標準GIF構造)</label>
+              </div>
+            </div>
+
+            <div class="opt-card">
+              <h3>動画切り出し詳細設定</h3>
+              <div class="form-row">
+                <label>品質 CQ (<span id="clipCqVal">17</span> / 小さいほど高画質)</label>
+                <input type="range" id="clipCq" min="12" max="28" value="17" />
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="clipBurnSub" /> ARIB字幕を焼き込む (再エンコード時)</label>
+              </div>
+              <p class="hint">NVIDIA GPU の NVDEC / bwdif_cuda / NVENC により 60fps MP4 を高速書き出しします。</p>
+            </div>
+          </div>
+
+          <!-- Section 4: Auto Continuous Capture -->
+          <div class="opt-section" id="opt-sec-auto">
+            <div class="opt-card">
+              <h3>TVTest64 自動連続キャプチャ ([F8] / [F9])</h3>
+              <div class="form-row">
+                <label>自動連続キャプチャの画質補正</label>
+                <select id="cfgAutoPreset">
+                  <option value="anime_ai">AI アニメ高画質 (Real-ESRGAN)</option>
+                  <option value="live_ai">AI 実写高画質 (Real-ESRGAN)</option>
+                  <option value="fast_deblock">高速デブロック＋ノイズ除去</option>
+                  <option value="sharp_deblock">デブロック＋CAS鮮鋭化</option>
+                  <option value="pure">無補正 (BWDIFのみ)</option>
+                </select>
+              </div>
+              <div class="form-2col">
+                <div class="form-row">
+                  <label>自動連写 間隔 (秒)</label>
+                  <input type="number" id="cfgAutoIntervalSec" min="0.5" max="60" step="0.5" value="2.0" />
+                </div>
+                <div class="form-row">
+                  <label>自動連写モード</label>
+                  <select id="cfgAutoMode">
+                    <option value="interval">定期間隔</option>
+                    <option value="scene">シーン変化のみ</option>
+                  </select>
+                </div>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="cfgAutoSkipDup" checked /> 同一画面・暗転(黒画面)を自動スキップ</label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 5: Keyboard Shortcuts -->
+          <div class="opt-section" id="opt-sec-shortcuts">
+            <div class="shortcut-grid">
+              <div class="opt-card">
+                <h3>スタジオ画面ショートカット</h3>
+                <table class="shortcut-table">
+                  <tbody>
+                    <tr><th>Space</th><td>再生 / 一時停止</td></tr>
+                    <tr><th>← / → (Shiftで10f)</th><td>フレーム送り / 戻し</td></tr>
+                    <tr><th>M</th><td>音声ミュート切替</td></tr>
+                    <tr><th>I / O</th><td>現在フレームを開始 / 終了に揃える</td></tr>
+                    <tr><th>A / D (Shiftで10f)</th><td>選択区間の開始を ±1フレーム移動</td></tr>
+                    <tr><th>J / L (Shiftで10f)</th><td>選択区間の終了を ±1フレーム移動</td></tr>
+                    <tr><th>Alt + ← / →</th><td>選択区間全体を維持したまま移動</td></tr>
+                    <tr><th>Ctrl + タイムラインドラッグ</th><td>離れた別区間を追加</td></tr>
+                    <tr><th>Tab / Delete</th><td>複数区間の切替 / 削除</td></tr>
+                    <tr><th>S / Ctrl+C</th><td>静止画保存 / フレームをクリップボードへコピー</td></tr>
+                    <tr><th>G / E</th><td>GIF・アニメ書き出し / 動画切り出し</td></tr>
+                    <tr><th>Esc</th><td>オプション画面を閉じる</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="opt-card">
+                <h3>TVTest64 ショートカット</h3>
+                <table class="shortcut-table">
+                  <tbody>
+                    <tr><th>V</th><td>ニアリアルタイム高画質キャプチャ (PNG+コピー)</td></tr>
+                    <tr><th>F8</th><td>自動連続キャプチャ ON/OFF (定期間隔)</td></tr>
+                    <tr><th>F9</th><td>自動連続キャプチャ ON/OFF (シーン変化)</td></tr>
+                    <tr><th>X</th><td>TVT Clip Studio を開く (設定秒数 / 初期5分)</td></tr>
+                    <tr><th>Shift + X</th><td>最大30分・全リングバッファからStudioを開く</td></tr>
+                    <tr><th>B</th><td>連写フレームピッカーを開く</td></tr>
+                    <tr><th>Ctrl + X</th><td>直近30秒を高速NVENC MP4保存</td></tr>
+                    <tr><th>Z</th><td>リアルタイム区間マーク (IN→OUT)</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <footer class="options-footer">
+          <span class="hint">フォルダ・メタデータ・自動連写設定は「設定を保存」で TVTClipStudio.ini に保存されます。</span>
+          <div class="options-footer-btns">
+            <button type="button" id="btnCancelSettings" class="btn btn-secondary">スタジオへ戻る</button>
+            <button type="button" id="btnSaveSettings" class="btn btn-primary">設定を保存</button>
+          </div>
+        </footer>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

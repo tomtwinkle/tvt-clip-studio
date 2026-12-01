@@ -1,0 +1,67 @@
+# Build artifacts & compiled binaries
+dist/
+build/
+*.exe
+*.tvtp
+*.dll
+*.ax
+*.tvcas
+*.o
+*.obj
+*.lib
+*.exp
+*.pdb
+
+# Host application files
+BonDriver*
+LogoData*
+EpgData*
+Filters/
+Themes/
+JumpListIcons/
+License.txt
+*.chm
+
+# User configuration (keep only .ini.example)
+*.ini
+!*.ini.example
+*.bak_*
+
+# Runtime state, databases, tools, AI models & logs
+Data/
+Temp/
+Tools/
+Output/
+__pycache__/
+*.duckdb
+*.duckdb.*
+*.sqlite*
+*.log
+*.gguf
+*.gguf.part
+*.bin
+*.param
+*.jse
+
+# Captured media files
+*.ts
+*.m2ts
+*.mp4
+*.mkv
+*.mov
+*.m4a
+*.aac
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.bmp
+
+# Secrets & credentials
+.env
+.env.*
+*.pem
+*.key
+*secret*
+*token*

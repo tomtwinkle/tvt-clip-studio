@@ -1,0 +1,67 @@
+package main
+
+import (
+	"io/fs"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestEmbeddedStaticFS(t *testing.T) {
+	sub, err := fs.Sub(embeddedStaticFS, "static")
+	if err != nil {
+		t.Fatalf("fs.Sub: %v", err)
+	}
+	for _, name := range []string{"index.html", "app.js", "style.css"} {
+		b, err := fs.ReadFile(sub, name)
+		if err != nil || len(b) == 0 {
+			t.Fatalf("missing embedded static/%s: %v", name, err)
+		}
+	}
+	idx, _ := fs.ReadFile(sub, "index.html")
+	html := string(idx)
+	for _, want := range []string{"TVT Clip Studio", "標準 GIF89a 互換モード", "/static/app.js", "/static/style.css"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("embedded index.html missing expected substring %q", want)
+		}
+	}
+}
+
+func TestResolveOutputPreview_AndSSEHub(t *testing.T) {
+	base := t.TempDir()
+	cfg := defaultConfig(base)
+	for _, kind := range []string{"still", "gif", "clip"} {
+		prev := ResolveOutputPreview(cfg, kind, "サンプルCH", "サンプルドラマ #01「はじまり」[字]", "", "", nil, nil, "", "")
+		if ok, _ := prev["ok"].(bool); !ok {
+			t.Fatalf("ResolveOutputPreview(%s) failed: %+v", kind, prev)
+		}
+		if prog, _ := prev["program"].(string); prog != "サンプルドラマ" {
+			t.Errorf("kind=%s program got %q, want サンプルドラマ", kind, prog)
+		}
+	}
+
+	// SSE broadcast hub unit test (no external processes or sockets needed)
+	srv := &StudioServer{
+		cfg:        cfg,
+		sessions:   make(map[int]*InstanceSession),
+		shutdownCh: make(chan struct{}),
+	}
+	ch := make(chan []byte, 4)
+	srv.mu.Lock()
+	srv.sessions[1] = &InstanceSession{
+		ID:         1,
+		SSEClients: map[chan []byte]bool{ch: true},
+	}
+	srv.mu.Unlock()
+
+	srv.broadcast(1, map[string]any{"type": "toast", "message": "hello"})
+	select {
+	case msg := <-ch:
+		s := string(msg)
+		if !strings.HasPrefix(s, "data: ") || !strings.Contains(s, `"message":"hello"`) {
+			t.Errorf("unexpected SSE frame: %q", s)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SSE broadcast")
+	}
+}

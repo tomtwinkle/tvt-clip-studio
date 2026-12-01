@@ -1,0 +1,740 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/jpeg"
+	_ "image/png"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+type LocalAIAnalysis struct {
+	Caption      string   `json:"caption"`
+	CutType      string   `json:"cutType"`
+	Tags         []string `json:"tags"`
+	OCR          string   `json:"ocr"`
+	Model        string   `json:"model"`
+	ElapsedSec   float64  `json:"elapsedSec"`
+	MetadataText string   `json:"metadataText,omitempty"`
+}
+
+type AIEnrichJob struct {
+	FilePath       string
+	Ext            string
+	Channel        string
+	Event          string
+	DT             time.Time
+	Width          int
+	Height         int
+	CutType        string
+	SceneNote      string
+	RangeText      string
+	BaseVisualTags []string
+	UserTags       []string
+	TimeSec        *float64
+	IsLive         bool
+	InstanceID     int
+}
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	if len(b.buf)+len(p) > b.max {
+		drop := len(b.buf) + len(p) - b.max
+		copy(b.buf, b.buf[drop:])
+		b.buf = b.buf[:len(b.buf)-drop]
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+type LocalAIManager struct {
+	baseDir    string
+	cfg        StudioConfig
+	mu         sync.Mutex
+	inferMu    sync.Mutex
+	cmd        *exec.Cmd
+	port       int
+	running    bool
+	lastUsed   time.Time
+	queue      chan AIEnrichJob
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
+	stopped    bool
+	onComplete func(AIEnrichJob, LocalAIAnalysis)
+}
+
+func NewLocalAIManager(baseDir string, cfg StudioConfig, onComplete func(AIEnrichJob, LocalAIAnalysis)) *LocalAIManager {
+	m := &LocalAIManager{
+		baseDir:    baseDir,
+		cfg:        cfg,
+		queue:      make(chan AIEnrichJob, 64),
+		stopCh:     make(chan struct{}),
+		onComplete: onComplete,
+	}
+	m.wg.Add(2)
+	go m.workerLoop()
+	go m.reaperLoop()
+	return m
+}
+
+func (m *LocalAIManager) UpdateConfig(cfg StudioConfig) {
+	m.mu.Lock()
+	prevMode := m.cfg.LocalAIMode
+	prevModel := m.cfg.LocalAIModel
+	m.cfg = cfg
+	needRestart := m.running && (cfg.LocalAIMode != prevMode || cfg.LocalAIModel != prevModel)
+	if needRestart {
+		m.stopProcessLocked()
+	}
+	m.mu.Unlock()
+}
+
+func (m *LocalAIManager) Stop() {
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	m.stopped = true
+	close(m.stopCh)
+	m.stopProcessLocked()
+	m.mu.Unlock()
+	m.wg.Wait()
+}
+
+func (m *LocalAIManager) stopProcessLocked() {
+	if m.cmd != nil && m.cmd.Process != nil {
+		_ = m.cmd.Process.Kill()
+		_, _ = m.cmd.Process.Wait()
+	}
+	m.cmd = nil
+	m.running = false
+	m.port = 0
+}
+
+func (m *LocalAIManager) reaperLoop() {
+	defer m.wg.Done()
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-t.C:
+			m.mu.Lock()
+			idleSec := m.cfg.LocalAIIdleSec
+			if idleSec < 30 {
+				idleSec = 180
+			}
+			if m.running && time.Since(m.lastUsed) > time.Duration(idleSec)*time.Second {
+				logMsg("[local-ai] Auto-stopping idle llama-server after %ds to free VRAM", idleSec)
+				m.stopProcessLocked()
+			}
+			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *LocalAIManager) workerLoop() {
+	defer m.wg.Done()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case job := <-m.queue:
+			m.enrichFile(job)
+		}
+	}
+}
+
+func (m *LocalAIManager) EnqueueEnrich(job AIEnrichJob) bool {
+	m.mu.Lock()
+	stopped := m.stopped
+	cfg := m.cfg
+	m.mu.Unlock()
+	if stopped || !cfg.EmbedSearchMetadata || !cfg.AutoLocalAIMetadata || cfg.LocalAIMode == "off" {
+		return false
+	}
+	if strings.TrimSpace(job.FilePath) == "" {
+		return false
+	}
+	select {
+	case m.queue <- job:
+		return true
+	default:
+		logMsg("[local-ai] Enrichment queue full; skipped %s", filepath.Base(job.FilePath))
+		return false
+	}
+}
+
+func resolveLlamaServerExe(baseDir string) string {
+	candidates := []string{
+		filepath.Join(baseDir, "Tools", "llama-server.exe"),
+		filepath.Join(os.Getenv("USERPROFILE"), "scoop", "apps", "llama.cpp-cu124", "current", "llama-server.exe"),
+		filepath.Join(os.Getenv("USERPROFILE"), "scoop", "shims", "llama-server.exe"),
+	}
+	if p, err := exec.LookPath("llama-server.exe"); err == nil {
+		candidates = append([]string{p}, candidates...)
+	} else if p, err := exec.LookPath("llama-server"); err == nil {
+		candidates = append([]string{p}, candidates...)
+	}
+	for _, c := range candidates {
+		if c != "" {
+			if st, err := os.Stat(c); err == nil && !st.IsDir() {
+				return c
+			}
+		}
+	}
+	return ""
+}
+
+func resolveVLMModels(baseDir, preferredModel string) (modelPath string, mmprojPath string) {
+	vlmDir := filepath.Join(baseDir, "Tools", "models", "vlm")
+	entries, err := os.ReadDir(vlmDir)
+	if err != nil {
+		return "", ""
+	}
+	var models []string
+	var mmprojs []string
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		low := strings.ToLower(name)
+		if !strings.HasSuffix(low, ".gguf") || strings.HasSuffix(low, ".part") {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil || info.Size() < 30*1024*1024 {
+			continue
+		}
+		full := filepath.Join(vlmDir, name)
+		if strings.HasPrefix(low, "mmproj") || strings.Contains(low, "mmproj") {
+			mmprojs = append(mmprojs, full)
+		} else {
+			models = append(models, full)
+		}
+	}
+	if len(models) == 0 {
+		return "", ""
+	}
+	if pref := strings.TrimSpace(preferredModel); pref != "" {
+		if filepath.IsAbs(pref) {
+			if st, err := os.Stat(pref); err == nil && !st.IsDir() {
+				modelPath = pref
+			}
+		} else {
+			for _, cand := range models {
+				if strings.EqualFold(filepath.Base(cand), pref) {
+					modelPath = cand
+					break
+				}
+			}
+		}
+	}
+	if modelPath == "" {
+		modelPath = models[0]
+	}
+
+	// Pick matching mmproj (prefer Q8_0 over F16 if both exist)
+	baseLow := strings.ToLower(filepath.Base(modelPath))
+	scoreMM := func(p string) int {
+		low := strings.ToLower(filepath.Base(p))
+		s := 0
+		if strings.Contains(baseLow, "qwen3") && strings.Contains(low, "qwen3") {
+			s += 20
+		} else if strings.Contains(baseLow, "qwen2.5") && strings.Contains(low, "qwen2.5") {
+			s += 20
+		}
+		if strings.Contains(low, "q8_0") {
+			s += 5
+		} else if strings.Contains(low, "f16") {
+			s += 3
+		}
+		return s
+	}
+	bestScore := -1
+	for _, mm := range mmprojs {
+		sc := scoreMM(mm)
+		if sc > bestScore {
+			bestScore = sc
+			mmprojPath = mm
+		}
+	}
+	return modelPath, mmprojPath
+}
+
+func pickFreeLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+func (m *LocalAIManager) Status() map[string]any {
+	m.mu.Lock()
+	cfg := m.cfg
+	running := m.running
+	port := m.port
+	qLen := len(m.queue)
+	m.mu.Unlock()
+
+	mode := strings.TrimSpace(cfg.LocalAIMode)
+	if mode == "" {
+		mode = "llama_server"
+	}
+	exe := resolveLlamaServerExe(m.baseDir)
+	modPath, mmPath := resolveVLMModels(m.baseDir, cfg.LocalAIModel)
+	available := false
+	endpoint := ""
+	switch mode {
+	case "llama_server":
+		available = exe != "" && modPath != "" && mmPath != ""
+		if running && port > 0 {
+			endpoint = fmt.Sprintf("http://127.0.0.1:%d/v1", port)
+		}
+	case "openai_api":
+		endpoint = strings.TrimSpace(cfg.LocalAIEndpoint)
+		available = endpoint != ""
+	}
+	return map[string]any{
+		"ok":                  true,
+		"mode":                mode,
+		"available":           available,
+		"running":             running,
+		"endpoint":            endpoint,
+		"llamaExe":            exe,
+		"model":               filepath.Base(modPath),
+		"modelPath":           modPath,
+		"mmprojPath":          mmPath,
+		"modelExists":         modPath != "" && mmPath != "",
+		"autoLocalAIMetadata": cfg.AutoLocalAIMetadata,
+		"idleSec":             cfg.LocalAIIdleSec,
+		"queueLen":            qLen,
+	}
+}
+
+func (m *LocalAIManager) ensureBackend() (endpoint string, modelName string, err error) {
+	m.mu.Lock()
+	cfg := m.cfg
+	if m.stopped {
+		m.mu.Unlock()
+		return "", "", errors.New("local AI manager stopped")
+	}
+	mode := strings.TrimSpace(cfg.LocalAIMode)
+	if mode == "" {
+		mode = "llama_server"
+	}
+	if mode == "off" {
+		m.mu.Unlock()
+		return "", "", errors.New("ローカルAIメタデータは無効です")
+	}
+	if mode == "openai_api" {
+		ep := strings.TrimRight(strings.TrimSpace(cfg.LocalAIEndpoint), "/")
+		m.lastUsed = time.Now()
+		m.mu.Unlock()
+		if ep == "" {
+			return "", "", errors.New("LocalAIEndpoint が設定されていません")
+		}
+		if !strings.HasSuffix(ep, "/v1") && !strings.Contains(ep, "/v1/") {
+			ep += "/v1"
+		}
+		mod := strings.TrimSpace(cfg.LocalAIModel)
+		if mod == "" {
+			mod = "qwen3-vl"
+		}
+		return ep, mod, nil
+	}
+
+	// Managed llama-server mode
+	if m.running && m.cmd != nil && m.cmd.Process != nil && m.port > 0 {
+		// Verify process hasn't exited
+		if m.cmd.ProcessState == nil || !m.cmd.ProcessState.Exited() {
+			ep := fmt.Sprintf("http://127.0.0.1:%d/v1", m.port)
+			m.lastUsed = time.Now()
+			mod := filepath.Base(cfg.LocalAIModel)
+			m.mu.Unlock()
+			if checkHealth(fmt.Sprintf("http://127.0.0.1:%d/health", m.port), 600*time.Millisecond) {
+				return ep, mod, nil
+			}
+			m.mu.Lock()
+			m.stopProcessLocked()
+		}
+	}
+
+	exe := resolveLlamaServerExe(m.baseDir)
+	if exe == "" {
+		m.mu.Unlock()
+		return "", "", errors.New("llama-server.exe が見つかりません")
+	}
+	modPath, mmPath := resolveVLMModels(m.baseDir, cfg.LocalAIModel)
+	if modPath == "" || mmPath == "" {
+		m.mu.Unlock()
+		return "", "", fmt.Errorf("VLMモデルまたはmmprojが %s に見つかりません", filepath.Join(m.baseDir, "Tools", "models", "vlm"))
+	}
+	port, pErr := pickFreeLoopbackPort()
+	if pErr != nil {
+		m.mu.Unlock()
+		return "", "", pErr
+	}
+
+	cmd := exec.Command(
+		exe,
+		"-m", modPath,
+		"--mmproj", mmPath,
+		"--host", "127.0.0.1",
+		"--port", fmt.Sprintf("%d", port),
+		"-ngl", "99",
+		"-c", "4096",
+		"--flash-attn", "on",
+		"--image-max-tokens", "512",
+		"--no-webui",
+	)
+	hideCmdWindow(cmd)
+	errBuf := &tailBuffer{max: 16384}
+	cmd.Stdout = io.Discard
+	cmd.Stderr = errBuf
+	if sErr := cmd.Start(); sErr != nil {
+		m.mu.Unlock()
+		return "", "", fmt.Errorf("llama-server起動失敗: %w", sErr)
+	}
+	m.cmd = cmd
+	m.port = port
+	m.running = true
+	m.lastUsed = time.Now()
+	m.mu.Unlock()
+
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		stopped := m.stopped
+		m.mu.Unlock()
+		if stopped {
+			return "", "", errors.New("local AI manager stopped during startup")
+		}
+		if checkHealth(healthURL, 800*time.Millisecond) {
+			logMsg("[local-ai] llama-server ready on 127.0.0.1:%d (model=%s)", port, filepath.Base(modPath))
+			m.mu.Lock()
+			m.lastUsed = time.Now()
+			m.mu.Unlock()
+			return fmt.Sprintf("http://127.0.0.1:%d/v1", port), filepath.Base(modPath), nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+
+	m.mu.Lock()
+	m.stopProcessLocked()
+	m.mu.Unlock()
+	msg := strings.TrimSpace(errBuf.String())
+	if len(msg) > 300 {
+		msg = msg[len(msg)-300:]
+	}
+	return "", "", fmt.Errorf("llama-server 起動タイムアウト: %s", msg)
+}
+
+func checkHealth(url string, timeout time.Duration) bool {
+	c := &http.Client{Timeout: timeout}
+	resp, err := c.Get(url)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode == 200
+}
+
+func resizeForVision(img image.Image, maxDim int) image.Image {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= maxDim && h <= maxDim {
+		return img
+	}
+	scale := float64(maxDim) / float64(maxInt(w, h))
+	nw := maxInt(32, int(math.Round(float64(w)*scale)))
+	nh := maxInt(32, int(math.Round(float64(h)*scale)))
+	dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
+	for y := 0; y < nh; y++ {
+		sy := b.Min.Y + (y*h)/nh
+		for x := 0; x < nw; x++ {
+			sx := b.Min.X + (x*w)/nw
+			dst.Set(x, y, img.At(sx, sy))
+		}
+	}
+	return dst
+}
+
+var (
+	reThinkTag  = regexp.MustCompile(`(?s)<think>.*?</think>`)
+	reCodeFence = regexp.MustCompile("(?s)^```(?:json)?\\s*(.*?)\\s*```$")
+)
+
+func parseAIAnalysisJSON(raw string) LocalAIAnalysis {
+	var out LocalAIAnalysis
+	clean := strings.TrimSpace(reThinkTag.ReplaceAllString(raw, ""))
+	if m := reCodeFence.FindStringSubmatch(clean); len(m) == 2 {
+		clean = strings.TrimSpace(m[1])
+	}
+	if i0, i1 := strings.IndexByte(clean, '{'), strings.LastIndexByte(clean, '}'); i0 >= 0 && i1 > i0 {
+		clean = clean[i0 : i1+1]
+	}
+
+	var parsed struct {
+		Caption string   `json:"caption"`
+		CutType string   `json:"cutType"`
+		Tags    []string `json:"tags"`
+		OCR     string   `json:"ocr"`
+	}
+	if err := json.Unmarshal([]byte(clean), &parsed); err == nil {
+		out.Caption = strings.TrimSpace(parsed.Caption)
+		out.CutType = strings.TrimSpace(parsed.CutType)
+		out.OCR = strings.TrimSpace(parsed.OCR)
+		out.Tags = cleanAITags(parsed.Tags)
+		return out
+	}
+	// Fallback if model returned plain text
+	txt := strings.TrimSpace(reThinkTag.ReplaceAllString(raw, ""))
+	if len([]rune(txt)) > 160 {
+		txt = string([]rune(txt)[:160])
+	}
+	out.Caption = txt
+	return out
+}
+
+func cleanAITags(in []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, raw := range in {
+		s := strings.TrimSpace(strings.TrimLeft(raw, "#"))
+		if s == "" || len([]rune(s)) > 24 || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+		if len(out) >= 15 {
+			break
+		}
+	}
+	return out
+}
+
+func (m *LocalAIManager) AnalyzeImage(img image.Image, channel, event string) (LocalAIAnalysis, error) {
+	if img == nil {
+		return LocalAIAnalysis{}, errors.New("画像が空です")
+	}
+	t0 := time.Now()
+	m.inferMu.Lock()
+	defer m.inferMu.Unlock()
+
+	ep, modelName, err := m.ensureBackend()
+	if err != nil {
+		return LocalAIAnalysis{}, err
+	}
+
+	scaled := resizeForVision(img, 768)
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, scaled, &jpeg.Options{Quality: 85}); err != nil {
+		return LocalAIAnalysis{}, err
+	}
+	dataURI := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpgBuf.Bytes())
+
+	ctxHint := ""
+	if event != "" || channel != "" {
+		ctxHint = fmt.Sprintf("\n番組情報ヒント: 放送局=%s / 番組名=%s", channel, event)
+	}
+	prompt := "このテレビ・アニメキャプチャ画像を検索用メタデータのために分析し、必ず有効なJSONオブジェクトのみを返してください。思考過程やMarkdown記法は不要です。" +
+		ctxHint +
+		"\n出力JSONスキーマ:\n" +
+		`{"caption":"場面・人物・服装・表情・背景・行動を具体的に説明する40〜110文字の日本語","cutType":"表情・アップ|全身|アクション|背景・風景|テロップ・字幕|タイトル・ロゴ|パノラマ結合|通常カット のうち最も近い1つ","tags":["検索用日本語キーワード4〜10個"],"ocr":"画面内に読めるセリフ字幕・テロップ・看板の文字があればそのまま記載(無ければ空文字)"}`
+
+	reqBody := map[string]any{
+		"model": modelName,
+		"messages": []map[string]any{
+			{
+				"role":    "system",
+				"content": "You are a concise Japanese image metadata tagger. Always output strict valid JSON only.",
+			},
+			{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "text", "text": prompt},
+					{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
+				},
+			},
+		},
+		"temperature": 0.2,
+		"max_tokens":  384,
+		"chat_template_kwargs": map[string]any{
+			"enable_thinking": false,
+		},
+	}
+	b, _ := json.Marshal(reqBody)
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Post(ep+"/chat/completions", "application/json", bytes.NewReader(b))
+	if err != nil {
+		return LocalAIAnalysis{}, fmt.Errorf("ローカルAI推論通信エラー: %w", err)
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return LocalAIAnalysis{}, fmt.Errorf("ローカルAI応答エラー HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	}
+
+	var chatResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
+		return LocalAIAnalysis{}, errors.New("ローカルAI応答JSONの解析に失敗しました")
+	}
+
+	m.mu.Lock()
+	m.lastUsed = time.Now()
+	m.mu.Unlock()
+
+	res := parseAIAnalysisJSON(chatResp.Choices[0].Message.Content)
+	res.Model = modelName
+	if chatResp.Model != "" {
+		res.Model = filepath.Base(chatResp.Model)
+	}
+	res.ElapsedSec = math.Round(time.Since(t0).Seconds()*1000) / 1000
+	return res, nil
+}
+
+func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
+	if _, err := os.Stat(job.FilePath); err != nil {
+		return
+	}
+	var img image.Image
+	raw, err := os.ReadFile(job.FilePath)
+	if err != nil {
+		return
+	}
+	ext := strings.ToLower(strings.TrimPrefix(job.Ext, "."))
+	if ext == "" {
+		ext = strings.ToLower(strings.TrimPrefix(filepath.Ext(job.FilePath), "."))
+	}
+	if img, _, err = image.Decode(bytes.NewReader(raw)); err != nil {
+		// WebP or unsupported Go stdlib image: decode via FFmpeg PNG pipe
+		pngBytes, pErr := runFFmpegPipe("-i", job.FilePath, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-")
+		if pErr != nil {
+			return
+		}
+		if img, _, err = image.Decode(bytes.NewReader(pngBytes)); err != nil {
+			return
+		}
+	}
+
+	aiRes, err := m.AnalyzeImage(img, job.Channel, job.Event)
+	if err != nil {
+		logMsg("[local-ai] Analyze failed for %s: %v", filepath.Base(job.FilePath), err)
+		return
+	}
+
+	mergedNote := strings.TrimSpace(job.SceneNote)
+	if aiRes.Caption != "" && !strings.Contains(mergedNote, aiRes.Caption) {
+		if mergedNote == "" {
+			mergedNote = aiRes.Caption
+		} else {
+			mergedNote = mergedNote + " / " + aiRes.Caption
+		}
+	}
+	if aiRes.OCR != "" && !strings.Contains(mergedNote, aiRes.OCR) {
+		if mergedNote == "" {
+			mergedNote = "文字: " + aiRes.OCR
+		} else {
+			mergedNote = mergedNote + " / 文字: " + aiRes.OCR
+		}
+	}
+
+	mergedTags := append([]string{}, job.UserTags...)
+	mergedTags = append(mergedTags, aiRes.Tags...)
+	cutType := job.CutType
+	if (cutType == "" || cutType == "通常カット") && aiRes.CutType != "" {
+		cutType = aiRes.CutType
+	}
+	sc := SceneInfo{
+		CutType:    cutType,
+		VisualTags: job.BaseVisualTags,
+	}
+	w, h := job.Width, job.Height
+	if w <= 0 || h <= 0 {
+		w, h = img.Bounds().Dx(), img.Bounds().Dy()
+	}
+	metaVal := BuildStillMetadata(job.Channel, job.Event, job.DT, w, h, &sc, mergedNote, mergedTags, job.TimeSec, job.IsLive, job.RangeText)
+
+	// Re-read current bytes so we embed cleanly & atomically while preserving DT mtime
+	curRaw, err := os.ReadFile(job.FilePath)
+	if err != nil {
+		return
+	}
+	var outBytes []byte
+	switch ext {
+	case "png":
+		outBytes = EmbedPNGMetadata(curRaw, metaVal)
+	case "jpg", "jpeg":
+		outBytes = EmbedJPEGMetadata(curRaw, metaVal)
+	case "webp":
+		outBytes = EmbedWebPMetadata(curRaw, metaVal)
+	default:
+		return
+	}
+
+	tmpPath := job.FilePath + ".aitmp"
+	if err := os.WriteFile(tmpPath, outBytes, 0644); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, job.FilePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	_ = os.Chtimes(job.FilePath, metaVal.DT, metaVal.DT)
+	logMsg("[local-ai] Enriched %s (cut=%s, tags=%d, %.2fs)", filepath.Base(job.FilePath), cutType, len(aiRes.Tags), aiRes.ElapsedSec)
+	aiRes.MetadataText = metaVal.Description
+
+	if m.onComplete != nil {
+		m.onComplete(job, aiRes)
+	}
+}
