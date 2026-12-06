@@ -87,6 +87,7 @@ struct RingSlice {
 struct DumpMetadata {
     std::wstring channelName;
     std::wstring eventName;
+    std::wstring eventText;
     uint16_t serviceId = 0;
     uint16_t videoPid = 0;
     uint16_t audioPid = 0;
@@ -642,12 +643,16 @@ DumpMetadata CollectMetadata() {
     }
 
     wchar_t evName[256]{};
+    wchar_t evText[512]{};
     TVTest::ProgramInfo prog{};
     prog.Size = sizeof(prog);
     prog.pszEventName = evName;
     prog.MaxEventName = 256;
+    prog.pszEventText = evText;
+    prog.MaxEventText = 512;
     if (TVTest::MsgGetCurrentProgramInfo(g_pParam, &prog)) {
         meta.eventName = evName;
+        meta.eventText = evText;
     }
     return meta;
 }
@@ -1025,6 +1030,7 @@ std::string BuildMetaJson(const DumpMetadata& m, bool isAuto, const std::string&
     j += "\"instanceId\":" + std::to_string(g_instanceId) + ",";
     j += "\"channelName\":\"" + JsonEscape(WideToUtf8(m.channelName)) + "\",";
     j += "\"eventName\":\"" + JsonEscape(WideToUtf8(m.eventName)) + "\",";
+    j += "\"eventText\":\"" + JsonEscape(WideToUtf8(m.eventText)) + "\",";
     j += "\"serviceId\":" + std::to_string(m.serviceId) + ",";
     j += "\"videoPid\":" + std::to_string(m.videoPid) + ",";
     j += "\"audioPid\":" + std::to_string(m.audioPid) + ",";
@@ -1111,6 +1117,7 @@ void WorkerMain() {
         json += "\"path\":\"" + JsonEscape(WideToUtf8(tsPath)) + "\",";
         json += "\"channelName\":\"" + JsonEscape(WideToUtf8(job.meta.channelName)) + "\",";
         json += "\"eventName\":\"" + JsonEscape(WideToUtf8(job.meta.eventName)) + "\",";
+        json += "\"eventText\":\"" + JsonEscape(WideToUtf8(job.meta.eventText)) + "\",";
         json += "\"serviceId\":" + std::to_string(job.meta.serviceId) + ",";
         json += "\"videoPid\":" + std::to_string(job.meta.videoPid) + ",";
         json += "\"audioPid\":" + std::to_string(job.meta.audioPid) + ",";

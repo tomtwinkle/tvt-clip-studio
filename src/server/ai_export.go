@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -85,10 +86,7 @@ func runCmdArgs(exe string, args ...string) error {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return fmt.Errorf("%s timed out after %v", filepath.Base(exe), defaultCmdTimeout)
 		}
-		msg := strings.TrimSpace(stderr.String())
-		if len(msg) > 350 {
-			msg = msg[:350]
-		}
+		msg := summarizeFFmpegStderr(stderr.String(), 400)
 		return fmt.Errorf("%s failed (%w): %s", filepath.Base(exe), err, msg)
 	}
 	return nil
@@ -549,13 +547,33 @@ func extractFrameToPNG(probe MediaProbe, targetT, preMargin float64, filterChain
 		"-map", vSpec, "-vf", filterChain+",format=rgb24", "-frames:v", "1", "-an", "-sn",
 		"-c:v", "png", "-compression_level", "1", outPNG,
 	)
+	if err2 == nil {
+		if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
+			return nil
+		}
+	}
+	if fallbackSS > 0 {
+		fallbackSS2 := math.Max(0, preSS-4.5)
+		if fallbackSS2 == fallbackSS {
+			fallbackSS2 = 0
+		}
+		if err3 := runFFmpeg(
+			"-analyzeduration", "8000000", "-probesize", "10000000",
+			"-ss", fmt.Sprintf("%.3f", fallbackSS2), "-i", probe.Path,
+			"-map", vSpec, "-vf", filterChain+",format=rgb24", "-frames:v", "1", "-an", "-sn",
+			"-c:v", "png", "-compression_level", "1", outPNG,
+		); err3 == nil {
+			if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
+				return nil
+			}
+		} else {
+			err2 = err3
+		}
+	}
 	if err2 != nil {
 		return err2
 	}
-	if st, sErr := os.Stat(outPNG); sErr != nil || st.Size() == 0 {
-		return fmt.Errorf("ffmpeg produced no frame for %s at %.3fs", filepath.Base(probe.Path), targetT)
-	}
-	return nil
+	return fmt.Errorf("ffmpeg produced no frame for %s at %.3fs", filepath.Base(probe.Path), targetT)
 }
 
 func buildSceneFilenameTag(cfg StudioConfig, folderStructure, event, channel, sceneTok string, useSceneFn bool) string {
@@ -586,7 +604,7 @@ func formatStillExtAndArgs(fmtName string) (string, []string) {
 	case "webp_q95":
 		return "webp", []string{"-c:v", "libwebp", "-quality", "95", "-compression_level", "4"}
 	case "jpg_q98":
-		return "jpg", []string{"-c:v", "mjpeg", "-q:v", "1", "-huffman", "optimal"}
+		return "jpg", []string{"-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-strict", "unofficial", "-q:v", "1", "-huffman", "optimal"}
 	default:
 		return "png", []string{"-c:v", "png", "-compression_level", "1"}
 	}
@@ -652,6 +670,48 @@ func CaptureFromTSBytesWithOptions(
 	organizePtr *bool,
 	folderStructure string,
 	nicoComments []NicoComment,
+) (map[string]any, error) {
+	return captureFromTSBytesInternal(
+		baseDir, tsBytes, cfg, channel, event, serviceID, videoPID, subtitlePID,
+		preset, deintMode, fmtName, crop, burnSubtitles, suppressLogos, copyClipboard, isAuto,
+		autoMode, outDirOverride, organizePtr, folderStructure, nicoComments, false,
+	)
+}
+
+func pngDimensions(raw []byte) (int, int, bool) {
+	if len(raw) < 24 || string(raw[1:4]) != "PNG" || string(raw[12:16]) != "IHDR" {
+		return 0, 0, false
+	}
+	w := int(binary.BigEndian.Uint32(raw[16:20]))
+	h := int(binary.BigEndian.Uint32(raw[20:24]))
+	if w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+func customTemplateUsesScene(cfg *StudioConfig, folderStructure string, organizePtr *bool) bool {
+	fs := ResolveEffectiveStructure(cfg, folderStructure, organizePtr)
+	if fs != "custom" || cfg == nil {
+		return false
+	}
+	return strings.Contains(cfg.CustomSubdirTemplate+cfg.CustomFilenameTemplate, "{scene}")
+}
+
+func captureFromTSBytesInternal(
+	baseDir string,
+	tsBytes []byte,
+	cfg StudioConfig,
+	channel, event string,
+	serviceID, videoPID, subtitlePID int,
+	preset, deintMode, fmtName string,
+	crop map[string]any,
+	burnSubtitles, suppressLogos, copyClipboard, isAuto bool,
+	autoMode, outDirOverride string,
+	organizePtr *bool,
+	folderStructure string,
+	nicoComments []NicoComment,
+	deferMeta bool,
 ) (map[string]any, error) {
 	t0 := time.Now()
 	if preset == "" {
@@ -817,12 +877,21 @@ func CaptureFromTSBytesWithOptions(
 			if rErr != nil {
 				return nil, rErr
 			}
-			im, _, dErr := image.Decode(bytes.NewReader(rb))
-			if dErr != nil {
-				return nil, dErr
-			}
-			workImg = toNRGBA(im)
 			rawPNG = rb
+			needDecode := burnSubtitles || hasNico || cropBox != nil || copyClipboard || ext != "png" ||
+				!deferMeta || cfg.IncludeSceneInFilename || customTemplateUsesScene(&cfg, folderStructure, organizePtr)
+			if !needDecode && suppressLogos {
+				if regs, ok := GetCachedLogoRegions(channel, dispW, dispH); ok && len(regs) > 0 {
+					needDecode = true
+				}
+			}
+			if needDecode {
+				im, _, dErr := image.Decode(bytes.NewReader(rb))
+				if dErr != nil {
+					return nil, dErr
+				}
+				workImg = toNRGBA(im)
+			}
 		}
 	}
 
@@ -852,15 +921,28 @@ func CaptureFromTSBytesWithOptions(
 		modified = true
 	}
 
-	decImg := image.Image(workImg)
-	outW, outH := decImg.Bounds().Dx(), decImg.Bounds().Dy()
+	var decImg image.Image
+	outW, outH := dispW, dispH
+	if workImg != nil {
+		decImg = image.Image(workImg)
+		outW, outH = decImg.Bounds().Dx(), decImg.Bounds().Dy()
+	} else if pw, ph, ok := pngDimensions(rawPNG); ok {
+		outW, outH = pw, ph
+	}
 
 	useEmbed := cfg.EmbedSearchMetadata
-	sceneInfo := AnalyzeStillScene(decImg, cropBox != nil, preset, burnSubtitles, event, "通常カット")
+	needSceneBeforeWrite := !deferMeta || cfg.IncludeSceneInFilename || customTemplateUsesScene(&cfg, folderStructure, organizePtr)
+	var sceneInfo SceneInfo
 	var metaVal *StillMetadata
-	if useEmbed {
-		m := BuildStillMetadata(channel, event, time.Now().In(time.Local), outW, outH, &sceneInfo, "", nil, nil, true, "")
-		metaVal = &m
+	dtCap := time.Now().In(time.Local)
+	if needSceneBeforeWrite {
+		sceneInfo = AnalyzeStillScene(decImg, cropBox != nil, preset, burnSubtitles, event, "通常カット")
+		if useEmbed {
+			m := BuildStillMetadata(channel, event, dtCap, outW, outH, &sceneInfo, "", nil, nil, true, "")
+			metaVal = &m
+		}
+	} else {
+		sceneInfo = AnalyzeStillScene(nil, cropBox != nil, preset, burnSubtitles, event, "通常カット")
 	}
 	fs := ResolveEffectiveStructure(&cfg, folderStructure, organizePtr)
 	sceneTok := SanitizeFilename(sceneInfo.CutType)
@@ -906,12 +988,19 @@ func CaptureFromTSBytesWithOptions(
 			return nil, err
 		}
 	}
-	if err := writeStillOutputFile(outPath, ext, finalWorkPNG, rawPNG, encArgs, metaVal); err != nil {
+	var syncMeta *StillMetadata
+	if !deferMeta || needSceneBeforeWrite {
+		syncMeta = metaVal
+	}
+	if err := writeStillOutputFile(outPath, ext, finalWorkPNG, rawPNG, encArgs, syncMeta); err != nil {
 		return nil, err
+	}
+	if syncMeta == nil && useEmbed {
+		_ = os.Chtimes(outPath, dtCap, dtCap)
 	}
 
 	clipOK := false
-	if copyClipboard && !isAuto {
+	if copyClipboard && !isAuto && decImg != nil {
 		clipOK = CopyImageToClipboard(decImg)
 	}
 	stOut, _ := os.Stat(outPath)
@@ -920,14 +1009,15 @@ func CaptureFromTSBytesWithOptions(
 		sz = stOut.Size()
 	}
 	progDir, epDir := ParseProgramAndEpisode(event, channel)
-	cutTags := []string{}
+	cutTags := append([]string{}, sceneInfo.VisualTags...)
 	metaText := ""
-	capTimeStr := time.Now().Format("2006-01-02 15:04:05")
-	if metaVal != nil {
-		cutTags = metaVal.CutTags
-		metaText = metaVal.Description
-		capTimeStr = metaVal.DT.Format("2006-01-02 15:04:05")
+	capTimeStr := dtCap.Format("2006-01-02 15:04:05")
+	if syncMeta != nil {
+		cutTags = syncMeta.CutTags
+		metaText = syncMeta.Description
+		capTimeStr = syncMeta.DT.Format("2006-01-02 15:04:05")
 	}
+	queuedMeta := useEmbed && syncMeta == nil
 	res := map[string]any{
 		"ok":               true,
 		"skipped":          false,
@@ -941,7 +1031,8 @@ func CaptureFromTSBytesWithOptions(
 		"sizeBytes":        sz,
 		"preset":           preset,
 		"clipboardCopied":  clipOK,
-		"metadataEmbedded": metaVal != nil,
+		"metadataEmbedded": useEmbed,
+		"metadataQueued":   queuedMeta,
 		"metadataText":     metaText,
 		"capturedAt":       capTimeStr,
 		"sceneTags":        cutTags,
@@ -950,19 +1041,35 @@ func CaptureFromTSBytesWithOptions(
 		"elapsedSec":       math.Round(time.Since(t0).Seconds()*1000) / 1000,
 		"kind":             "image",
 	}
-	if metaVal != nil {
-		res["_aiJob"] = AIEnrichJob{
+	if useEmbed {
+		aiJob := AIEnrichJob{
 			FilePath:       outPath,
 			Ext:            ext,
 			Channel:        channel,
 			Event:          event,
-			DT:             metaVal.DT,
+			DT:             dtCap,
 			Width:          outW,
 			Height:         outH,
 			CutType:        sceneInfo.CutType,
 			BaseVisualTags: append([]string{}, sceneInfo.VisualTags...),
 			IsLive:         true,
 		}
+		if queuedMeta {
+			res["_metaJobs"] = []MetaWriteJob{{
+				FilePath:      outPath,
+				Ext:           ext,
+				Channel:       channel,
+				Event:         event,
+				DT:            dtCap,
+				Width:         outW,
+				Height:        outH,
+				HasCrop:       cropBox != nil,
+				BurnSubtitles: burnSubtitles,
+				IsLive:        true,
+				Preset:        preset,
+			}}
+		}
+		res["_aiJob"] = aiJob
 	}
 	return res, nil
 }
@@ -1003,6 +1110,30 @@ func ExportStillWithOptions(
 	sceneTagsList []string,
 	embedMetadataPtr, includeScenePtr *bool,
 	nicoComments []NicoComment,
+) (map[string]any, error) {
+	return exportStillInternal(
+		baseDir, probe, cfg, channel, event, t, deint, fmtName, crop,
+		burnSubtitles, suppressLogos, copyClipboard, burstCount,
+		outDirOverride, enhancePreset, folderStructure, capturedAt, sceneNote, sceneTagsRaw,
+		sceneTagsList, embedMetadataPtr, includeScenePtr, nicoComments, false,
+	)
+}
+
+func exportStillInternal(
+	baseDir string,
+	probe MediaProbe,
+	cfg StudioConfig,
+	channel, event string,
+	t float64,
+	deint, fmtName string,
+	crop map[string]any,
+	burnSubtitles, suppressLogos, copyClipboard bool,
+	burstCount int,
+	outDirOverride, enhancePreset, folderStructure, capturedAt, sceneNote, sceneTagsRaw string,
+	sceneTagsList []string,
+	embedMetadataPtr, includeScenePtr *bool,
+	nicoComments []NicoComment,
+	deferMeta bool,
 ) (map[string]any, error) {
 	t0 := time.Now()
 	preset := enhancePreset
@@ -1094,12 +1225,21 @@ func ExportStillWithOptions(
 			if rErr != nil {
 				return nil, rErr
 			}
-			im, _, dErr := image.Decode(bytes.NewReader(rb))
-			if dErr != nil {
-				return nil, dErr
-			}
-			workImg = toNRGBA(im)
 			rawPNG = rb
+			needDecode := burnSubtitles || hasNico || cropBox != nil || copyClipboard || ext != "png" ||
+				!deferMeta || useSceneFn || customTemplateUsesScene(&cfg, folderStructure, nil)
+			if !needDecode && suppressLogos {
+				if regs, ok := GetCachedLogoRegions(channel, dispW, dispH); ok && len(regs) > 0 {
+					needDecode = true
+				}
+			}
+			if needDecode {
+				im, _, dErr := image.Decode(bytes.NewReader(rb))
+				if dErr != nil {
+					return nil, dErr
+				}
+				workImg = toNRGBA(im)
+			}
 		}
 
 		modified := workImg != nil && len(rawPNG) == 0
@@ -1158,14 +1298,26 @@ func ExportStillWithOptions(
 			modified = true
 		}
 
-		decImg := image.Image(workImg)
-		outW, outH = decImg.Bounds().Dx(), decImg.Bounds().Dy()
+		var decImg image.Image
+		outW, outH = dispW, dispH
+		if workImg != nil {
+			decImg = image.Image(workImg)
+			outW, outH = decImg.Bounds().Dx(), decImg.Bounds().Dy()
+		} else if pw, ph, ok := pngDimensions(rawPNG); ok {
+			outW, outH = pw, ph
+		}
 		dt := ResolveCaptureDateTime(capturedAt, &t, dur)
-		sceneInfo := AnalyzeStillScene(decImg, cropBox != nil, preset, burnSubtitles, event, "通常カット")
+		needSceneBeforeWrite := !deferMeta || useSceneFn || customTemplateUsesScene(&cfg, folderStructure, nil)
+		var sceneInfo SceneInfo
 		var metaVal *StillMetadata
-		if useEmbed {
-			m := BuildStillMetadata(channel, event, dt, outW, outH, &sceneInfo, sceneNote, userTags, &t, false, "")
-			metaVal = &m
+		if needSceneBeforeWrite {
+			sceneInfo = AnalyzeStillScene(decImg, cropBox != nil, preset, burnSubtitles, event, "通常カット")
+			if useEmbed {
+				m := BuildStillMetadata(channel, event, dt, outW, outH, &sceneInfo, sceneNote, userTags, &t, false, "")
+				metaVal = &m
+			}
+		} else {
+			sceneInfo = AnalyzeStillScene(nil, cropBox != nil, preset, burnSubtitles, event, "通常カット")
 		}
 		sceneTok := SanitizeFilename(sceneInfo.CutType)
 		if metaVal != nil && metaVal.SceneFilenameTag != "" {
@@ -1189,14 +1341,21 @@ func ExportStillWithOptions(
 				return nil, err
 			}
 		}
-		if err := writeStillOutputFile(outPath, ext, srcPNG, rawPNG, encArgs, metaVal); err != nil {
+		var syncMeta *StillMetadata
+		if !deferMeta || needSceneBeforeWrite {
+			syncMeta = metaVal
+		}
+		if err := writeStillOutputFile(outPath, ext, srcPNG, rawPNG, encArgs, syncMeta); err != nil {
 			return nil, err
+		}
+		if syncMeta == nil && useEmbed {
+			_ = os.Chtimes(outPath, dt, dt)
 		}
 		primaryPath = outPath
 		savedPaths = []string{outPath}
 
 		clipOK := false
-		if copyClipboard {
+		if copyClipboard && decImg != nil {
 			clipOK = CopyImageToClipboard(decImg)
 		}
 		stOut, _ := os.Stat(outPath)
@@ -1205,14 +1364,15 @@ func ExportStillWithOptions(
 			sz = stOut.Size()
 		}
 		progDir, epDir := ParseProgramAndEpisode(event, channel)
-		cutTags := []string{}
+		cutTags := append([]string{}, sceneInfo.VisualTags...)
 		metaText := ""
 		capTimeStr := dt.Format("2006-01-02 15:04:05")
-		if metaVal != nil {
-			cutTags = metaVal.CutTags
-			metaText = metaVal.Description
-			capTimeStr = metaVal.DT.Format("2006-01-02 15:04:05")
+		if syncMeta != nil {
+			cutTags = syncMeta.CutTags
+			metaText = syncMeta.Description
+			capTimeStr = syncMeta.DT.Format("2006-01-02 15:04:05")
 		}
+		queuedMeta := useEmbed && syncMeta == nil
 		res := map[string]any{
 			"ok":               true,
 			"path":             outPath,
@@ -1226,7 +1386,8 @@ func ExportStillWithOptions(
 			"sizeBytes":        sz,
 			"preset":           preset,
 			"clipboardCopied":  clipOK,
-			"metadataEmbedded": metaVal != nil,
+			"metadataEmbedded": useEmbed,
+			"metadataQueued":   queuedMeta,
 			"metadataText":     metaText,
 			"capturedAt":       capTimeStr,
 			"sceneTags":        cutTags,
@@ -1234,14 +1395,14 @@ func ExportStillWithOptions(
 			"elapsedSec":       math.Round(time.Since(t0).Seconds()*1000) / 1000,
 			"kind":             "image",
 		}
-		if metaVal != nil {
+		if useEmbed {
 			tVal := t
-			res["_aiJob"] = AIEnrichJob{
+			aiJob := AIEnrichJob{
 				FilePath:       outPath,
 				Ext:            ext,
 				Channel:        channel,
 				Event:          event,
-				DT:             metaVal.DT,
+				DT:             dt,
 				Width:          outW,
 				Height:         outH,
 				CutType:        sceneInfo.CutType,
@@ -1250,6 +1411,24 @@ func ExportStillWithOptions(
 				UserTags:       append([]string{}, userTags...),
 				TimeSec:        &tVal,
 			}
+			if queuedMeta {
+				res["_metaJobs"] = []MetaWriteJob{{
+					FilePath:      outPath,
+					Ext:           ext,
+					Channel:       channel,
+					Event:         event,
+					DT:            dt,
+					Width:         outW,
+					Height:        outH,
+					HasCrop:       cropBox != nil,
+					BurnSubtitles: burnSubtitles,
+					Preset:        preset,
+					SceneNote:     sceneNote,
+					UserTags:      append([]string{}, userTags...),
+					TimeSec:       &tVal,
+				}}
+			}
+			res["_aiJob"] = aiJob
 		}
 		return res, nil
 	}
@@ -1376,7 +1555,42 @@ func ExportStillWithOptions(
 	metaText := ""
 	var allSceneTags []string
 	outW, outH = dispW, dispH
-	if useEmbed {
+	if cropBox != nil {
+		outW, outH = cropBox.W, cropBox.H
+	}
+	var queuedMetaJobs []MetaWriteJob
+	queuedMeta := false
+	if useEmbed && deferMeta {
+		queuedMeta = true
+		if ext == "png" {
+			if rawP, rErr := os.ReadFile(primaryPath); rErr == nil {
+				if pw, ph, ok := pngDimensions(rawP); ok {
+					outW, outH = pw, ph
+				}
+			}
+		}
+		scBase := AnalyzeStillScene(nil, cropBox != nil, preset, burnSubtitles, event, "通常カット")
+		allSceneTags = append([]string{}, scBase.VisualTags...)
+		tVal := t
+		for _, sp := range savedPaths {
+			_ = os.Chtimes(sp, dtBase, dtBase)
+			queuedMetaJobs = append(queuedMetaJobs, MetaWriteJob{
+				FilePath:      sp,
+				Ext:           ext,
+				Channel:       channel,
+				Event:         event,
+				DT:            dtBase,
+				Width:         outW,
+				Height:        outH,
+				HasCrop:       cropBox != nil,
+				BurnSubtitles: burnSubtitles,
+				Preset:        preset,
+				SceneNote:     sceneNote,
+				UserTags:      append([]string{}, userTags...),
+				TimeSec:       &tVal,
+			})
+		}
+	} else if useEmbed {
 		for idx, sp := range savedPaths {
 			raw, rErr := os.ReadFile(sp)
 			if rErr != nil {
@@ -1437,12 +1651,16 @@ func ExportStillWithOptions(
 		"sizeBytes":        fileSizeOrZero(primaryPath),
 		"clipboardCopied":  clipOK,
 		"metadataEmbedded": useEmbed,
+		"metadataQueued":   queuedMeta,
 		"metadataText":     metaText,
 		"capturedAt":       dtBase.Format("2006-01-02 15:04:05"),
 		"sceneTags":        allSceneTags,
 		"sceneCut":         "通常カット",
 		"elapsedSec":       math.Round(time.Since(t0).Seconds()*1000) / 1000,
 		"kind":             "image",
+	}
+	if len(queuedMetaJobs) > 0 {
+		res["_metaJobs"] = queuedMetaJobs
 	}
 	if useEmbed && burstCount <= 1 {
 		tVal := t
@@ -1861,6 +2079,35 @@ func ExportGIFWithOptions(
 	xCompatible bool,
 	nicoComments []NicoComment,
 ) (map[string]any, error) {
+	return exportGIFInternal(
+		baseDir, probe, cfg, channel, event, start, end,
+		encoder, deint, fps, width, quality, speed, boomerang, crop,
+		burnSubtitles, suppressLogos, outDirOverride, folderStructure,
+		segments, compressLevel, maxSizeMB, capturedAt, xCompatible, nicoComments, false,
+	)
+}
+
+func exportGIFInternal(
+	baseDir string,
+	probe MediaProbe,
+	cfg StudioConfig,
+	channel, event string,
+	start, end float64,
+	encoder, deint string,
+	fps, width, quality int,
+	speed float64,
+	boomerang bool,
+	crop map[string]any,
+	burnSubtitles, suppressLogos bool,
+	outDirOverride, folderStructure string,
+	segments []GifSegment,
+	compressLevel string,
+	maxSizeMB float64,
+	capturedAt string,
+	xCompatible bool,
+	nicoComments []NicoComment,
+	deferMeta bool,
+) (map[string]any, error) {
 	t0 := time.Now()
 	if encoder == "" {
 		encoder = "gifski"
@@ -2192,8 +2439,19 @@ func ExportGIFWithOptions(
 		animTags = append(animTags, "字幕あり")
 	}
 	metaAnim := BuildStillMetadata(channel, event, dtAnim, finalW, finalH, nil, "", animTags, nil, false, fmt.Sprintf("%.2fs-%.2fs (%d区間)", start, end, len(normSegs)))
+	var animMetaJobs []MetaWriteJob
+	animMetaQueued := false
 	if cfg.EmbedSearchMetadata && (outExt == "gif" || outExt == "webp" || outExt == "png") {
-		if outExt == "gif" {
+		if deferMeta {
+			mCopy := metaAnim
+			animMetaJobs = []MetaWriteJob{{
+				FilePath:      outPath,
+				Ext:           outExt,
+				Prebuilt:      &mCopy,
+				GIFIncludeXMP: !xCompatible,
+			}}
+			animMetaQueued = true
+		} else if outExt == "gif" {
 			_ = EmbedGIFMetadataWithOptions(outPath, metaAnim, !xCompatible)
 		} else {
 			_ = EmbedMetadataOnFile(outPath, outExt, metaAnim)
@@ -2205,7 +2463,7 @@ func ExportGIFWithOptions(
 		origSz = finalSz
 	}
 	effDur := float64(outFrameCount) / float64(max(1, compMeta.finalFps))
-	return map[string]any{
+	res := map[string]any{
 		"ok":                true,
 		"path":              outPath,
 		"folder":            filepath.Dir(outPath),
@@ -2216,6 +2474,7 @@ func ExportGIFWithOptions(
 		"height":            finalH,
 		"durationSec":       math.Round(effDur*1000) / 1000,
 		"capturedAt":        dtAnim.Format("2006-01-02 15:04:05"),
+		"metadataQueued":    animMetaQueued,
 		"metadataText":      metaAnim.Description,
 		"sceneTags":         metaAnim.CutTags,
 		"sizeBytes":         finalSz,
@@ -2232,7 +2491,11 @@ func ExportGIFWithOptions(
 		"elapsedSec":        math.Round(time.Since(t0).Seconds()*1000) / 1000,
 		"kind":              "image",
 		"isAnimated":        true,
-	}, nil
+	}
+	if len(animMetaJobs) > 0 {
+		res["_metaJobs"] = animMetaJobs
+	}
+	return res, nil
 }
 
 func CompressExistingGIF(baseDir, srcPath string, cfg StudioConfig, maxSizeMB float64, compressLevel string, xCompatible bool) (map[string]any, error) {

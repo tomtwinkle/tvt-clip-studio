@@ -547,6 +547,57 @@ func splitMJPEG(raw []byte) [][]byte {
 	return frames
 }
 
+// summarizeFFmpegStderr filters out non-fatal MPEG-2/H.264 TS probe noise when
+// fatal lines exist and returns the trailing tail up to maxLen runes.
+func summarizeFFmpegStderr(raw string, maxLen int) string {
+	norm := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
+	rawLines := strings.Split(norm, "\n")
+	var useful []string
+	var all []string
+	for _, ln := range rawLines {
+		s := strings.TrimSpace(ln)
+		if s == "" {
+			continue
+		}
+		all = append(all, s)
+		if strings.Contains(s, "Invalid frame dimensions 0x0") ||
+			strings.Contains(s, "Last message repeated") ||
+			strings.Contains(s, "non-existing PPS") ||
+			strings.Contains(s, "no frame!") {
+			continue
+		}
+		useful = append(useful, s)
+	}
+	chosen := useful
+	if len(chosen) == 0 {
+		chosen = all
+	}
+	msg := strings.Join(chosen, " | ")
+	if maxLen > 0 {
+		rs := []rune(msg)
+		if len(rs) > maxLen {
+			msg = "..." + string(rs[len(rs)-maxLen:])
+		}
+	}
+	return msg
+}
+
+func mjpegScaleFilter(prefix string, w, h int, flags string) string {
+	if flags == "" {
+		flags = "lanczos"
+	}
+	var scale string
+	if w > 0 && h > 0 {
+		scale = fmt.Sprintf("scale=%d:%d:flags=%s:in_color_matrix=bt709:in_range=tv:out_range=pc,format=yuvj420p", w, h, flags)
+	} else {
+		scale = "scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=yuvj420p"
+	}
+	if prefix != "" {
+		return prefix + "," + scale
+	}
+	return scale
+}
+
 func runFFmpegPipe(args ...string) ([]byte, error) {
 	fullArgs := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, args...)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
@@ -560,11 +611,7 @@ func runFFmpegPipe(args ...string) ([]byte, error) {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, fmt.Errorf("ffmpeg timed out after %v", defaultCmdTimeout)
 		}
-		msg := strings.TrimSpace(stderr.String())
-		if len(msg) > 300 {
-			msg = msg[:300]
-		}
-		return nil, fmt.Errorf("ffmpeg failed (%w): %s", err, msg)
+		return nil, fmt.Errorf("ffmpeg failed (%w): %s", err, summarizeFFmpegStderr(stderr.String(), 400))
 	}
 	return stdout.Bytes(), nil
 }
@@ -596,7 +643,7 @@ func (fc *FrameCache) GetFrameJPEG(p MediaProbe, t float64, deint string) ([]byt
 	relSS := math.Max(0, seekRel-preSS)
 	vSpec := ffmpegStreamSpec(p, "video")
 	deintFlt := BuildPreviewDeintFilter(deint)
-	vf := fmt.Sprintf("%s,scale=%d:%d:flags=lanczos:in_color_matrix=bt709:in_range=tv:out_range=pc", deintFlt, p.DisplayWidth, p.DisplayHeight)
+	vf := mjpegScaleFilter(deintFlt, p.DisplayWidth, p.DisplayHeight, "lanczos")
 
 	raw, err := runFFmpegPipe(
 		"-analyzeduration", "8000000",
@@ -608,6 +655,7 @@ func (fc *FrameCache) GetFrameJPEG(p MediaProbe, t float64, deint string) ([]byt
 		"-map", vSpec,
 		"-vf", vf,
 		"-an", "-sn",
+		"-strict", "unofficial",
 		"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "pipe:1",
 	)
 	if err == nil {
@@ -652,17 +700,47 @@ func (fc *FrameCache) GetFrameJPEG(p MediaProbe, t float64, deint string) ([]byt
 		"-vf", vf,
 		"-frames:v", "1",
 		"-an", "-sn",
+		"-strict", "unofficial",
 		"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "pipe:1",
 	)
+	if err2 == nil {
+		if jpegs := splitMJPEG(raw2); len(jpegs) > 0 {
+			fc.PutBatch([]cachedFrame{{key: key, jpg: jpegs[0], actT: t}})
+			return jpegs[0], t, nil
+		}
+	}
+
+	// Third near-EOF fallback without output -ss (handles multi-program TS where container duration exceeds primary video)
+	for _, preSS3 := range []float64{math.Max(0, t-4.5), 0} {
+		raw3, err3 := runFFmpegPipe(
+			"-analyzeduration", "8000000",
+			"-probesize", "10000000",
+			"-ss", fmt.Sprintf("%.3f", preSS3),
+			"-i", p.Path,
+			"-t", "4.600",
+			"-map", vSpec,
+			"-vf", vf,
+			"-an", "-sn",
+			"-strict", "unofficial",
+			"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "pipe:1",
+		)
+		if err3 == nil {
+			if jpegs := splitMJPEG(raw3); len(jpegs) > 0 {
+				lastJB := jpegs[len(jpegs)-1]
+				fc.PutBatch([]cachedFrame{{key: key, jpg: lastJB, actT: t}})
+				return lastJB, t, nil
+			}
+		} else if err2 == nil {
+			err2 = err3
+		}
+		if preSS3 == 0 {
+			break
+		}
+	}
 	if err2 != nil {
 		return nil, t, err2
 	}
-	jpegs := splitMJPEG(raw2)
-	if len(jpegs) == 0 {
-		return nil, t, errors.New("could not decode frame at requested timestamp")
-	}
-	fc.PutBatch([]cachedFrame{{key: key, jpg: jpegs[0], actT: t}})
-	return jpegs[0], t, nil
+	return nil, t, errors.New("could not decode frame at requested timestamp")
 }
 
 func (fc *FrameCache) GetFrameImage(p MediaProbe, t float64, deint string) (image.Image, float64, error) {
@@ -729,7 +807,7 @@ func GetFilmstrip(p MediaProbe, count int) []FilmstripThumb {
 					if t > dur-0.05 {
 						t = math.Max(0, dur-0.05)
 					}
-					vf := "bwdif=mode=send_frame:parity=auto:deint=all,scale=192:108:flags=fast_bilinear:in_color_matrix=bt709:in_range=tv:out_range=pc"
+					vf := "bwdif=mode=send_frame:parity=auto:deint=all,scale=192:108:flags=fast_bilinear:in_color_matrix=bt709:in_range=tv:out_range=pc,format=yuvj420p"
 					raw, err := runFFmpegPipe(
 						"-analyzeduration", "4000000",
 						"-probesize", "6000000",
@@ -739,6 +817,7 @@ func GetFilmstrip(p MediaProbe, count int) []FilmstripThumb {
 						"-frames:v", "1",
 						"-vf", vf,
 						"-an", "-sn",
+						"-strict", "unofficial",
 						"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "6", "pipe:1",
 					)
 					if err != nil || len(raw) == 0 {
@@ -769,7 +848,7 @@ func GetFilmstrip(p MediaProbe, count int) []FilmstripThumb {
 	}
 
 	rate := float64(count) / dur
-	vf := fmt.Sprintf("fps=%.6f,bwdif=mode=send_frame:parity=auto:deint=all,scale=192:108:flags=bilinear:in_color_matrix=bt709:in_range=tv:out_range=pc", rate)
+	vf := fmt.Sprintf("fps=%.6f,bwdif=mode=send_frame:parity=auto:deint=all,scale=192:108:flags=bilinear:in_color_matrix=bt709:in_range=tv:out_range=pc,format=yuvj420p", rate)
 	raw, err := runFFmpegPipe(
 		"-analyzeduration", "8000000",
 		"-probesize", "10000000",
@@ -778,6 +857,7 @@ func GetFilmstrip(p MediaProbe, count int) []FilmstripThumb {
 		"-vf", vf,
 		"-frames:v", strconv.Itoa(count),
 		"-an", "-sn",
+		"-strict", "unofficial",
 		"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "6", "pipe:1",
 	)
 	if err != nil {
@@ -823,7 +903,7 @@ func GetBurstThumbs(p MediaProbe, t float64, deint string, count int) []BurstThu
 	relSS := math.Max(0, startT-preSS)
 	vSpec := ffmpegStreamSpec(p, "video")
 	deintFlt := BuildPreviewDeintFilter(deint)
-	vf := fmt.Sprintf("%s,scale=224:126:flags=bilinear:in_color_matrix=bt709:in_range=tv:out_range=pc", deintFlt)
+	vf := mjpegScaleFilter(deintFlt, 224, 126, "bilinear")
 	raw, err := runFFmpegPipe(
 		"-analyzeduration", "8000000",
 		"-probesize", "10000000",
@@ -834,6 +914,7 @@ func GetBurstThumbs(p MediaProbe, t float64, deint string, count int) []BurstThu
 		"-vf", vf,
 		"-frames:v", strconv.Itoa(count),
 		"-an", "-sn",
+		"-strict", "unofficial",
 		"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "pipe:1",
 	)
 	if err != nil {

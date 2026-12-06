@@ -49,7 +49,11 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 			return
 		}
 		if cropMap, ok := body["crop"].(map[string]any); ok {
-			if cb := NormalizeCrop(cropMap, st.Probe.DisplayWidth, st.Probe.DisplayHeight); cb != nil {
+			cw, ch := st.Probe.DisplayWidth, st.Probe.DisplayHeight
+			if cw <= 0 || ch <= 0 {
+				cw, ch = img.Bounds().Dx(), img.Bounds().Dy()
+			}
+			if cb := NormalizeCrop(cropMap, cw, ch); cb != nil {
 				if subIm, ok := img.(interface {
 					SubImage(r image.Rectangle) image.Image
 				}); ok {
@@ -200,8 +204,12 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 			return
 		}
 		if cropMap, ok := body["crop"].(map[string]any); ok {
-			if cb := NormalizeCrop(cropMap, st.Probe.DisplayWidth, st.Probe.DisplayHeight); cb != nil {
-				if img, _, dErr := image.Decode(bytes.NewReader(pngBytes)); dErr == nil {
+			if img, _, dErr := image.Decode(bytes.NewReader(pngBytes)); dErr == nil {
+				cw, ch := st.Probe.DisplayWidth, st.Probe.DisplayHeight
+				if cw <= 0 || ch <= 0 {
+					cw, ch = img.Bounds().Dx(), img.Bounds().Dy()
+				}
+				if cb := NormalizeCrop(cropMap, cw, ch); cb != nil {
 					if subIm, ok := img.(interface {
 						SubImage(r image.Rectangle) image.Image
 					}); ok {

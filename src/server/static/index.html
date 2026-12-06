@@ -217,10 +217,7 @@
               <button type="button" id="btnAnalyzeSakuga" class="btn btn-xs btn-secondary" title="選択カット（前後連続フレーム）から作画担当・特徴を分析">作画分析</button>
               <button type="button" id="btnOcrFrame" class="btn btn-xs btn-secondary" title="画面内の字幕・テロップ文字をWindows OCRで読取">文字OCR</button>
             </div>
-            <div class="meta-note-row">
-              <input type="text" id="stillDialogue" aria-label="セリフ・字幕" placeholder="セリフ・字幕 (ARIB字幕があれば保存時に自動取得)" />
-              <button type="button" id="btnLoadSubtitle" class="btn btn-xs btn-secondary" title="現在位置付近のARIB放送字幕を読み込む">字幕読込</button>
-            </div>
+            <input type="text" id="stillDialogue" aria-label="セリフ・字幕" placeholder="セリフ・字幕 (ARIB字幕があれば自動読込 / 手動編集可)" />
             <input type="text" id="stillSceneTags" aria-label="追加検索タグ" placeholder="追加検索タグ (スペース/カンマ区切り)" />
             <div id="sakugaResultBox" class="sakuga-result-box" style="display:none;"></div>
           </div>

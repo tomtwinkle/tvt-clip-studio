@@ -55,6 +55,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		}
 		chName := jsonStr(body, "channelName", "")
 		evName := jsonStr(body, "eventName", "")
+		evText := jsonStr(body, "eventText", "")
 		// Never write to clipboard unless explicitly triggered by a clipboard copy button/key
 		copyClip := jsonBool(body, "explicitClipboard", false)
 		burnSub := jsonBool(body, "burnSubtitles", false)
@@ -66,13 +67,14 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		svcID := jsonInt(body, "serviceId", 0)
 		vidPID := jsonInt(body, "videoPid", 0)
 		subPID := jsonInt(body, "subtitlePid", 0)
-		res, err := CaptureFromTSBytesWithOptions(
+		evName = enrichEventNameWithEpisode(evName, evText, tsPath, tsBytes, svcID)
+		res, err := captureFromTSBytesInternal(
 			baseDir, tsBytes, cfg,
 			chName, evName,
 			svcID, vidPID, subPID, preset, "bwdif", "png", nil,
 			burnSub, suppressLogos, copyClip, false, "interval",
 			jsonStr(body, "outputDir", ""), orgPtr, jsonStr(body, "folderStructure", ""),
-			nicoList,
+			nicoList, true,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -82,7 +84,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		if fp, _ := res["path"].(string); fp != "" {
 			s.enqueueARIBDialogueAsync(tsBytes, fp, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
 		}
-		s.maybeEnqueueAI(res, instID, false)
+		s.enqueueMetadataAndAI(res, instID, false)
 		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
 		s.broadcast(instID, map[string]any{
 			"type":    "toast",
@@ -132,7 +134,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		cfg := s.cfg
 		s.mu.RUnlock()
 		chName := jsonStr(body, "channelName", "")
-		evName := jsonStr(body, "eventName", "")
+		evName := enrichEventNameWithEpisode(jsonStr(body, "eventName", ""), jsonStr(body, "eventText", ""), p.Path, nil, p.ProgramID)
 		res, err := ExportClipWithMeta(p, cfg, chName, evName, 0, p.Duration, "nvenc_h264_60", nil, false, 17, jsonStr(body, "outputDir", ""), "", "", "", "クイック切り出し", []string{"動画切り出し"})
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -185,13 +187,13 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		if jsonBool(body, "burnNicoComments", false) {
 			_, nicoList = s.resolveNicoCommentsForSession(cfg, st)
 		}
-		res, err := ExportStillWithOptions(
+		res, err := exportStillInternal(
 			baseDir, st.Probe, cfg, st.ChannelName, st.EventName,
 			tVal, jsonStr(body, "deint", "bwdif60"), jsonStr(body, "format", "png"),
 			cropMap, jsonBool(body, "burnSubtitles", false), suppressLogos, jsonBool(body, "copyClipboard", false),
 			jsonInt(body, "burstCount", 1), jsonStr(body, "outputDir", ""), jsonStr(body, "enhancePreset", ""),
 			jsonStr(body, "folderStructure", ""), st.CapturedAt, sceneNoteVal,
-			jsonStr(body, "sceneTags", ""), tagsList, embedPtr, incScenePtr, nicoList,
+			jsonStr(body, "sceneTags", ""), tagsList, embedPtr, incScenePtr, nicoList, true,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -212,7 +214,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 				}(st.Probe, tVal, dlg, fp)
 			}
 		}
-		s.maybeEnqueueAI(res, instID, jsonBool(body, "skipAutoAI", false))
+		s.enqueueMetadataAndAI(res, instID, jsonBool(body, "skipAutoAI", false))
 		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
 		writeJSON(w, 200, res)
 	})
@@ -251,7 +253,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		if jsonBool(body, "burnNicoComments", false) {
 			_, nicoList = s.resolveNicoCommentsForSession(cfg, st)
 		}
-		res, err := ExportGIFWithOptions(
+		res, err := exportGIFInternal(
 			baseDir, st.Probe, cfg, st.ChannelName, st.EventName,
 			gStart, gEnd,
 			jsonStr(body, "encoder", "gifski"), jsonStr(body, "deint", "ivtc24"),
@@ -260,7 +262,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 			cropMap, jsonBool(body, "burnSubtitles", false), suppressLogos,
 			jsonStr(body, "outputDir", ""), jsonStr(body, "folderStructure", ""),
 			segs, jsonStr(body, "compressLevel", "balanced"), jsonFloat(body, "maxSizeMB", 0),
-			st.CapturedAt, jsonBool(body, "xCompatible", true), nicoList,
+			st.CapturedAt, jsonBool(body, "xCompatible", true), nicoList, true,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -285,6 +287,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 				}(st.Probe, rStart, rEnd, fp)
 			}
 		}
+		s.enqueueMetadataAndAI(res, instID, true)
 		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
 		writeJSON(w, 200, res)
 	})
@@ -511,16 +514,18 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	}
 	chName := jsonStr(meta, "channelName", "")
 	evName := jsonStr(meta, "eventName", "")
+	evText := jsonStr(meta, "eventText", "")
 	svcID := jsonInt(meta, "serviceId", 0)
 	vidPID := jsonInt(meta, "videoPid", 0)
 	subPID := jsonInt(meta, "subtitlePid", 0)
-	res, err := CaptureFromTSBytesWithOptions(
+	evName = enrichEventNameWithEpisode(evName, evText, "", tsBytes, svcID)
+	res, err := captureFromTSBytesInternal(
 		baseDir, tsBytes, cfg,
 		chName, evName,
 		svcID, vidPID, subPID, preset, "bwdif", "png", nil,
 		burnSub, suppressLogos, copyClip, isAuto, autoMode,
 		jsonStr(meta, "outputDir", ""), orgPtr, jsonStr(meta, "folderStructure", ""),
-		nil,
+		nil, true,
 	)
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -532,7 +537,7 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 			s.enqueueARIBDialogueAsync(tsBytes, fp, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
 		}
 	}
-	s.maybeEnqueueAI(res, instID, false)
+	s.enqueueMetadataAndAI(res, instID, false)
 	if isAuto {
 		s.mu.Lock()
 		inst.AutoStatus.Active = true

@@ -55,6 +55,10 @@
     aiAnalyzedKey: "",
     nicoComments: [],
     subtitleCues: [],
+    dialogueSpans: [],
+    dialogueManual: false,
+    lastAutoDialogue: "",
+    dialogueDismissedKey: "",
     activeView: "studio",
     activeOptSec: "paths",
     previewSub: false,
@@ -400,6 +404,7 @@
     const showT = state.displayedTime !== null ? state.displayedTime : state.t;
     el("hudTime").textContent = `${fmtTime(showT)} / ${fmtTime(dur)}`;
     updatePreviewSubtitleOverlay(showT);
+    syncAutoDialogue(showT);
     updatePreviewNicoOverlay(showT);
   }
 
@@ -418,6 +423,7 @@
     const showT = state.displayedTime !== null ? state.displayedTime : state.t;
     el("hudTime").textContent = `${fmtTime(showT)} / ${fmtTime(dur)}`;
     updatePreviewSubtitleOverlay(showT);
+    syncAutoDialogue(showT);
     updatePreviewNicoOverlay(showT);
   }
 
@@ -487,6 +493,7 @@
         const dur = state.probe ? Math.max(0.01, state.probe.duration) : 1.0;
         el("hudTime").textContent = `${fmtTime(actHdr)} / ${fmtTime(dur)}`;
         updatePreviewSubtitleOverlay(actHdr);
+        syncAutoDialogue(actHdr);
         updatePreviewNicoOverlay(actHdr);
       }
       drawCanvas();
@@ -661,11 +668,14 @@
     return out;
   }
 
-  function clearSceneInputs() {
+  function clearSceneInputs(opts = {}) {
     state.selectedSceneTags.clear();
     if (el("stillSceneNote")) el("stillSceneNote").value = "";
     if (el("stillDialogue")) el("stillDialogue").value = "";
     if (el("stillSceneTags")) el("stillSceneTags").value = "";
+    state.dialogueManual = false;
+    state.lastAutoDialogue = "";
+    state.dialogueDismissedKey = opts.dismissCurrentCue ? lookupDialogueSpanAt().key : "";
     renderSceneChips();
   }
 
@@ -749,6 +759,13 @@
     state.aiAnalyzedKey = "";
     state.nicoComments = [];
     state.subtitleCues = [];
+    state.dialogueSpans = [];
+    state.dialogueManual = false;
+    state.lastAutoDialogue = "";
+    state.dialogueDismissedKey = "";
+    if (prevPath !== st.path && el("stillDialogue")) {
+      el("stillDialogue").value = "";
+    }
     setTimeout(() => {
       if (typeof refreshNicoComments === "function") refreshNicoComments();
       if (typeof refreshSubtitleCues === "function") refreshSubtitleCues();
@@ -1596,7 +1613,7 @@
   });
 
   el("btnClearSceneMeta").addEventListener("click", () => {
-    clearSceneInputs();
+    clearSceneInputs({ dismissCurrentCue: true });
     showToast("シーンタグ・メモをクリアしました");
   });
 
@@ -1745,36 +1762,18 @@
     }
   });
 
-  el("btnLoadSubtitle")?.addEventListener("click", async () => {
-    if (!state.loaded) return showToast("先に動画を読み込んでください");
-    const btn = el("btnLoadSubtitle");
-    const orig = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "取得中...";
-    try {
-      const exactT = state.displayedTime !== null ? state.displayedTime : state.t;
-      const res = await fetch("/api/subtitle_at", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instanceId: INSTANCE_ID, path: state.path, t: exactT }),
-      });
-      const d = await res.json();
-      if (!res.ok || !d.ok) throw new Error(d.error || "字幕取得に失敗しました");
-      if (!d.hasSubtitles) {
-        showToast("このTSにはARIB字幕ストリームが含まれていません");
-      } else if (!d.dialogue) {
-        showToast(`この時刻付近に字幕はありませんでした (全${d.cueCount || 0}件)`);
-      } else {
-        el("stillDialogue").value = String(d.dialogue).replace(/\n+/g, " / ");
-        if (state.subtitleCues.length === 0) refreshSubtitleCues();
-        else updatePreviewSubtitleOverlay(exactT);
-        showToast(`字幕取得: ${el("stillDialogue").value.slice(0, 40)}`);
-      }
-    } catch (e) {
-      showToast("字幕エラー: " + e.message);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = orig;
+  el("stillDialogue")?.addEventListener("input", () => {
+    const v = (el("stillDialogue").value || "").trim();
+    if (v === "") {
+      state.dialogueManual = false;
+      state.lastAutoDialogue = "";
+      state.dialogueDismissedKey = lookupDialogueSpanAt().key;
+    } else if (v === state.lastAutoDialogue) {
+      state.dialogueManual = false;
+      state.dialogueDismissedKey = "";
+    } else {
+      state.dialogueManual = true;
+      state.dialogueDismissedKey = "";
     }
   });
 
@@ -2291,6 +2290,62 @@
     }
   }
 
+  function lookupDialogueSpanAt(tSec) {
+    const t = typeof tSec === "number" ? tSec : (state.displayedTime !== null ? state.displayedTime : state.t);
+    const spans = Array.isArray(state.dialogueSpans) ? state.dialogueSpans : [];
+    if (spans.length > 0) {
+      const active = spans.filter((sp) => t >= sp.start - 0.3 && t <= sp.end + 0.3);
+      if (active.length === 0) return { key: "", text: "" };
+      const maxStart = active.reduce((mx, sp) => (sp.start > mx ? sp.start : mx), -1);
+      const picked = active.filter((sp) => sp.start >= maxStart - 0.25);
+      const texts = [];
+      const seen = new Set();
+      for (const sp of picked) {
+        const tx = String(sp.text || "").trim();
+        if (tx && !seen.has(tx)) {
+          seen.add(tx);
+          texts.push(tx);
+        }
+      }
+      const joined = texts.join(" / ");
+      return joined ? { key: `${maxStart.toFixed(2)}:${joined}`, text: joined } : { key: "", text: "" };
+    }
+    const cues = Array.isArray(state.subtitleCues) ? state.subtitleCues : [];
+    if (cues.length === 0) return { key: "", text: "" };
+    const active = cues.filter((c) => t >= c.start - 0.3 && t <= c.end + 0.3 && !(Number(c.fontScale || 1) > 0 && Number(c.fontScale || 1) <= 0.65));
+    if (active.length === 0) return { key: "", text: "" };
+    const maxStart = active.reduce((mx, c) => (c.start > mx ? c.start : mx), -1);
+    const texts = [];
+    const seen = new Set();
+    for (const c of active) {
+      if (c.start < maxStart - 0.25) continue;
+      const tx = String(c.text || "").replace(/\s*\n+\s*/g, " / ").trim();
+      if (tx && !seen.has(tx)) {
+        seen.add(tx);
+        texts.push(tx);
+      }
+    }
+    const joined = texts.join(" / ");
+    return joined ? { key: `${maxStart.toFixed(2)}:${joined}`, text: joined } : { key: "", text: "" };
+  }
+
+  function syncAutoDialogue(tSec) {
+    if (!state.loaded || state.dialogueManual) return;
+    const inp = el("stillDialogue");
+    if (!inp || document.activeElement === inp) return;
+    const cur = (inp.value || "").trim();
+    if (cur !== "" && cur !== state.lastAutoDialogue) return;
+    const hit = lookupDialogueSpanAt(tSec);
+    if (hit.key && hit.key === state.dialogueDismissedKey) return;
+    if (hit.key !== state.dialogueDismissedKey) {
+      state.dialogueDismissedKey = "";
+    }
+    if (inp.value !== hit.text) {
+      inp.value = hit.text;
+    }
+    state.lastAutoDialogue = hit.text;
+  }
+
   function updatePreviewSubtitleOverlay(tSec) {
     const ov = el("previewSubOverlay");
     if (!ov) return;
@@ -2473,7 +2528,10 @@
       const d = await res.json();
       if (res.ok && d.ok && Array.isArray(d.cues)) {
         state.subtitleCues = d.cues;
-        updatePreviewSubtitleOverlay(state.displayedTime !== null ? state.displayedTime : state.t);
+        state.dialogueSpans = Array.isArray(d.dialogues) ? d.dialogues : [];
+        const curT = state.displayedTime !== null ? state.displayedTime : state.t;
+        updatePreviewSubtitleOverlay(curT);
+        syncAutoDialogue(curT);
       }
     } catch (_) {}
   }

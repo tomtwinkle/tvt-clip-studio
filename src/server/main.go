@@ -150,6 +150,7 @@ type StudioServer struct {
 	audioJobs    map[string]chan struct{}
 	clients      map[uint32]ClientInfo
 	localAI      *LocalAIManager
+	metaQueue    *MetaWriteQueue
 	catalog      *CatalogManager
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
@@ -215,6 +216,7 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 	})
 	LoadLogoProfiles(baseDir)
 	SetCastCacheDir(baseDir)
+	s.metaQueue = NewMetaWriteQueue(s.localAI, 2)
 	go s.catalog.InitialScanIfNeeded(cfg)
 	go s.runAIBackfillLoop()
 	// Restore saved active_state_<N>.json files up to instance 16
@@ -401,16 +403,63 @@ func (s *StudioServer) enqueueCatalogFromResult(res map[string]any, mediaType, c
 }
 
 func (s *StudioServer) maybeEnqueueAI(res map[string]any, instID int, skip bool) {
+	s.enqueueMetadataAndAI(res, instID, skip)
+}
+
+func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skipAI bool) {
 	if res == nil {
 		return
 	}
-	rawJob, ok := res["_aiJob"].(AIEnrichJob)
+	metaJobs, _ := res["_metaJobs"].([]MetaWriteJob)
+	delete(res, "_metaJobs")
+	rawAI, hasAI := res["_aiJob"].(AIEnrichJob)
 	delete(res, "_aiJob")
-	if !skip && ok && s.localAI != nil {
-		rawJob.InstanceID = max(1, instID)
-		if s.localAI.EnqueueEnrich(rawJob) {
+
+	wantAI := !skipAI && hasAI && s.localAI != nil
+	if wantAI {
+		rawAI.InstanceID = max(1, instID)
+	}
+	if len(metaJobs) > 0 {
+		aiAttached := false
+		if wantAI {
+			for i := range metaJobs {
+				if metaJobs[i].FilePath == rawAI.FilePath {
+					aiCopy := rawAI
+					metaJobs[i].AIJob = &aiCopy
+					aiAttached = true
+					break
+				}
+			}
+			if !aiAttached {
+				aiCopy := rawAI
+				metaJobs[0].AIJob = &aiCopy
+				aiAttached = true
+			}
+		}
+		if s.metaQueue != nil {
+			queued := false
+			for _, mj := range metaJobs {
+				if s.metaQueue.Enqueue(mj) {
+					queued = true
+				}
+			}
+			res["metadataQueued"] = queued
+			if queued && aiAttached {
+				res["aiMetadataQueued"] = true
+			}
+			return
+		}
+		for _, mj := range metaJobs {
+			processMetaWriteJob(mj, s.localAI)
+		}
+		res["metadataQueued"] = false
+		if aiAttached {
 			res["aiMetadataQueued"] = true
 		}
+		return
+	}
+	if wantAI && s.localAI.EnqueueEnrich(rawAI) {
+		res["aiMetadataQueued"] = true
 	}
 }
 
@@ -853,6 +902,10 @@ func (s *StudioServer) resolveSessionState(instanceID int, reqPath string) (*Ses
 }
 
 func (s *StudioServer) loadMedia(instanceID int, path, channel, event string, serviceID, videoPID int, mode string, focusWindow bool, trimInOff, trimOutOff *float64) (*SessionState, error) {
+	return s.loadMediaWithEventText(instanceID, path, channel, event, "", serviceID, videoPID, mode, focusWindow, trimInOff, trimOutOff)
+}
+
+func (s *StudioServer) loadMediaWithEventText(instanceID int, path, channel, event, eventText string, serviceID, videoPID int, mode string, focusWindow bool, trimInOff, trimOutOff *float64) (*SessionState, error) {
 	existing := s.resolveExistingPath(path)
 	if existing == "" {
 		return nil, fmt.Errorf("media file not found: %s", path)
@@ -915,6 +968,7 @@ func (s *StudioServer) loadMedia(instanceID int, path, channel, event string, se
 	if videoPID == 0 {
 		videoPID = probe.VideoPID
 	}
+	event = enrichEventNameWithEpisode(event, eventText, preserved, nil, serviceID)
 	if mode == "" {
 		mode = "studio"
 	}
@@ -1324,11 +1378,12 @@ func (s *StudioServer) newHTTPMux() *http.ServeMux {
 			f := jsonFloat(body, "trimOutOffset", 0)
 			trimOut = &f
 		}
-		st, err := s.loadMedia(
+		st, err := s.loadMediaWithEventText(
 			instID,
 			jsonStr(body, "path", ""),
 			jsonStr(body, "channelName", ""),
 			jsonStr(body, "eventName", ""),
+			jsonStr(body, "eventText", ""),
 			jsonInt(body, "serviceId", 0),
 			jsonInt(body, "videoPid", 0),
 			jsonStr(body, "mode", "studio"),
@@ -1427,6 +1482,9 @@ func main() {
 	<-srv.shutdownCh
 	logMsg("TVTClipStudio Go server shutting down...")
 	_ = httpSrv.Close()
+	if srv.metaQueue != nil {
+		srv.metaQueue.Stop(5 * time.Second)
+	}
 	if srv.localAI != nil {
 		srv.localAI.Stop()
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"image"
 	"image/jpeg"
+	"strings"
 	"testing"
 )
 
@@ -100,5 +101,36 @@ func TestFrameCacheAndSplitMJPEG(t *testing.T) {
 		if _, err := jpeg.Decode(bytes.NewReader(part)); err != nil {
 			t.Errorf("part %d invalid jpeg: %v", i, err)
 		}
+	}
+}
+
+func TestSummarizeFFmpegStderrAndMJPEGFilter(t *testing.T) {
+	noisy := "[mpeg2video @ 000001] Invalid frame dimensions 0x0.\n" +
+		"    Last message repeated 3 times\n" +
+		"[h264 @ 000002] non-existing PPS 0 referenced\n" +
+		"[h264 @ 000002] no frame!\n" +
+		"[mjpeg @ 000003] Non full-range YUV is non-standard, set strict_std_compliance to at most unofficial to use it.\n" +
+		"[out#0/image2pipe @ 000004] Nothing was written into output file.\n"
+	got := summarizeFFmpegStderr(noisy, 200)
+	if strings.Contains(got, "Invalid frame dimensions 0x0") {
+		t.Errorf("expected probe noise stripped, got %q", got)
+	}
+	if !strings.Contains(got, "Non full-range YUV") || !strings.Contains(got, "Nothing was written") {
+		t.Errorf("expected trailing fatal lines preserved, got %q", got)
+	}
+
+	onlyNoise := strings.Repeat("[mpeg2video @ 01] Invalid frame dimensions 0x0.\n", 12)
+	trunc := summarizeFFmpegStderr(onlyNoise, 40)
+	if !strings.HasPrefix(trunc, "...") || len([]rune(trunc)) > 43 {
+		t.Errorf("expected tail truncation on long noise, got %q", trunc)
+	}
+
+	f1 := mjpegScaleFilter("bwdif=mode=send_field", 1920, 1080, "lanczos")
+	if !strings.Contains(f1, "scale=1920:1080") || !strings.Contains(f1, "format=yuvj420p") {
+		t.Errorf("unexpected mjpegScaleFilter(1920x1080): %q", f1)
+	}
+	f0 := mjpegScaleFilter("null", 0, 0, "")
+	if strings.Contains(f0, "0:0") || !strings.Contains(f0, "format=yuvj420p") {
+		t.Errorf("unexpected mjpegScaleFilter(0x0): %q", f0)
 	}
 }

@@ -248,3 +248,84 @@ func TestNormalizeAndMergeOutputDirs(t *testing.T) {
 		t.Errorf("expected 2 png files preserved after merge, got %d", found)
 	}
 }
+
+func TestExtractLeadingEpisodeToken_AndTSFallback(t *testing.T) {
+	longTitle := "テスト長いタイトルの物語が異世界で新しい旅路を目指すシリーズ作品タイトル例"
+	if _, ep := ParseProgramAndEpisode(longTitle, "テストCH"); ep != "" {
+		t.Fatalf("expected empty episode before merge, got %q", ep)
+	}
+
+	cases := []struct {
+		name      string
+		eventText string
+		wantEp    string
+	}{
+		{name: "hash_bullet_stray_quote", eventText: "#10・テストのサブタイトル見出し」\nあらすじ本文", wantEp: "第10話"},
+		{name: "fullwidth_hash_quoted", eventText: "＃１０「旅立ちの朝」\n本文", wantEp: "第10話_旅立ちの朝"},
+		{name: "dai_quoted", eventText: "第04話『決戦の夜』", wantEp: "第04話_決戦の夜"},
+		{name: "ep_dot", eventText: "EP.12 新しい世界へ", wantEp: "第12話"},
+		{name: "range_hash", eventText: "#10-11「前後編」", wantEp: "第10-11話_前後編"},
+		{name: "mid_sentence_hash_ignored", eventText: "あらすじ: 第2回大会 #10 ではない説明文", wantEp: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			merged := MergeEventNameWithEpisodeText(longTitle, tc.eventText)
+			_, ep := ParseProgramAndEpisode(merged, "テストCH")
+			if ep != tc.wantEp {
+				t.Errorf("merged=%q => ep=%q, want %q", merged, ep, tc.wantEp)
+			}
+		})
+	}
+
+	already := MergeEventNameWithEpisodeText("サンプルアニメ #05", "#10「別話」")
+	if already != "サンプルアニメ #05" {
+		t.Errorf("existing episode must not be overwritten, got %q", already)
+	}
+
+	// Build a minimal 188-byte TS packet containing EIT table 0x4E (service 0x5C38)
+	// with short_event_descriptor (0x4D) whose event_text starts with LS1 (#10) + Kanji tail.
+	buildEITPkt := func(evText []byte) []byte {
+		desc := append([]byte{0x4D, byte(5 + len(evText)), 'j', 'p', 'n', 0, byte(len(evText))}, evText...)
+		// EIT header after length (11 bytes) + 1 event entry (12 bytes) + desc + CRC32 (4 bytes)
+		secLen := 11 + 12 + len(desc) + 4
+		sec := []byte{
+			0x4E,
+			byte(0xF0 | ((secLen >> 8) & 0x0F)), byte(secLen & 0xFF),
+			0x5C, 0x38, // service_id = 23608
+			0xC1, 0x00, 0x00, // flags + section_number(0) + last_section_number(0)
+			0x00, 0x01, 0x00, 0x02, 0x00, 0x4E, // tsid(2) + onid(2) + seg_last(1) + last_table_id(1)
+			0x00, 0x01, // event_id
+			0, 0, 0, 0, 0, // start_time (5)
+			0, 0, 0, // duration (3)
+			byte((len(desc) >> 8) & 0x0F), byte(len(desc) & 0xFF),
+		}
+		sec = append(sec, desc...)
+		sec = append(sec, 0, 0, 0, 0) // CRC placeholder
+		var buf [376]byte
+		for p := 0; p < 2; p++ {
+			off := p * 188
+			buf[off] = 0x47
+			buf[off+1] = 0x40
+			buf[off+2] = 0x12 // PID 0x0012
+			buf[off+3] = 0x10
+		}
+		buf[4] = 0x00 // pointer_field = 0
+		copy(buf[5:188], sec)
+		return buf[:]
+	}
+
+	evText := []byte{0x0E, '#', '1', '0', 0x0F, 0x21, 0x26, 0x42, 0x68}
+	tsPkt := buildEITPkt(evText)
+	if got := ExtractLeadingEpisodeFromTSBytes(tsPkt, 23608); got != "#10" {
+		t.Errorf("ExtractLeadingEpisodeFromTSBytes match got %q, want #10", got)
+	}
+	if got := ExtractLeadingEpisodeFromTSBytes(tsPkt, 99999); got != "" {
+		t.Errorf("ExtractLeadingEpisodeFromTSBytes wrong service got %q, want empty", got)
+	}
+
+	// Full-width JIS X 0208 "第１０話" in event_text without LS1 shift
+	daiText := []byte{0x42, 0x68, 0x23, 0x31, 0x23, 0x30, 0x4F, 0x43}
+	if got := ExtractLeadingEpisodeFromTSBytes(buildEITPkt(daiText), 23608); got != "第10話" {
+		t.Errorf("ExtractLeadingEpisodeFromTSBytes JIS got %q, want 第10話", got)
+	}
+}

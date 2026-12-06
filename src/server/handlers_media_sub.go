@@ -370,11 +370,11 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 		instID := parseInstanceID(r, body)
 		st, err := s.resolveSessionState(instID, jsonStr(body, "path", ""))
 		if err != nil || st == nil {
-			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": false, "cues": []SubtitleCue{}})
+			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": false, "cues": []SubtitleCue{}, "dialogues": []DialogueSpan{}})
 			return
 		}
-		if !st.Probe.HasSubtitles {
-			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": false, "cues": []SubtitleCue{}})
+		if !st.Probe.HasSubtitles && st.Probe.SubtitleStreamIndex == nil && st.Probe.SubtitlePID <= 0 {
+			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": false, "cues": []SubtitleCue{}, "dialogues": []DialogueSpan{}})
 			return
 		}
 		s.mu.RLock()
@@ -389,21 +389,20 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 		if rawASS, rErr := os.ReadFile(assCachePath); rErr == nil && len(rawASS) > 0 {
 			if colorCues := ExtractARIBCuesWithColors(string(rawASS)); len(colorCues) > 0 {
 				s.subCache.SetCues(st.Probe, colorCues)
-				writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": colorCues, "count": len(colorCues)})
+				writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": colorCues, "count": len(colorCues), "dialogues": BuildDialogueSpans(colorCues)})
 				return
 			}
 		} else if exASS, aErr := ExtractARIBSubtitlesASS(st.Probe); aErr == nil && strings.Contains(exASS, "Dialogue:") {
-			_ = os.MkdirAll(subDir, 0755)
-			_ = os.WriteFile(assCachePath, []byte(exASS), 0644)
+			_ = atomicWriteFile(assCachePath, []byte(exASS), 0644)
 			if colorCues := ExtractARIBCuesWithColors(exASS); len(colorCues) > 0 {
 				s.subCache.SetCues(st.Probe, colorCues)
-				writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": colorCues, "count": len(colorCues)})
+				writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": colorCues, "count": len(colorCues), "dialogues": BuildDialogueSpans(colorCues)})
 				return
 			}
 		}
 		if _, saved := LoadSavedARIBSubtitles(cfgSnap, st.Path); len(saved) > 0 {
 			s.subCache.SetCues(st.Probe, saved)
-			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": saved, "count": len(saved)})
+			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": saved, "count": len(saved), "dialogues": BuildDialogueSpans(saved)})
 			return
 		}
 		cues, cErr := s.subCache.GetCues(st.Probe)
@@ -415,7 +414,7 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 				_, _, _ = SaveARIBSubtitlesForMedia(c, p, ch, ev, cs)
 			}(cfgSnap, st.Path, st.ChannelName, st.EventName, cues)
 		}
-		writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": cues, "count": len(cues)})
+		writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": cues, "count": len(cues), "dialogues": BuildDialogueSpans(cues)})
 	})
 
 	mux.HandleFunc("/api/subtitle_at", func(w http.ResponseWriter, r *http.Request) {
@@ -426,7 +425,7 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]any{"ok": false, "error": "No media loaded"})
 			return
 		}
-		if !st.Probe.HasSubtitles {
+		if !st.Probe.HasSubtitles && st.Probe.SubtitleStreamIndex == nil && st.Probe.SubtitlePID <= 0 {
 			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": false, "dialogue": "", "cueCount": 0})
 			return
 		}

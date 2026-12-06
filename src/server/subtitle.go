@@ -31,6 +31,12 @@ type SubtitleCue struct {
 	Align     int     `json:"align,omitempty"`     // ASS \an1..9 anchor alignment
 }
 
+type DialogueSpan struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+	Text  string  `json:"text"`
+}
+
 type SubtitleCache struct {
 	mu       sync.Mutex
 	order    []string
@@ -545,6 +551,40 @@ func FormatCuesAsDialogue(cues []SubtitleCue) string {
 		}
 	}
 	return strings.Join(outLines, "\n")
+}
+
+// BuildDialogueSpans groups cues by display window and formats inline-ruby dialogue
+// lines matching LookupDialogueAt for instant client-side auto-population.
+func BuildDialogueSpans(cues []SubtitleCue) []DialogueSpan {
+	if len(cues) == 0 {
+		return []DialogueSpan{}
+	}
+	sorted := make([]SubtitleCue, len(cues))
+	copy(sorted, cues)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].Start < sorted[j].Start
+	})
+	spans := make([]DialogueSpan, 0, len(sorted))
+	i := 0
+	for i < len(sorted) {
+		j := i + 1
+		minStart := sorted[i].Start
+		maxEnd := sorted[i].End
+		for j < len(sorted) && math.Abs(sorted[j].Start-sorted[i].Start) <= 0.25 {
+			if sorted[j].End > maxEnd {
+				maxEnd = sorted[j].End
+			}
+			j++
+		}
+		txt := strings.TrimSpace(FormatCuesAsDialogue(sorted[i:j]))
+		txt = strings.ReplaceAll(txt, "\r\n", "\n")
+		txt = strings.ReplaceAll(txt, "\n", " / ")
+		if txt != "" {
+			spans = append(spans, DialogueSpan{Start: minStart, End: maxEnd, Text: txt})
+		}
+		i = j
+	}
+	return spans
 }
 
 func LookupDialogueAt(cues []SubtitleCue, t float64) string {

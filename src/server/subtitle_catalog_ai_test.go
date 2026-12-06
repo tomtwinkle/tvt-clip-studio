@@ -162,3 +162,28 @@ func TestCatalogPureHelpers(t *testing.T) {
 		t.Errorf("inferMediaType gif got %q", mt)
 	}
 }
+
+func TestBuildDialogueSpans(t *testing.T) {
+	if got := BuildDialogueSpans(nil); len(got) != 0 {
+		t.Fatalf("expected empty slice, got %d", len(got))
+	}
+	cues := []SubtitleCue{
+		{Start: 1.00, End: 3.00, Text: "げきは", FontScale: 0.5, PosX: 25, PosY: 75},
+		{Start: 1.05, End: 3.10, Text: "撃破だ！", FontScale: 1.0, PosX: 20, PosY: 82},
+		{Start: 5.00, End: 7.00, Text: "   "},
+		{Start: 8.00, End: 10.50, Text: "次の一行目\n二行目"},
+	}
+	spans := BuildDialogueSpans(cues)
+	if len(spans) != 2 {
+		t.Fatalf("got %d spans, want 2: %+v", len(spans), spans)
+	}
+	if !strings.Contains(spans[0].Text, "撃破（げきは）") {
+		t.Errorf("expected ruby merge in span 0, got %q", spans[0].Text)
+	}
+	if spans[0].End != 3.10 {
+		t.Errorf("expected max End 3.10, got %v", spans[0].End)
+	}
+	if spans[1].Text != "次の一行目 / 二行目" {
+		t.Errorf("expected slash-joined lines in span 1, got %q", spans[1].Text)
+	}
+}

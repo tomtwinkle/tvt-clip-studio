@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1183,4 +1184,461 @@ func IsNumericASCII(s string) bool {
 		}
 	}
 	return true
+}
+
+var (
+	reLeadRangeA     = regexp.MustCompile(`^[#＃]\s*(?P<n1>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*[-－~～〜・、,/&＆]\s*(?:[#＃]\s*)?(?P<n2>[0-9０-９]+(?:\.[0-9０-９]+)?)(?:$|[^0-9０-９.])`)
+	reLeadRangeB     = regexp.MustCompile(`^第\s*(?P<n1>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[話回夜幕章編講戦]\s*)?[-－~～〜・、,/&＆]\s*(?:第\s*)?(?P<n2>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?P<unit>[話回夜幕章編講戦])`)
+	reLeadSingleHash = regexp.MustCompile(`^[#＃]\s*(?P<n1>[0-9０-９]+(?:\.[0-9０-９]+)?)(?:$|[^0-9０-９.])`)
+	reLeadSingleDai  = regexp.MustCompile(`^第\s*(?P<n1>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?P<unit>[話回夜幕章編講戦])`)
+	reLeadSingleEp   = regexp.MustCompile(`^(?i)(?:Episode|EP\.?|Ep\.?|STAGE|Story|Phase|Act|Case|Mission|Turn)\s*(?P<n1>[0-9０-９]+(?:\.[0-9０-９]+)?)(?:$|[^0-9０-９.])`)
+	reLeadParen      = regexp.MustCompile(`^[（(]\s*(?P<n1>[0-9０-９]{1,3})\s*[）)](?:$|[\s　「『・:：\-])`)
+	reLeadQuote      = regexp.MustCompile(`^[\s　・:：\-−]*(?:「([^」]{1,40})」|『([^』]{1,40})』)`)
+)
+
+// ExtractLeadingEpisodeToken extracts a leading episode marker (e.g. "#10",
+// "第10話", "(10)") and an optional short quoted subtitle from EPG event_text
+// when broadcasters omit episode numbers from a truncated event_name.
+func ExtractLeadingEpisodeToken(eventText string) string {
+	norm := strings.ReplaceAll(strings.ReplaceAll(eventText, "\r\n", "\n"), "\r", "\n")
+	var firstLine string
+	for _, ln := range strings.Split(norm, "\n") {
+		cleaned := strings.TrimSpace(reEpgStrip.ReplaceAllString(ln, ""))
+		if cleaned != "" {
+			firstLine = cleaned
+			break
+		}
+	}
+	if firstLine == "" {
+		return ""
+	}
+
+	var core string
+	var tail string
+	switch {
+	case reLeadRangeA.MatchString(firstLine):
+		loc := reLeadRangeA.FindStringSubmatchIndex(firstLine)
+		gd := matchNamed(reLeadRangeA, firstLine)
+		n1, n2 := formatEpNum(gd["n1"]), formatEpNum(gd["n2"])
+		core = fmt.Sprintf("#%s-%s", n1, n2)
+		if loc[5] > 0 && loc[5] <= len(firstLine) {
+			tail = firstLine[loc[5]:]
+		} else {
+			tail = firstLine[loc[1]:]
+		}
+	case reLeadRangeB.MatchString(firstLine):
+		loc := reLeadRangeB.FindStringSubmatchIndex(firstLine)
+		gd := matchNamed(reLeadRangeB, firstLine)
+		unit := gd["unit"]
+		if unit == "" {
+			unit = "話"
+		}
+		core = fmt.Sprintf("第%s-%s%s", formatEpNum(gd["n1"]), formatEpNum(gd["n2"]), unit)
+		tail = firstLine[loc[1]:]
+	case reLeadSingleHash.MatchString(firstLine):
+		loc := reLeadSingleHash.FindStringSubmatchIndex(firstLine)
+		gd := matchNamed(reLeadSingleHash, firstLine)
+		core = fmt.Sprintf("#%s", formatEpNum(gd["n1"]))
+		if loc[3] > 0 && loc[3] <= len(firstLine) {
+			tail = firstLine[loc[3]:]
+		}
+	case reLeadSingleDai.MatchString(firstLine):
+		loc := reLeadSingleDai.FindStringSubmatchIndex(firstLine)
+		gd := matchNamed(reLeadSingleDai, firstLine)
+		core = fmt.Sprintf("第%s%s", formatEpNum(gd["n1"]), gd["unit"])
+		tail = firstLine[loc[1]:]
+	case reLeadSingleEp.MatchString(firstLine):
+		loc := reLeadSingleEp.FindStringSubmatchIndex(firstLine)
+		gd := matchNamed(reLeadSingleEp, firstLine)
+		core = fmt.Sprintf("EP.%s", formatEpNum(gd["n1"]))
+		if loc[3] > 0 && loc[3] <= len(firstLine) {
+			tail = firstLine[loc[3]:]
+		}
+	case reLeadParen.MatchString(firstLine):
+		loc := reLeadParen.FindStringSubmatchIndex(firstLine)
+		gd := matchNamed(reLeadParen, firstLine)
+		core = fmt.Sprintf("(%s)", formatEpNum(gd["n1"]))
+		if loc[3] > 0 && loc[3] <= len(firstLine) {
+			// Skip closing ')' before checking for trailing quoted subtitle.
+			afterNum := firstLine[loc[3]:]
+			if idx := strings.IndexAny(afterNum, ")）"); idx >= 0 {
+				tail = afterNum[idx+len(")"):]
+				if strings.HasPrefix(afterNum[idx:], "）") {
+					tail = afterNum[idx+len("）"):]
+				}
+			}
+		}
+	default:
+		return ""
+	}
+
+	if m := reLeadQuote.FindStringSubmatch(tail); m != nil {
+		sub := strings.TrimSpace(m[1])
+		if sub == "" {
+			sub = strings.TrimSpace(m[2])
+		}
+		sub = strings.TrimSpace(reHighlightSplit.Split(sub, 2)[0])
+		if sub != "" && !strings.Contains(sub, "?") {
+			return core + "「" + sub + "」"
+		}
+	}
+	return core
+}
+
+// MergeEventNameWithEpisodeText appends a leading episode token from eventText
+// only when eventName does not already resolve to an episode number.
+func MergeEventNameWithEpisodeText(eventName, eventText string) string {
+	ev := strings.TrimSpace(eventName)
+	if ev == "" {
+		return ""
+	}
+	if _, ep := ParseProgramAndEpisode(ev, ""); ep != "" {
+		return ev
+	}
+	if tok := ExtractLeadingEpisodeToken(eventText); tok != "" {
+		return ev + " " + tok
+	}
+	return ev
+}
+
+func decodeARIBEpisodePrefix(b []byte) string {
+	const (
+		csKanji = 0
+		csASCII = 1
+		csOther = 2
+	)
+	g := [4]int{csKanji, csASCII, csOther, csOther}
+	gl, gr := 0, 2
+	ss := -1
+	var out strings.Builder
+	for i := 0; i < len(b); {
+		ch := b[i]
+		i++
+		switch ch {
+		case 0x0F:
+			gl = 0
+			continue
+		case 0x0E:
+			gl = 1
+			continue
+		case 0x19:
+			ss = 2
+			continue
+		case 0x1D:
+			ss = 3
+			continue
+		case 0x20, 0xA0:
+			out.WriteByte(' ')
+			continue
+		case 0x0D, 0x0A:
+			out.WriteByte('\n')
+			continue
+		case 0x1B:
+			if i >= len(b) {
+				continue
+			}
+			c := b[i]
+			i++
+			switch c {
+			case 0x6E:
+				gl = 2
+			case 0x6F:
+				gl = 3
+			case 0x7E:
+				gr = 1
+			case 0x7D:
+				gr = 2
+			case 0x7C:
+				gr = 3
+			case 0x28, 0x29, 0x2A, 0x2B:
+				if i < len(b) {
+					idx := int(c - 0x28)
+					f := b[i]
+					i++
+					if f == 0x4A || f == 0x36 {
+						g[idx] = csASCII
+					} else if f == 0x42 {
+						g[idx] = csKanji
+					} else {
+						g[idx] = csOther
+					}
+				}
+			case 0x24:
+				if i < len(b) {
+					f := b[i]
+					i++
+					if f >= 0x28 && f <= 0x2B {
+						if i < len(b) {
+							i++
+							g[int(f-0x28)] = csKanji
+						}
+					} else {
+						g[0] = csKanji
+					}
+				}
+			}
+			continue
+		}
+		if ch < 0x20 || (ch >= 0x80 && ch < 0xA0) {
+			continue
+		}
+		var cs int
+		var code byte
+		if ch < 0x80 {
+			set := gl
+			if ss >= 0 {
+				set = ss
+				ss = -1
+			}
+			cs = g[set]
+			code = ch
+		} else {
+			cs = g[gr]
+			code = ch & 0x7F
+		}
+		switch cs {
+		case csKanji:
+			if i >= len(b) {
+				break
+			}
+			b2 := b[i] & 0x7F
+			i++
+			jis := (uint16(code) << 8) | uint16(b2)
+			switch {
+			case jis >= 0x2330 && jis <= 0x2339:
+				out.WriteByte('0' + byte(jis-0x2330))
+			case jis >= 0x2341 && jis <= 0x235A:
+				out.WriteByte('A' + byte(jis-0x2341))
+			case jis >= 0x2361 && jis <= 0x237A:
+				out.WriteByte('a' + byte(jis-0x2361))
+			case jis == 0x2121:
+				out.WriteByte(' ')
+			case jis == 0x2126:
+				out.WriteRune('・')
+			case jis == 0x2127:
+				out.WriteByte(':')
+			case jis == 0x215D, jis == 0x213C:
+				out.WriteByte('-')
+			case jis == 0x2141:
+				out.WriteByte('~')
+			case jis == 0x214A:
+				out.WriteByte('(')
+			case jis == 0x214B:
+				out.WriteByte(')')
+			case jis == 0x2156:
+				out.WriteRune('「')
+			case jis == 0x2157:
+				out.WriteRune('」')
+			case jis == 0x2158:
+				out.WriteRune('『')
+			case jis == 0x2159:
+				out.WriteRune('』')
+			case jis == 0x2174:
+				out.WriteByte('#')
+			case jis == 0x4268:
+				out.WriteRune('第')
+			case jis == 0x4F43:
+				out.WriteRune('話')
+			case jis == 0x3273:
+				out.WriteRune('回')
+			case jis == 0x4C6B:
+				out.WriteRune('夜')
+			case jis == 0x4B6B:
+				out.WriteRune('幕')
+			case jis == 0x3E4F:
+				out.WriteRune('章')
+			case jis == 0x4A54:
+				out.WriteRune('編')
+			case jis == 0x3956:
+				out.WriteRune('講')
+			case jis == 0x406F:
+				out.WriteRune('戦')
+			default:
+				out.WriteByte('?')
+			}
+		case csASCII:
+			if code >= 0x20 && code <= 0x7E {
+				out.WriteByte(code)
+			}
+		default:
+			out.WriteByte('?')
+		}
+		if out.Len() >= 96 {
+			break
+		}
+	}
+	return out.String()
+}
+
+// ExtractLeadingEpisodeFromTSBytes scans MPEG-TS EIT (PID 0x0012, table 0x4E
+// present event) and returns any leading episode token in event_text when present.
+func ExtractLeadingEpisodeFromTSBytes(tsBytes []byte, serviceID int) string {
+	n := len(tsBytes)
+	if n < 188*2 {
+		return ""
+	}
+	syncOff := -1
+	limit := min(n-188, 188*4)
+	for i := 0; i <= limit; i++ {
+		if tsBytes[i] == 0x47 && tsBytes[i+188] == 0x47 {
+			syncOff = i
+			break
+		}
+	}
+	if syncOff < 0 {
+		return ""
+	}
+
+	var sec []byte
+	collecting := false
+	parseSection := func(buf []byte) string {
+		if len(buf) < 14 || buf[0] != 0x4E {
+			return ""
+		}
+		slen := int(buf[1]&0x0F)<<8 | int(buf[2])
+		if slen < 15 || 3+slen > len(buf) {
+			return ""
+		}
+		svc := int(buf[3])<<8 | int(buf[4])
+		if serviceID > 0 && svc != serviceID {
+			return ""
+		}
+		if buf[6] != 0 { // section_number 0 = present event
+			return ""
+		}
+		pos := 14
+		end := 3 + slen - 4
+		for pos+12 <= end {
+			dlen := int(buf[pos+10]&0x0F)<<8 | int(buf[pos+11])
+			dpos := pos + 12
+			dend := dpos + dlen
+			if dend > end {
+				break
+			}
+			for dpos+2 <= dend {
+				tag := buf[dpos]
+				tl := int(buf[dpos+1])
+				if dpos+2+tl > dend {
+					break
+				}
+				d := buf[dpos+2 : dpos+2+tl]
+				if tag == 0x4D && len(d) >= 5 {
+					enl := int(d[3])
+					txOff := 4 + enl
+					if txOff < len(d) {
+						txl := int(d[txOff])
+						if txOff+1+txl <= len(d) && txl > 0 {
+							decoded := decodeARIBEpisodePrefix(d[txOff+1 : txOff+1+txl])
+							if tok := ExtractLeadingEpisodeToken(decoded); tok != "" {
+								return tok
+							}
+						}
+					}
+				}
+				dpos += 2 + tl
+			}
+			pos = dend
+		}
+		return ""
+	}
+
+	maxScan := min(n, 6*1024*1024)
+	for off := syncOff; off+188 <= maxScan; off += 188 {
+		pkt := tsBytes[off : off+188]
+		if pkt[0] != 0x47 {
+			continue
+		}
+		pid := (int(pkt[1]&0x1F) << 8) | int(pkt[2])
+		if pid != 0x0012 {
+			continue
+		}
+		pusi := (pkt[1] & 0x40) != 0
+		afc := (pkt[3] >> 4) & 3
+		if afc != 1 && afc != 3 {
+			continue
+		}
+		pOff := 4
+		if afc == 3 {
+			adLen := int(pkt[4])
+			pOff = 5 + adLen
+		}
+		if pOff >= 188 {
+			continue
+		}
+		payload := pkt[pOff:]
+		if pusi {
+			if len(payload) < 1 {
+				continue
+			}
+			ptr := int(payload[0])
+			if 1+ptr > len(payload) {
+				collecting = false
+				sec = nil
+				continue
+			}
+			if collecting {
+				sec = append(sec, payload[1:1+ptr]...)
+				if tok := parseSection(sec); tok != "" {
+					return tok
+				}
+			}
+			sec = append(sec[:0], payload[1+ptr:]...)
+			collecting = true
+			if tok := parseSection(sec); tok != "" {
+				return tok
+			}
+		} else if collecting {
+			sec = append(sec, payload...)
+			if len(sec) > 8192 {
+				collecting = false
+				sec = nil
+				continue
+			}
+			if tok := parseSection(sec); tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
+}
+
+func ExtractLeadingEpisodeFromTSFile(tsPath string, serviceID int) string {
+	clean := strings.TrimSpace(tsPath)
+	if clean == "" {
+		return ""
+	}
+	f, err := os.Open(clean)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	buf := make([]byte, 6*1024*1024)
+	n, _ := io.ReadFull(f, buf)
+	if n <= 0 {
+		return ""
+	}
+	return ExtractLeadingEpisodeFromTSBytes(buf[:n], serviceID)
+}
+
+func enrichEventNameWithEpisode(eventName, eventText, tsPath string, tsBytes []byte, serviceID int) string {
+	ev := MergeEventNameWithEpisodeText(eventName, eventText)
+	if ev == "" {
+		return ""
+	}
+	if _, ep := ParseProgramAndEpisode(ev, ""); ep != "" {
+		return ev
+	}
+	var eitTok string
+	if len(tsBytes) > 0 {
+		eitTok = ExtractLeadingEpisodeFromTSBytes(tsBytes, serviceID)
+	} else if tsPath != "" {
+		ext := strings.ToLower(filepath.Ext(tsPath))
+		if ext == ".ts" || ext == ".m2ts" {
+			eitTok = ExtractLeadingEpisodeFromTSFile(tsPath, serviceID)
+		}
+	}
+	if eitTok != "" {
+		return MergeEventNameWithEpisodeText(ev, eitTok)
+	}
+	return ev
 }

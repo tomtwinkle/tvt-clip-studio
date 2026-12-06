@@ -241,3 +241,78 @@ func TestEmbedAndCopyGIFMetadata_StandardVsXMP(t *testing.T) {
 		t.Errorf("stripped.gif should have stripped XMP DataXMP")
 	}
 }
+
+func TestMetaWriteQueue_AsyncEmbedAndOrdering(t *testing.T) {
+	dir := t.TempDir()
+	pngPath := filepath.Join(dir, "sample.png")
+	jpgPath := filepath.Join(dir, "sample.jpg")
+
+	im := makeTestPatternImage(32, 32)
+	var pbuf, jbuf bytes.Buffer
+	if err := png.Encode(&pbuf, im); err != nil {
+		t.Fatal(err)
+	}
+	if err := jpeg.Encode(&jbuf, im, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pngPath, pbuf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jpgPath, jbuf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	dt := time.Date(2026, 12, 3, 21, 15, 0, 0, time.Local)
+	q := NewMetaWriteQueue(nil, 2)
+	var afterSawTitle bool
+	if !q.Enqueue(MetaWriteJob{
+		FilePath:  pngPath,
+		Ext:       "png",
+		Channel:   "サンプルCH",
+		Event:     "サンプルアニメ #04「夜明け」",
+		DT:        dt,
+		Preset:    "fast_deblock",
+		SceneNote: "テストシーン",
+		UserTags:  []string{"テストタグ"},
+		AfterWrite: func(fp string) {
+			raw, err := os.ReadFile(fp)
+			if err == nil && bytes.Contains(raw, []byte("サンプルアニメ")) && bytes.Contains(raw, []byte("第04話")) {
+				afterSawTitle = true
+			}
+		},
+	}) {
+		t.Fatal("failed to enqueue png job")
+	}
+	if !q.Enqueue(MetaWriteJob{
+		FilePath: jpgPath,
+		Ext:      "jpg",
+		Channel:  "サンプルCH",
+		Event:    "サンプルアニメ #04「夜明け」",
+		DT:       dt,
+		Preset:   "pure",
+	}) {
+		t.Fatal("failed to enqueue jpg job")
+	}
+	q.Stop(5 * time.Second)
+	if q.Enqueue(MetaWriteJob{FilePath: pngPath, Ext: "png"}) {
+		t.Error("expected Enqueue after Stop to return false")
+	}
+	if !afterSawTitle {
+		t.Error("expected PNG metadata to be written on disk before AfterWrite hook ran")
+	}
+
+	st, err := os.Stat(pngPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ModTime().Unix() != dt.Unix() {
+		t.Errorf("png mtime = %v, want %v", st.ModTime(), dt)
+	}
+	rawJ, err := os.ReadFile(jpgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(rawJ, []byte("TVT Clip Studio")) {
+		t.Error("expected JPEG metadata written asynchronously")
+	}
+}

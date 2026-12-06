@@ -59,6 +59,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 		`id="stitchSuppressLogos"`,
 		`id="stillClipboard"`,
 		`id="burnNicoComments"`,
+		`id="btnLoadSubtitle"`,
 	} {
 		if strings.Contains(html, removed) {
 			t.Errorf("embedded index.html still contains removed control %s", removed)
