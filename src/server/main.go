@@ -151,6 +151,7 @@ type StudioServer struct {
 	clients      map[uint32]ClientInfo
 	localAI      *LocalAIManager
 	metaQueue    *MetaWriteQueue
+	enhanceQueue *EnhanceQueue
 	catalog      *CatalogManager
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
@@ -217,6 +218,21 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 	LoadLogoProfiles(baseDir)
 	SetCastCacheDir(baseDir)
 	s.metaQueue = NewMetaWriteQueue(s.localAI, 2)
+	s.enhanceQueue = NewEnhanceQueue(s.metaQueue, s.localAI, func(job EnhanceJob, sizeBytes int64, elapsedSec float64) {
+		if s.catalog != nil && sizeBytes > 0 {
+			s.catalog.EnqueueFileStatUpdate(job.FilePath, sizeBytes, job.DT.Unix())
+		}
+		s.broadcast(max(1, job.InstanceID), map[string]any{
+			"type":       "still_enhanced",
+			"id":         CanonicalFileID(job.FilePath),
+			"path":       job.FilePath,
+			"filename":   filepath.Base(job.FilePath),
+			"sizeBytes":  sizeBytes,
+			"preset":     job.Preset,
+			"elapsedSec": math.Round(elapsedSec*100) / 100,
+			"previewUrl": s.registerOutputToken(job.FilePath),
+		})
+	})
 	go s.catalog.InitialScanIfNeeded(cfg)
 	go s.runAIBackfillLoop()
 	// Restore saved active_state_<N>.json files up to instance 16
@@ -414,10 +430,53 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 	delete(res, "_metaJobs")
 	rawAI, hasAI := res["_aiJob"].(AIEnrichJob)
 	delete(res, "_aiJob")
+	enhJob, hasEnh := res["_enhanceJob"].(EnhanceJob)
+	delete(res, "_enhanceJob")
 
 	wantAI := !skipAI && hasAI && s.localAI != nil
 	if wantAI {
 		rawAI.InstanceID = max(1, instID)
+	}
+	if hasEnh {
+		enhJob.InstanceID = max(1, instID)
+		var matchedMeta *MetaWriteJob
+		for i := range metaJobs {
+			if metaJobs[i].FilePath == enhJob.FilePath {
+				mjCopy := metaJobs[i]
+				matchedMeta = &mjCopy
+				break
+			}
+		}
+		if matchedMeta == nil && enhJob.UseEmbed {
+			matchedMeta = &MetaWriteJob{
+				FilePath: enhJob.FilePath,
+				Ext:      enhJob.Ext,
+				Channel:  enhJob.Channel,
+				Event:    enhJob.Event,
+				DT:       enhJob.DT,
+				Width:    enhJob.DispW,
+				Height:   enhJob.DispH,
+				HasCrop:  enhJob.CropBox != nil,
+				Preset:   enhJob.Preset,
+			}
+		}
+		if wantAI && matchedMeta != nil {
+			aiCopy := rawAI
+			matchedMeta.AIJob = &aiCopy
+		}
+		enhJob.MetaJob = matchedMeta
+		if s.enhanceQueue != nil && s.enhanceQueue.Enqueue(enhJob) {
+			res["enhanceQueued"] = true
+			res["metadataQueued"] = enhJob.UseEmbed
+			if wantAI && matchedMeta != nil {
+				res["aiMetadataQueued"] = true
+			}
+			return
+		}
+		if enhJob.OwnsTS && enhJob.SrcTSPath != "" {
+			_ = os.Remove(enhJob.SrcTSPath)
+		}
+		res["enhanceQueued"] = false
 	}
 	if len(metaJobs) > 0 {
 		aiAttached := false
@@ -1482,6 +1541,9 @@ func main() {
 	<-srv.shutdownCh
 	logMsg("TVTClipStudio Go server shutting down...")
 	_ = httpSrv.Close()
+	if srv.enhanceQueue != nil {
+		srv.enhanceQueue.Stop(8 * time.Second)
+	}
 	if srv.metaQueue != nil {
 		srv.metaQueue.Stop(5 * time.Second)
 	}

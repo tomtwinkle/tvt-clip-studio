@@ -138,12 +138,25 @@ type ffprobeResult struct {
 	} `json:"format"`
 }
 
+// ProbeMediaFast probes TS/media headers with smaller limits first (~120ms vs ~170ms)
+// and falls back to the full ProbeMedia scan if needed.
+func ProbeMediaFast(path string, serviceID, videoPID int) (MediaProbe, error) {
+	if pr, err := probeMediaWithLimits(path, serviceID, videoPID, "1500000", "2000000"); err == nil {
+		return pr, nil
+	}
+	return ProbeMedia(path, serviceID, videoPID)
+}
+
 func ProbeMedia(path string, serviceID int, videoPID int) (MediaProbe, error) {
+	return probeMediaWithLimits(path, serviceID, videoPID, "8000000", "10000000")
+}
+
+func probeMediaWithLimits(path string, serviceID int, videoPID int, analyzeDur, probeSize string) (MediaProbe, error) {
 	cmd := exec.Command(
 		"ffprobe",
 		"-v", "quiet",
-		"-analyzeduration", "8000000",
-		"-probesize", "10000000",
+		"-analyzeduration", analyzeDur,
+		"-probesize", probeSize,
 		"-print_format", "json",
 		"-show_format",
 		"-show_streams",

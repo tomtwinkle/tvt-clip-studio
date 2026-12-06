@@ -114,3 +114,20 @@ func TestParseAIAnalysisJSON_MotifsAndCharacterPriority(t *testing.T) {
 		t.Errorf("prompt missing no-folder-suffix rule: %s", prompt)
 	}
 }
+
+func TestIsCrossProgramMotifTag_AndSearchTerms(t *testing.T) {
+	if got, ok := isCrossProgramMotifTag("大根のかつらむきフォルダ"); !ok || got != "大根桂剥き" {
+		t.Errorf("got (%q, %v), want (大根桂剥き, true)", got, ok)
+	}
+	for _, drop := range []string{"通常カット", "表情・アップ", "背景・風景", "暖色系", "アニメ", "2026-12-06", "2026年12月", "123", "A", "飯テロ", "ライブ瞬撮"} {
+		if got, ok := isCrossProgramMotifTag(drop); ok {
+			t.Errorf("isCrossProgramMotifTag(%q) = (%q, true), want excluded", drop, got)
+		}
+	}
+	terms := animeTagSearchTerms("薔薇フレーム")
+	for _, want := range []string{"薔薇フレーム", "バラフレーム", "薔薇のフレーム"} {
+		if !slices.Contains(terms, want) {
+			t.Errorf("search terms %v missing alias %q", terms, want)
+		}
+	}
+}

@@ -95,6 +95,7 @@ const (
 	opUpsert catalogOpKind = iota
 	opAIUpdate
 	opDialogueUpdate
+	opFileStatUpdate
 )
 
 type catalogOp struct {
@@ -112,6 +113,11 @@ type catalogOp struct {
 		filePath string
 		text     string
 		source   string
+	}
+	fileStat struct {
+		filePath  string
+		sizeBytes int64
+		mtimeUnix int64
 	}
 }
 
@@ -746,10 +752,37 @@ WHERE id = %s;`,
 				sqlText(op.dlg.text), sqlText(id),
 			))
 			sb.WriteByte('\n')
+		case opFileStatUpdate:
+			id := CanonicalFileID(op.fileStat.filePath)
+			sb.WriteString(fmt.Sprintf(
+				"UPDATE media_items SET file_size = %d, mtime_unix = %d, updated_at = now() WHERE id = %s;\n",
+				op.fileStat.sizeBytes, op.fileStat.mtimeUnix, sqlText(id),
+			))
 		}
 	}
 	sb.WriteString("COMMIT;\nCHECKPOINT;")
 	return m.worker.execStmt(sb.String())
+}
+
+// EnqueueFileStatUpdate asynchronously refreshes file_size and mtime_unix after
+// background ESRGAN replacement without touching other catalog columns.
+func (m *CatalogManager) EnqueueFileStatUpdate(filePath string, sizeBytes, mtimeUnix int64) bool {
+	m.mu.Lock()
+	stopped := m.stopped
+	m.mu.Unlock()
+	if stopped || strings.TrimSpace(filePath) == "" || sizeBytes <= 0 {
+		return false
+	}
+	op := catalogOp{kind: opFileStatUpdate}
+	op.fileStat.filePath = filePath
+	op.fileStat.sizeBytes = sizeBytes
+	op.fileStat.mtimeUnix = mtimeUnix
+	select {
+	case m.writeCh <- op:
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *CatalogManager) EnqueueUpsert(rec CatalogRecord) bool {
@@ -954,9 +987,17 @@ func buildWhereClause(q CatalogQuery) string {
 		}
 	}
 	if tg := strings.TrimSpace(q.Tag); tg != "" {
-		lowT := strings.ToLower(tg)
-		normT := normalizeSearchText(tg)
-		addCond(fmt.Sprintf("contains(lower(coalesce(tags,'') || ' ' || coalesce(scene_cut,'')), %s) OR contains(search_blob, %s)", sqlText(lowT), sqlText(normT)))
+		terms := animeTagSearchTerms(tg)
+		if len(terms) == 0 {
+			terms = []string{tg}
+		}
+		var parts []string
+		for _, term := range terms {
+			lowT := strings.ToLower(term)
+			normT := normalizeSearchText(term)
+			parts = append(parts, fmt.Sprintf("contains(lower(coalesce(tags,'') || ' ' || coalesce(scene_cut,'')), %s) OR contains(search_blob, %s)", sqlText(lowT), sqlText(normT)))
+		}
+		addCond(strings.Join(parts, " OR "))
 	}
 	if kw := strings.TrimSpace(q.Q); kw != "" {
 		for _, tok := range strings.Fields(kw) {
@@ -1228,7 +1269,7 @@ func (m *CatalogManager) Facets(selectedProgram string) (map[string]any, error) 
 		}
 	}
 
-	tagRows, _ := m.worker.execQueryJSON("SELECT scene_cut, tags FROM media_items WHERE scene_cut <> '' OR tags <> '' LIMIT 1500")
+	tagRows, _ := m.worker.execQueryJSON("SELECT program, scene_cut, tags FROM media_items WHERE scene_cut <> '' OR tags <> '' LIMIT 50000")
 	tagFreq := make(map[string]int)
 	for _, r := range tagRows {
 		if sc, ok := r["scene_cut"].(string); ok && sc != "" && sc != "通常カット" {
@@ -1259,6 +1300,7 @@ func (m *CatalogManager) Facets(selectedProgram string) (map[string]any, error) 
 	if len(topTags) > 24 {
 		topTags = topTags[:24]
 	}
+	crossProgramMotifs := BuildCrossProgramMotifs(tagRows, 2, 40)
 
 	var dbSizeBytes int64
 	if st, err := os.Stat(m.worker.dbPath); err == nil {
@@ -1266,16 +1308,102 @@ func (m *CatalogManager) Facets(selectedProgram string) (map[string]any, error) 
 	}
 
 	return map[string]any{
-		"ok":          true,
-		"total":       total,
-		"byType":      byType,
-		"programs":    progRows,
-		"episodes":    episodes,
-		"topTags":     topTags,
-		"dbPath":      m.worker.dbPath,
-		"dbSizeBytes": dbSizeBytes,
-		"scanning":    m.scanning.Load(),
+		"ok":                 true,
+		"total":              total,
+		"byType":             byType,
+		"programs":           progRows,
+		"episodes":           episodes,
+		"topTags":            topTags,
+		"crossProgramMotifs": crossProgramMotifs,
+		"dbPath":             m.worker.dbPath,
+		"dbSizeBytes":        dbSizeBytes,
+		"scanning":           m.scanning.Load(),
 	}, nil
+}
+
+// CrossProgramMotif summarizes a normalized motif/tag observed across multiple
+// distinct works so users can surface recurring anime tropes in Library view.
+type CrossProgramMotif struct {
+	Tag          string   `json:"tag"`
+	ProgramCount int      `json:"programCount"`
+	ItemCount    int      `json:"itemCount"`
+	Programs     []string `json:"programs"`
+}
+
+func BuildCrossProgramMotifs(rows []map[string]any, minPrograms, limit int) []CrossProgramMotif {
+	if minPrograms <= 0 {
+		minPrograms = 2
+	}
+	if limit <= 0 {
+		limit = 40
+	}
+	type agg struct {
+		progs map[string]string
+		count int
+	}
+	byTag := make(map[string]*agg)
+	for _, r := range rows {
+		prog, _ := r["program"].(string)
+		prog = strings.TrimSpace(prog)
+		tagsRaw, _ := r["tags"].(string)
+		if prog == "" || tagsRaw == "" {
+			continue
+		}
+		pKey := CanonicalProgramKey(prog)
+		if pKey == "" {
+			pKey = strings.ToLower(prog)
+		}
+		seenInRow := make(map[string]bool)
+		for _, tok := range splitSceneTags(tagsRaw) {
+			canon, ok := isCrossProgramMotifTag(tok)
+			if !ok || seenInRow[canon] {
+				continue
+			}
+			seenInRow[canon] = true
+			a, exists := byTag[canon]
+			if !exists {
+				a = &agg{progs: make(map[string]string)}
+				byTag[canon] = a
+			}
+			a.count++
+			if prev, pExists := a.progs[pKey]; !pExists || len([]rune(prog)) < len([]rune(prev)) {
+				a.progs[pKey] = prog
+			}
+		}
+	}
+	out := make([]CrossProgramMotif, 0)
+	for tag, a := range byTag {
+		if len(a.progs) < minPrograms {
+			continue
+		}
+		progs := make([]string, 0, len(a.progs))
+		for _, name := range a.progs {
+			progs = append(progs, name)
+		}
+		sort.Strings(progs)
+		if len(progs) > 8 {
+			progs = progs[:8]
+		}
+		out = append(out, CrossProgramMotif{
+			Tag:          tag,
+			ProgramCount: len(a.progs),
+			ItemCount:    a.count,
+			Programs:     progs,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ProgramCount != out[j].ProgramCount {
+			return out[i].ProgramCount > out[j].ProgramCount
+		}
+		if out[i].ItemCount != out[j].ItemCount {
+			return out[i].ItemCount > out[j].ItemCount
+		}
+		return out[i].Tag < out[j].Tag
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 func (m *CatalogManager) Status() map[string]any {

@@ -406,6 +406,10 @@
         </div>
 
         <div class="catalog-status-row">
+          <div class="cat-chip-mode-group" role="group" aria-label="タグ表示切替">
+            <button type="button" class="btn btn-xs cat-mode-btn active" id="btnCatModeTags" aria-pressed="true">タグ</button>
+            <button type="button" class="btn btn-xs cat-mode-btn" id="btnCatModeMotifs" aria-pressed="false" title="2作品以上に共通して出現するモチーフ一覧">横断モチーフ (<span id="catCntMotifs">0</span>)</button>
+          </div>
           <div class="cat-tag-chips" id="catTagChips"></div>
           <span class="cat-status-badge" id="catStatusBadge">DuckDB 検索待機中</span>
         </div>

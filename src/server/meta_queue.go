@@ -163,3 +163,291 @@ func processMetaWriteJob(job MetaWriteJob, localAI *LocalAIManager) {
 		localAI.EnqueueEnrich(*job.AIJob)
 	}
 }
+
+// EnhanceJob represents a background ESRGAN super-resolution upgrade that replaces
+// a fast initial still image atomically once GPU upscaling completes.
+type EnhanceJob struct {
+	BaseDir       string
+	TempDir       string
+	SrcTSPath     string
+	OwnsTS        bool
+	Probe         MediaProbe
+	TargetT       float64
+	Deint         string
+	Preset        string
+	Ext           string
+	Channel       string
+	Event         string
+	EncArgs       []string
+	DispW         int
+	DispH         int
+	SuppressLogos bool
+	CropBox       *CropBox
+	AribASS       string
+	NicoASS       string
+	FilePath      string
+	DT            time.Time
+	UseEmbed      bool
+	MetaJob       *MetaWriteJob
+	InstanceID    int
+}
+
+// EnhanceQueue serializes Vulkan ESRGAN upscaling on a single worker goroutine
+// to avoid GPU/VRAM contention and chains metadata + AI jobs upon completion.
+type EnhanceQueue struct {
+	ch         chan EnhanceJob
+	metaQueue  *MetaWriteQueue
+	localAI    *LocalAIManager
+	onEnhanced func(job EnhanceJob, sizeBytes int64, elapsedSec float64)
+	extractFn  func(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string) error
+	upscaleFn  func(baseDir, inPNG, preset string, dispW, dispH int) (*image.NRGBA, bool)
+	wg         sync.WaitGroup
+	once       sync.Once
+	mu         sync.Mutex
+	closed     bool
+}
+
+func NewEnhanceQueue(
+	metaQueue *MetaWriteQueue,
+	localAI *LocalAIManager,
+	onEnhanced func(job EnhanceJob, sizeBytes int64, elapsedSec float64),
+) *EnhanceQueue {
+	q := &EnhanceQueue{
+		ch:         make(chan EnhanceJob, 64),
+		metaQueue:  metaQueue,
+		localAI:    localAI,
+		onEnhanced: onEnhanced,
+		extractFn:  extractFrameToPNG,
+		upscaleFn:  runVulkanESRGANImage,
+	}
+	q.wg.Add(1)
+	go q.worker()
+	return q
+}
+
+func (q *EnhanceQueue) Enqueue(job EnhanceJob) bool {
+	if q == nil || strings.TrimSpace(job.FilePath) == "" {
+		return false
+	}
+	q.mu.Lock()
+	closed := q.closed
+	q.mu.Unlock()
+	if closed {
+		return false
+	}
+	select {
+	case q.ch <- job:
+		return true
+	default:
+		return false
+	}
+}
+
+func (q *EnhanceQueue) Stop(timeout time.Duration) {
+	if q == nil {
+		return
+	}
+	q.once.Do(func() {
+		q.mu.Lock()
+		q.closed = true
+		close(q.ch)
+		q.mu.Unlock()
+	})
+	cleanup := func() {
+		for job := range q.ch {
+			if job.OwnsTS && job.SrcTSPath != "" {
+				_ = os.Remove(job.SrcTSPath)
+			}
+		}
+	}
+	if timeout <= 0 {
+		q.wg.Wait()
+		cleanup()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		q.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		q.mu.Lock()
+		for {
+			select {
+			case job, ok := <-q.ch:
+				if !ok {
+					q.mu.Unlock()
+					return
+				}
+				if job.OwnsTS && job.SrcTSPath != "" {
+					_ = os.Remove(job.SrcTSPath)
+				}
+			default:
+				q.mu.Unlock()
+				return
+			}
+		}
+	}
+}
+
+func (q *EnhanceQueue) worker() {
+	defer q.wg.Done()
+	for job := range q.ch {
+		q.processEnhanceJob(job)
+	}
+}
+
+func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
+	t0 := time.Now()
+	if job.OwnsTS && job.SrcTSPath != "" {
+		defer os.Remove(job.SrcTSPath)
+	}
+	fallbackMeta := func() {
+		if job.MetaJob == nil {
+			return
+		}
+		if q.metaQueue != nil && q.metaQueue.Enqueue(*job.MetaJob) {
+			return
+		}
+		processMetaWriteJob(*job.MetaJob, q.localAI)
+	}
+
+	if _, err := os.Stat(job.FilePath); os.IsNotExist(err) {
+		return
+	}
+	tmpDir, err := os.MkdirTemp(job.TempDir, "tvtesr_")
+	if err != nil {
+		fallbackMeta()
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	extractFn := q.extractFn
+	if extractFn == nil {
+		extractFn = extractFrameToPNG
+	}
+	upscaleFn := q.upscaleFn
+	if upscaleFn == nil {
+		upscaleFn = runVulkanESRGANImage
+	}
+
+	basePNG := filepath.Join(tmpDir, "base.png")
+	srcW, srcH := job.Probe.SrcWidth, job.Probe.SrcHeight
+	if srcW <= 0 || srcH <= 0 {
+		srcW, srcH = job.DispW, job.DispH
+	}
+	chainAI := buildStillFilterChain(job.Preset, job.Deint, srcW, srcH, true)
+	if err := extractFn(job.Probe, job.TargetT, 0.75, chainAI, basePNG); err != nil {
+		fallbackMeta()
+		return
+	}
+	workImg, ok := upscaleFn(job.BaseDir, basePNG, job.Preset, job.DispW, job.DispH)
+	if !ok || workImg == nil {
+		fallbackMeta()
+		return
+	}
+
+	if job.SuppressLogos {
+		if regs, ok := GetCachedLogoRegions(job.Channel, job.DispW, job.DispH); ok && len(regs) > 0 {
+			if cleaned, nRemoved := RemoveLogoRegions(workImg, regs); nRemoved > 0 && cleaned != nil {
+				workImg = cleaned
+			}
+		}
+	}
+
+	var rawPNG []byte
+	modified := true
+	if job.AribASS != "" || job.NicoASS != "" {
+		workImg, rawPNG, modified, _, _ = burnASSOverlaysOnStill(tmpDir, workImg, rawPNG, modified, job.AribASS, job.NicoASS)
+	}
+	if job.CropBox != nil && workImg != nil {
+		workImg = cropImageInMemory(workImg, job.CropBox)
+		modified = true
+	}
+	if modified || len(rawPNG) == 0 {
+		rawPNG, err = encodePNGFast(workImg)
+		if err != nil {
+			fallbackMeta()
+			return
+		}
+	}
+
+	ext := strings.ToLower(strings.TrimPrefix(job.Ext, "."))
+	if ext == "" {
+		ext = strings.ToLower(strings.TrimPrefix(filepath.Ext(job.FilePath), "."))
+	}
+	if ext == "" {
+		ext = "png"
+	}
+	finalSrcPNG := ""
+	if ext != "png" {
+		finalSrcPNG = filepath.Join(tmpDir, "final_src.png")
+		if err := os.WriteFile(finalSrcPNG, rawPNG, 0644); err != nil {
+			fallbackMeta()
+			return
+		}
+	}
+
+	outW, outH := workImg.Bounds().Dx(), workImg.Bounds().Dy()
+	var sc SceneInfo
+	var metaVal *StillMetadata
+	if job.UseEmbed {
+		burnSub := job.MetaJob != nil && job.MetaJob.BurnSubtitles
+		isLive := job.MetaJob != nil && job.MetaJob.IsLive
+		sceneNote := ""
+		var userTags []string
+		var timeSec *float64
+		rangeText := ""
+		if job.MetaJob != nil {
+			sceneNote = job.MetaJob.SceneNote
+			userTags = job.MetaJob.UserTags
+			timeSec = job.MetaJob.TimeSec
+			rangeText = job.MetaJob.RangeText
+		}
+		sc = AnalyzeStillScene(workImg, job.CropBox != nil, job.Preset, burnSub, job.Event, "通常カット")
+		m := BuildStillMetadata(job.Channel, job.Event, job.DT, outW, outH, &sc, sceneNote, userTags, timeSec, isLive, rangeText)
+		metaVal = &m
+	}
+
+	unlock := lockFilePath(job.FilePath)
+	if _, sErr := os.Stat(job.FilePath); os.IsNotExist(sErr) {
+		unlock()
+		return
+	}
+	wErr := writeStillOutputFile(job.FilePath, ext, finalSrcPNG, rawPNG, job.EncArgs, metaVal)
+	if wErr == nil && metaVal == nil && !job.DT.IsZero() {
+		_ = os.Chtimes(job.FilePath, job.DT, job.DT)
+	}
+	sz := fileSizeOrZero(job.FilePath)
+	unlock()
+	if wErr != nil {
+		logMsg("[esrgan-async] Write failed for %s: %v", filepath.Base(job.FilePath), wErr)
+		fallbackMeta()
+		return
+	}
+
+	elapsed := time.Since(t0).Seconds()
+	logMsg("[esrgan-async] Upgraded %s (%s, %.2fs)", filepath.Base(job.FilePath), job.Preset, elapsed)
+	if q.onEnhanced != nil {
+		q.onEnhanced(job, sz, elapsed)
+	}
+	if job.MetaJob != nil {
+		if job.MetaJob.AfterWrite != nil {
+			job.MetaJob.AfterWrite(job.FilePath)
+		}
+		if job.MetaJob.AIJob != nil && q.localAI != nil {
+			if job.MetaJob.AIJob.Width <= 0 || job.MetaJob.AIJob.Height <= 0 {
+				job.MetaJob.AIJob.Width, job.MetaJob.AIJob.Height = outW, outH
+			}
+			if job.MetaJob.AIJob.CutType == "" || job.MetaJob.AIJob.CutType == "通常カット" {
+				job.MetaJob.AIJob.CutType = sc.CutType
+			}
+			if len(job.MetaJob.AIJob.BaseVisualTags) == 0 && len(sc.VisualTags) > 0 {
+				job.MetaJob.AIJob.BaseVisualTags = append([]string{}, sc.VisualTags...)
+			}
+			q.localAI.EnqueueEnrich(*job.MetaJob.AIJob)
+		}
+	}
+}

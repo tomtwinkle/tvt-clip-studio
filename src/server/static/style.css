@@ -1569,6 +1569,50 @@ input[type="checkbox"] {
   color: var(--primary-text);
 }
 
+.cat-chip-mode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.cat-mode-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 7px;
+  border-radius: 4px;
+}
+
+.cat-mode-btn:hover {
+  color: var(--text);
+}
+
+.cat-mode-btn.active {
+  background: var(--panel-alt);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.cat-tag-chip-meta {
+  font-family: Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+  margin-left: 4px;
+}
+
+.cat-motif-empty {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 2px 4px;
+}
+
 .cat-status-badge {
   font-family: Consolas, monospace;
   font-variant-numeric: tabular-nums;

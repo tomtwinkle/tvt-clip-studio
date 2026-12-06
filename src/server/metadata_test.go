@@ -316,3 +316,146 @@ func TestMetaWriteQueue_AsyncEmbedAndOrdering(t *testing.T) {
 		t.Error("expected JPEG metadata written asynchronously")
 	}
 }
+
+func TestEnhanceQueue_AsyncUpgradeFallbackAndDeletedFile(t *testing.T) {
+	dir := t.TempDir()
+	imSmall := makeTestPatternImage(16, 16)
+	var pbuf bytes.Buffer
+	if err := png.Encode(&pbuf, imSmall); err != nil {
+		t.Fatal(err)
+	}
+	dt := time.Date(2026, 12, 4, 22, 10, 0, 0, time.Local)
+
+	// (a) Happy path: upgrades 16x16 placeholder to 32x32, embeds metadata, preserves Chtimes, deletes OwnsTS, fires onEnhanced
+	outA := filepath.Join(dir, "a.png")
+	tsA := filepath.Join(dir, "temp_a.ts")
+	_ = os.WriteFile(outA, pbuf.Bytes(), 0644)
+	_ = os.WriteFile(tsA, []byte("dummyts"), 0644)
+
+	mq := NewMetaWriteQueue(nil, 1)
+	var enhCount int
+	var enhPath string
+	var afterSawTitle bool
+	eq := NewEnhanceQueue(mq, nil, func(job EnhanceJob, sz int64, _ float64) {
+		if sz > 0 {
+			enhCount++
+			enhPath = job.FilePath
+		}
+	})
+	eq.extractFn = func(_ MediaProbe, _, _ float64, _ string, outPNG string) error {
+		return os.WriteFile(outPNG, pbuf.Bytes(), 0644)
+	}
+	eq.upscaleFn = func(_, _, _ string, _, _ int) (*image.NRGBA, bool) {
+		return toNRGBA(makeTestPatternImage(32, 32)), true
+	}
+
+	if !eq.Enqueue(EnhanceJob{
+		TempDir:   dir,
+		SrcTSPath: tsA,
+		OwnsTS:    true,
+		Probe:     MediaProbe{SrcWidth: 16, SrcHeight: 16, DisplayWidth: 32, DisplayHeight: 32},
+		Preset:    "anime_ai",
+		Ext:       "png",
+		DispW:     32,
+		DispH:     32,
+		Channel:   "サンプルCH",
+		Event:     "サンプル作品A #02",
+		FilePath:  outA,
+		DT:        dt,
+		UseEmbed:  true,
+		MetaJob: &MetaWriteJob{
+			FilePath: outA,
+			Ext:      "png",
+			Channel:  "サンプルCH",
+			Event:    "サンプル作品A #02",
+			DT:       dt,
+			Preset:   "anime_ai",
+			AfterWrite: func(fp string) {
+				if raw, err := os.ReadFile(fp); err == nil && bytes.Contains(raw, []byte("第02話")) {
+					afterSawTitle = true
+				}
+			},
+		},
+	}) {
+		t.Fatal("enqueue A failed")
+	}
+
+	// Only enqueue outA on eq so enhCount==1 and enhPath==outA deterministically
+	eq.Stop(5 * time.Second)
+	mq.Stop(5 * time.Second)
+
+	if enhCount != 1 || enhPath != outA || !afterSawTitle {
+		t.Errorf("upgrade A failed: count=%d path=%q after=%v", enhCount, enhPath, afterSawTitle)
+	}
+	if _, err := os.Stat(tsA); !os.IsNotExist(err) {
+		t.Errorf("owned temp TS A must be removed after enhance")
+	}
+	if decA, err := os.Open(outA); err == nil {
+		imA, _, _ := image.Decode(decA)
+		_ = decA.Close()
+		if imA == nil || imA.Bounds().Dx() != 32 {
+			t.Errorf("expected outA upgraded to 32x32, got %v", imA)
+		}
+	}
+
+	// Test fallback & deleted-file guard deterministically on a fresh queue whose upscaleFn returns false
+	mq2 := NewMetaWriteQueue(nil, 1)
+	eq2 := NewEnhanceQueue(mq2, nil, nil)
+	eq2.extractFn = func(_ MediaProbe, _, _ float64, _ string, outPNG string) error {
+		return os.WriteFile(outPNG, pbuf.Bytes(), 0644)
+	}
+	eq2.upscaleFn = func(_, _, _ string, _, _ int) (*image.NRGBA, bool) {
+		return nil, false
+	}
+	outC := filepath.Join(dir, "c.png")
+	tsC := filepath.Join(dir, "temp_c.ts")
+	_ = os.WriteFile(outC, pbuf.Bytes(), 0644)
+	_ = os.WriteFile(tsC, []byte("dummyts"), 0644)
+	eq2.Enqueue(EnhanceJob{
+		TempDir:   dir,
+		SrcTSPath: tsC,
+		OwnsTS:    true,
+		Probe:     MediaProbe{SrcWidth: 16, SrcHeight: 16},
+		Preset:    "anime_ai",
+		Ext:       "png",
+		DispW:     16,
+		DispH:     16,
+		FilePath:  outC,
+		DT:        dt,
+		UseEmbed:  true,
+		MetaJob: &MetaWriteJob{
+			FilePath: outC,
+			Ext:      "png",
+			Channel:  "サンプルCH",
+			Event:    "サンプル作品B #03",
+			DT:       dt,
+			Preset:   "anime_ai",
+		},
+	})
+	deletedOut := filepath.Join(dir, "deleted.png")
+	tsDel := filepath.Join(dir, "temp_del.ts")
+	_ = os.WriteFile(tsDel, []byte("dummyts"), 0644)
+	eq2.Enqueue(EnhanceJob{
+		TempDir:   dir,
+		SrcTSPath: tsDel,
+		OwnsTS:    true,
+		FilePath:  deletedOut,
+		DT:        dt,
+	})
+	eq2.Stop(5 * time.Second)
+	mq2.Stop(5 * time.Second)
+
+	rawC, _ := os.ReadFile(outC)
+	if !bytes.Contains(rawC, []byte("第03話")) {
+		t.Errorf("expected fallback metadata embedded on outC after upscale failure")
+	}
+	if _, err := os.Stat(tsC); !os.IsNotExist(err) {
+		t.Errorf("owned temp TS C must be removed on fallback")
+	}
+	if _, err := os.Stat(deletedOut); !os.IsNotExist(err) {
+		t.Errorf("deleted output file must NOT be resurrected")
+	}
+	if _, err := os.Stat(tsDel); !os.IsNotExist(err) {
+		t.Errorf("owned temp TS for deleted file must be removed")
+	}
+}

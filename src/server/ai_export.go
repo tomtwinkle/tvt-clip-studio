@@ -527,7 +527,7 @@ func extractFrameToPNG(probe MediaProbe, targetT, preMargin float64, filterChain
 	preSS := math.Max(0, targetT-preMargin)
 	relSS := math.Max(0, targetT-preSS)
 	err := runFFmpeg(
-		"-analyzeduration", "8000000", "-probesize", "10000000",
+		"-analyzeduration", "2000000", "-probesize", "3000000",
 		"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
 		"-map", vSpec, "-vf", filterChain+",format=rgb24", "-frames:v", "1", "-an", "-sn",
 		"-c:v", "png", "-compression_level", "1", outPNG,
@@ -535,6 +535,19 @@ func extractFrameToPNG(probe MediaProbe, targetT, preMargin float64, filterChain
 	if err == nil {
 		if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
 			return nil
+		}
+	}
+	if err != nil {
+		errFull := runFFmpeg(
+			"-analyzeduration", "8000000", "-probesize", "10000000",
+			"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
+			"-map", vSpec, "-vf", filterChain+",format=rgb24", "-frames:v", "1", "-an", "-sn",
+			"-c:v", "png", "-compression_level", "1", outPNG,
+		)
+		if errFull == nil {
+			if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
+				return nil
+			}
 		}
 	}
 	fallbackSS := math.Max(0, preSS-1.5)
@@ -732,12 +745,22 @@ func captureFromTSBytesInternal(
 	tmpTS := tf.Name()
 	_, wErr := tf.Write(tsBytes)
 	_ = tf.Close()
-	defer os.Remove(tmpTS)
+	keepTmpTS := false
+	defer func() {
+		if !keepTmpTS {
+			_ = os.Remove(tmpTS)
+		}
+	}()
 	if wErr != nil {
 		return nil, wErr
 	}
 
-	probe, err := ProbeMedia(tmpTS, serviceID, videoPID)
+	var probe MediaProbe
+	if burnSubtitles {
+		probe, err = ProbeMedia(tmpTS, serviceID, videoPID)
+	} else {
+		probe, err = ProbeMediaFast(tmpTS, serviceID, videoPID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -826,6 +849,12 @@ func captureFromTSBytesInternal(
 	}
 	hasNico := len(nicoComments) > 0
 	useAI := (preset == "anime_ai" || preset == "live_ai") && !burnSubtitles && !hasNico
+	if useAI {
+		if exe, _ := vulkanExecutable(baseDir); exe == "" {
+			useAI = false
+		}
+	}
+	asyncEnhance := deferMeta && useAI && !copyClipboard
 	cropBox := NormalizeCrop(crop, dispW, dispH)
 	ext, encArgs := formatStillExtAndArgs(fmtName)
 
@@ -855,22 +884,28 @@ func captureFromTSBytesInternal(
 		workImg = toNRGBA(im)
 		rawPNG = rb
 	} else {
-		if useAI {
+		syncAI := useAI && !asyncEnhance
+		if syncAI {
 			// Decode at native src resolution for ESRGAN, then resize cleanly to dispW x dispH
 			chainAI := buildStillFilterChain(preset, deintMode, probe.SrcWidth, probe.SrcHeight, true)
-			if err := extractFrameToPNG(probe, targetT, 1.5, chainAI, basePNG); err != nil {
+			if err := extractFrameToPNG(probe, targetT, 0.75, chainAI, basePNG); err != nil {
 				return nil, err
 			}
 			if aiImg, ok := runVulkanESRGANImage(baseDir, basePNG, preset, dispW, dispH); ok && aiImg != nil {
 				workImg = aiImg
 				modified = true
 			} else {
+				syncAI = false
 				useAI = false
 			}
 		}
-		if !useAI {
-			chainCPU := buildStillFilterChain(preset, deintMode, dispW, dispH, false)
-			if err := extractFrameToPNG(probe, targetT, 1.5, chainCPU, basePNG); err != nil {
+		if !syncAI {
+			cpuPreset := preset
+			if asyncEnhance {
+				cpuPreset = "pure"
+			}
+			chainCPU := buildStillFilterChain(cpuPreset, deintMode, dispW, dispH, false)
+			if err := extractFrameToPNG(probe, targetT, 0.75, chainCPU, basePNG); err != nil {
 				return nil, err
 			}
 			rb, rErr := os.ReadFile(basePNG)
@@ -1033,6 +1068,7 @@ func captureFromTSBytesInternal(
 		"clipboardCopied":  clipOK,
 		"metadataEmbedded": useEmbed,
 		"metadataQueued":   queuedMeta,
+		"enhanceQueued":    asyncEnhance,
 		"metadataText":     metaText,
 		"capturedAt":       capTimeStr,
 		"sceneTags":        cutTags,
@@ -1070,6 +1106,30 @@ func captureFromTSBytesInternal(
 			}}
 		}
 		res["_aiJob"] = aiJob
+	}
+	if asyncEnhance {
+		keepTmpTS = true
+		res["_enhanceJob"] = EnhanceJob{
+			BaseDir:       baseDir,
+			TempDir:       cfg.TempDir,
+			SrcTSPath:     tmpTS,
+			OwnsTS:        true,
+			Probe:         probe,
+			TargetT:       targetT,
+			Deint:         deintMode,
+			Preset:        preset,
+			Ext:           ext,
+			Channel:       channel,
+			Event:         event,
+			EncArgs:       append([]string{}, encArgs...),
+			DispW:         dispW,
+			DispH:         dispH,
+			SuppressLogos: suppressLogos,
+			CropBox:       cropBox,
+			FilePath:      outPath,
+			DT:            dtCap,
+			UseEmbed:      useEmbed,
+		}
 	}
 	return res, nil
 }
@@ -1188,6 +1248,12 @@ func exportStillInternal(
 	}
 	ext, encArgs := formatStillExtAndArgs(fmtName)
 	useAI := (preset == "anime_ai" || preset == "live_ai") && burstCount <= 1
+	if useAI {
+		if exe, _ := vulkanExecutable(baseDir); exe == "" {
+			useAI = false
+		}
+	}
+	asyncEnhance := deferMeta && useAI && !copyClipboard
 
 	var savedPaths []string
 	var primaryPath string
@@ -1205,7 +1271,8 @@ func exportStillInternal(
 		var workImg *image.NRGBA
 		var rawPNG []byte
 
-		if useAI {
+		syncAI := useAI && !asyncEnhance
+		if syncAI {
 			chainAI := buildStillFilterChain(preset, deint, probe.SrcWidth, probe.SrcHeight, true)
 			if err := extractFrameToPNG(probe, t, 0.75, chainAI, basePNG); err != nil {
 				return nil, err
@@ -1213,11 +1280,16 @@ func exportStillInternal(
 			if aiImg, ok := runVulkanESRGANImage(baseDir, basePNG, preset, dispW, dispH); ok && aiImg != nil {
 				workImg = aiImg
 			} else {
+				syncAI = false
 				useAI = false
 			}
 		}
-		if !useAI {
-			chainCPU := buildStillFilterChain(preset, deint, dispW, dispH, false)
+		if !syncAI {
+			cpuPreset := preset
+			if asyncEnhance {
+				cpuPreset = "pure"
+			}
+			chainCPU := buildStillFilterChain(cpuPreset, deint, dispW, dispH, false)
 			if err := extractFrameToPNG(probe, t, 0.75, chainCPU, basePNG); err != nil {
 				return nil, err
 			}
@@ -1252,11 +1324,11 @@ func exportStillInternal(
 			}
 		}
 		aribASS := ""
-		if burnSubtitles && workImg != nil {
+		if burnSubtitles {
 			aribASS = BuildShiftedARIBASS(probe, cfg, t, t, dispW, dispH)
 		}
 		nicoASS := ""
-		if hasNico && workImg != nil {
+		if hasNico {
 			nicoASS = GenerateNicoASS(nicoComments, dispW, dispH, t, t+1.0, 0.85)
 		}
 		aribBurned := false
@@ -1388,6 +1460,7 @@ func exportStillInternal(
 			"clipboardCopied":  clipOK,
 			"metadataEmbedded": useEmbed,
 			"metadataQueued":   queuedMeta,
+			"enhanceQueued":    asyncEnhance,
 			"metadataText":     metaText,
 			"capturedAt":       capTimeStr,
 			"sceneTags":        cutTags,
@@ -1429,6 +1502,31 @@ func exportStillInternal(
 				}}
 			}
 			res["_aiJob"] = aiJob
+		}
+		if asyncEnhance {
+			res["_enhanceJob"] = EnhanceJob{
+				BaseDir:       baseDir,
+				TempDir:       cfg.TempDir,
+				SrcTSPath:     probe.Path,
+				OwnsTS:        false,
+				Probe:         probe,
+				TargetT:       t,
+				Deint:         deint,
+				Preset:        preset,
+				Ext:           ext,
+				Channel:       channel,
+				Event:         event,
+				EncArgs:       append([]string{}, encArgs...),
+				DispW:         dispW,
+				DispH:         dispH,
+				SuppressLogos: suppressLogos,
+				CropBox:       cropBox,
+				AribASS:       aribASS,
+				NicoASS:       nicoASS,
+				FilePath:      outPath,
+				DT:            dt,
+				UseEmbed:      useEmbed,
+			}
 		}
 		return res, nil
 	}
@@ -1652,6 +1750,7 @@ func exportStillInternal(
 		"clipboardCopied":  clipOK,
 		"metadataEmbedded": useEmbed,
 		"metadataQueued":   queuedMeta,
+		"enhanceQueued":    asyncEnhance,
 		"metadataText":     metaText,
 		"capturedAt":       dtBase.Format("2006-01-02 15:04:05"),
 		"sceneTags":        allSceneTags,

@@ -324,3 +324,94 @@ func buildAnimeMetadataPrompt(ctxHint, dialogue string, isLivePreset bool) strin
 		fmt.Sprintf("\n出力JSONスキーマ:\n"+
 			`{"caption":"場面・人物・表情・所持物・演出を具体的に説明する40〜110文字の日本語","cutType":"表情・アップ|全身|アクション|背景・風景|テロップ・字幕|タイトル・ロゴ|パノラマ結合|通常カット のうち最も近い1つ","characters":["画像の特徴と番組候補から特定できたキャラクター名(不明なら空配列)"],"motifs":["上記1〜4に該当する具体的モチーフ・演出・ハプニング名(無ければ空配列、24文字以内・末尾にフォルダ禁止)"],"tags":["服装・表情・小物・食材・背景・動作等の具体的検索タグ4〜10個(曖昧語や末尾フォルダ禁止)"],"ocr":"画面内に読めるセリフ字幕・看板・作中英字・提供テロップがあればそのまま記載(無ければ空文字)"}`)
 }
+
+var animeMotifExcludeTags = map[string]bool{
+	"通常カット":   true,
+	"表情・アップ":  true,
+	"表情":      true,
+	"全身":      true,
+	"アクション":   true,
+	"背景・風景":   true,
+	"風景":      true,
+	"テロップ・字幕": true,
+	"タイトル・ロゴ": true,
+	"パノラマ結合":  true,
+	"アニメ":     true,
+	"実写":      true,
+	"字幕あり":    true,
+	"クロップ切抜":  true,
+	"暗シーン":    true,
+	"明シーン":    true,
+	"高コントラスト": true,
+	"モノクロ調":   true,
+	"鮮やか":     true,
+	"暖色系":     true,
+	"寒色系":     true,
+	"gifアニメ":  true,
+	"webpアニメ": true,
+	"apngアニメ": true,
+	"動画切り出し":  true,
+	"op":      true,
+	"ed":      true,
+	"アイキャッチ":  true,
+	"予告":      true,
+	"名シーン":    true,
+	"ライブ瞬撮":   true,
+	"静止画":     true,
+	"動画":      true,
+	"パノラマ":    true,
+}
+
+// isCrossProgramMotifTag normalizes a raw tag into a reusable cross-program motif
+// and excludes boilerplate cut-type, visual-mood, and timestamp tags.
+func isCrossProgramMotifTag(raw string) (string, bool) {
+	canon := normalizeAnimeSearchTag(raw)
+	if canon == "" || len([]rune(canon)) < 2 {
+		return "", false
+	}
+	if strings.HasPrefix(canon, "201") || strings.HasPrefix(canon, "202") || strings.HasPrefix(canon, "203") {
+		return "", false
+	}
+	if IsNumericASCII(canon) {
+		return "", false
+	}
+	if animeMotifExcludeTags[strings.ToLower(canon)] {
+		return "", false
+	}
+	return canon, true
+}
+
+// animeTagSearchTerms returns the canonical motif plus legacy synonym spellings
+// so Library tag filtering matches both normalized and older stored records.
+func animeTagSearchTerms(tag string) []string {
+	raw := strings.TrimSpace(tag)
+	if raw == "" {
+		return nil
+	}
+	canon := normalizeAnimeSearchTag(raw)
+	if canon == "" {
+		canon = trimTagWrappers(raw)
+	}
+	seen := make(map[string]bool)
+	var out []string
+	push := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		k := strings.ToLower(s)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, s)
+	}
+	push(canon)
+	push(trimTagWrappers(raw))
+	for alias, target := range animeTagAliases {
+		if strings.EqualFold(target, canon) {
+			push(alias)
+		}
+	}
+	return out
+}

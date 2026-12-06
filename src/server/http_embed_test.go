@@ -47,6 +47,8 @@ func TestEmbeddedStaticFS(t *testing.T) {
 		`id="opt-sec-ai"`,
 		`id="opt-sec-capture"`,
 		`id="opt-sec-shortcuts"`,
+		`id="btnCatModeTags"`,
+		`id="btnCatModeMotifs"`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("embedded index.html missing expected substring %q", want)

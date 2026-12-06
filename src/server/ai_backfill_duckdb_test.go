@@ -84,3 +84,62 @@ func TestCatalogAIPendingLifecycle_DuckDB(t *testing.T) {
 		t.Error("ListAIPending after Stop must fail")
 	}
 }
+
+func TestCatalogFacets_CrossProgramMotifs_AndFileStatUpdate(t *testing.T) {
+	base := t.TempDir()
+	if resolveDuckDBExe(base) == "" {
+		t.Skip("duckdb CLI not found on PATH; skipping DuckDB integration test")
+	}
+	cfg := defaultConfig(base)
+	dbPath := filepath.Join(base, "Data", "catalog.duckdb")
+	_ = os.MkdirAll(filepath.Dir(dbPath), 0755)
+	m := NewCatalogManager(base, cfg, dbPath, nil)
+	defer m.Stop()
+
+	fp1 := filepath.Join(base, "w1.png")
+	fp2 := filepath.Join(base, "w2.png")
+	if !m.EnqueueUpsert(CatalogRecord{
+		FilePath: fp1, MediaType: "still", CapturedAt: "2026-12-01 21:00:00",
+		Program: "作品ワン", Tags: "通常カット, 大根のかつらむきフォルダ, 薔薇フレーム", FileSize: 100,
+	}) || !m.EnqueueUpsert(CatalogRecord{
+		FilePath: fp2, MediaType: "still", CapturedAt: "2026-12-02 21:00:00",
+		Program: "作品ツー", Tags: "大根桂剥き, 固有タグ単発", FileSize: 200,
+	}) {
+		t.Fatal("enqueue failed")
+	}
+
+	var fac map[string]any
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if d, err := m.Facets(""); err == nil {
+			if tot, _ := d["total"].(int); tot == 2 {
+				fac = d
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if fac == nil {
+		t.Fatal("timed out waiting for facets")
+	}
+	motifs, _ := fac["crossProgramMotifs"].([]CrossProgramMotif)
+	if len(motifs) != 1 || motifs[0].Tag != "大根桂剥き" || motifs[0].ProgramCount != 2 || motifs[0].ItemCount != 2 {
+		t.Fatalf("unexpected crossProgramMotifs: %+v", motifs)
+	}
+
+	if !m.EnqueueFileStatUpdate(fp1, 4567, 1796560000) {
+		t.Fatal("EnqueueFileStatUpdate failed")
+	}
+	var updatedSz int64
+	deadline = time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if rec, err := m.GetByID(CanonicalFileID(fp1)); err == nil && rec != nil && rec.FileSize == 4567 {
+			updatedSz = rec.FileSize
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if updatedSz != 4567 {
+		t.Fatalf("expected updated FileSize 4567, got %d", updatedSz)
+	}
+}

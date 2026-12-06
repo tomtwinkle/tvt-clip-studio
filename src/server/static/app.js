@@ -843,6 +843,9 @@
   function showResult(res) {
     state.lastResult = res;
     let stat = `${formatBytes(res.sizeBytes)} / ${res.elapsedSec}s`;
+    if (res.enhanceQueued) {
+      stat += " · AI超解像処理中...";
+    }
     if (res.maxSizeMB > 0) {
       stat += res.fitsLimit ? ` (${res.maxSizeMB}MB以内OK)` : ` (${res.maxSizeMB}MB超過)`;
     }
@@ -2804,6 +2807,9 @@
     selectedId: "",
     selectedItem: null,
     activeTag: "",
+    chipMode: "tags",
+    topTags: [],
+    crossProgramMotifs: [],
     debounceTimer: null,
   };
 
@@ -2812,6 +2818,80 @@
     if (mt === "video") return "動画";
     if (mt === "panorama") return "パノラマ";
     return "静止画";
+  }
+
+  function renderCatalogTagChips() {
+    const chipsBox = el("catTagChips");
+    if (!chipsBox) return;
+    chipsBox.innerHTML = "";
+
+    const toggleChip = (tag) => {
+      const next = catState.activeTag === tag ? "" : tag;
+      catState.activeTag = next;
+      if (next && catState.chipMode === "motifs" && el("catProgram")) {
+        el("catProgram").value = "";
+      }
+      chipsBox.querySelectorAll(".cat-tag-chip").forEach((c) => {
+        const act = !!catState.activeTag && c.dataset.tag === catState.activeTag;
+        c.classList.toggle("active", act);
+        c.setAttribute("aria-pressed", act ? "true" : "false");
+      });
+      runCatalogSearch(false);
+    };
+
+    if (catState.chipMode === "motifs") {
+      const list = Array.isArray(catState.crossProgramMotifs) ? catState.crossProgramMotifs : [];
+      if (list.length === 0) {
+        const empty = document.createElement("span");
+        empty.className = "cat-motif-empty";
+        empty.textContent = "2作品以上に共通するモチーフがまだありません";
+        chipsBox.appendChild(empty);
+        return;
+      }
+      for (const m of list) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cat-tag-chip" + (catState.activeTag === m.tag ? " active" : "");
+        btn.dataset.tag = m.tag;
+        btn.setAttribute("aria-pressed", catState.activeTag === m.tag ? "true" : "false");
+        btn.title = Array.isArray(m.programs) && m.programs.length ? m.programs.join(" / ") : "";
+        const label = document.createElement("span");
+        label.textContent = `#${m.tag}`;
+        const meta = document.createElement("span");
+        meta.className = "cat-tag-chip-meta";
+        meta.textContent = `${m.programCount}作品·${m.itemCount}`;
+        btn.appendChild(label);
+        btn.appendChild(meta);
+        btn.addEventListener("click", () => toggleChip(m.tag));
+        chipsBox.appendChild(btn);
+      }
+      return;
+    }
+
+    for (const tg of catState.topTags || []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cat-tag-chip" + (catState.activeTag === tg.tag ? " active" : "");
+      btn.dataset.tag = tg.tag;
+      btn.setAttribute("aria-pressed", catState.activeTag === tg.tag ? "true" : "false");
+      btn.textContent = `#${tg.tag} (${tg.count})`;
+      btn.addEventListener("click", () => toggleChip(tg.tag));
+      chipsBox.appendChild(btn);
+    }
+  }
+
+  function setCatalogChipMode(mode) {
+    catState.chipMode = mode === "motifs" ? "motifs" : "tags";
+    const isMotifs = catState.chipMode === "motifs";
+    if (el("btnCatModeTags")) {
+      el("btnCatModeTags").classList.toggle("active", !isMotifs);
+      el("btnCatModeTags").setAttribute("aria-pressed", !isMotifs ? "true" : "false");
+    }
+    if (el("btnCatModeMotifs")) {
+      el("btnCatModeMotifs").classList.toggle("active", isMotifs);
+      el("btnCatModeMotifs").setAttribute("aria-pressed", isMotifs ? "true" : "false");
+    }
+    renderCatalogTagChips();
   }
 
   async function loadCatalogFacets(progFilter = "") {
@@ -2851,27 +2931,12 @@
         }
       }
 
-      const chipsBox = el("catTagChips");
-      if (chipsBox) {
-        chipsBox.innerHTML = "";
-        for (const tg of d.topTags || []) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "cat-tag-chip" + (catState.activeTag === tg.tag ? " active" : "");
-          btn.setAttribute("aria-pressed", catState.activeTag === tg.tag ? "true" : "false");
-          btn.textContent = `#${tg.tag} (${tg.count})`;
-          btn.addEventListener("click", () => {
-            catState.activeTag = catState.activeTag === tg.tag ? "" : tg.tag;
-            chipsBox.querySelectorAll(".cat-tag-chip").forEach((c) => {
-              const act = c.textContent.startsWith(`#${catState.activeTag} `);
-              c.classList.toggle("active", act);
-              c.setAttribute("aria-pressed", act ? "true" : "false");
-            });
-            runCatalogSearch(false);
-          });
-          chipsBox.appendChild(btn);
-        }
+      catState.topTags = Array.isArray(d.topTags) ? d.topTags : [];
+      catState.crossProgramMotifs = Array.isArray(d.crossProgramMotifs) ? d.crossProgramMotifs : [];
+      if (el("catCntMotifs")) {
+        el("catCntMotifs").textContent = String(catState.crossProgramMotifs.length);
       }
+      renderCatalogTagChips();
     } catch (_) {}
   }
 
@@ -3131,6 +3196,8 @@
       runCatalogSearch(false);
     });
   });
+  el("btnCatModeTags")?.addEventListener("click", () => setCatalogChipMode("tags"));
+  el("btnCatModeMotifs")?.addEventListener("click", () => setCatalogChipMode("motifs"));
   el("btnCatSearch")?.addEventListener("click", () => runCatalogSearch(false));
   el("btnCatLoadMore")?.addEventListener("click", () => runCatalogSearch(true));
   el("btnCatReset")?.addEventListener("click", () => {
@@ -3524,6 +3591,28 @@
         } else if (msg.type === "auto_status") {
           updateStatusBadge(msg.autoStatus, true);
           if (msg.result && !state.loaded) showResult(msg.result);
+        } else if (msg.type === "still_enhanced") {
+          if (state.lastResult && state.lastResult.path === msg.path) {
+            if (msg.sizeBytes) state.lastResult.sizeBytes = msg.sizeBytes;
+            const rs = el("resultStats");
+            if (rs) {
+              let txt = rs.textContent || "";
+              if (txt.includes("AI超解像処理中...")) {
+                txt = txt.replace("AI超解像処理中...", "AI超解像済");
+              } else if (!txt.includes("AI超解像済")) {
+                txt += " · AI超解像済";
+              }
+              if (msg.sizeBytes) {
+                txt = txt.replace(/^[^/]+\//, `${formatBytes(msg.sizeBytes)} /`);
+              }
+              rs.textContent = txt;
+            }
+            const prevImg = el("resultPreview")?.querySelector("img");
+            if (prevImg && msg.previewUrl) {
+              prevImg.src = `${msg.previewUrl}&_enh=${Date.now()}`;
+            }
+          }
+          showToast(`AI超解像完了 (${msg.elapsedSec || "?"}s): ${msg.filename}`);
         } else if (msg.type === "ai_metadata_ready") {
           const charLabel = Array.isArray(msg.characters) && msg.characters.length > 0 ? ` [${msg.characters.join("・")}]` : "";
           showToast(`AIメタデータ追記完了${charLabel}: ${msg.filename}${msg.caption ? " — " + String(msg.caption).slice(0, 36) : ""}`);
@@ -3531,6 +3620,7 @@
             el("resultStats").textContent += charLabel ? ` · AIタグ済${charLabel}` : " · AIタグ済";
           }
           if (state.activeView === "catalog") {
+            loadCatalogFacets(el("catProgram")?.value || "");
             runCatalogSearch(false);
           }
           if (catState.selectedItem && msg.id && catState.selectedItem.id === msg.id) {
