@@ -57,15 +57,16 @@
     subtitleCues: [],
     activeView: "studio",
     activeOptSec: "paths",
+    previewSub: false,
+    previewNico: false,
+    optionsDirty: false,
   };
 
   const UI_PREFS_KEY = "tvt_ui_prefs_v1";
   const UI_PREF_IDS = [
     ["deintSelect", "value", "deint"],
     ["stillFormat", "value", "stillFormat"],
-    ["stillBurnSub", "checked", "stillBurnSub"],
     ["stitchSampleFps", "value", "stitchSampleFps"],
-    ["stitchSuppressLogos", "checked", "stitchSuppressLogos"],
     ["stitchAutoCrop", "checked", "stitchAutoCrop"],
     ["gifEncoder", "value", "gifEncoder"],
     ["gifFps", "value", "gifFps"],
@@ -75,11 +76,9 @@
     ["gifBoomerang", "checked", "gifBoomerang"],
     ["gifMaxSizeMB", "value", "gifMaxSizeMB"],
     ["gifCompressLevel", "value", "gifCompressLevel"],
-    ["gifBurnSub", "checked", "gifBurnSub"],
     ["gifXCompat", "checked", "gifXCompat"],
     ["clipPreset", "value", "clipPreset"],
     ["clipCq", "value", "clipCq"],
-    ["clipBurnSub", "checked", "clipBurnSub"],
   ];
 
   function loadUiPrefs() {
@@ -136,8 +135,7 @@
       const fKey = el("stillFormat")?.value || "png";
       const metaOn = el("cfgEmbedSearchMetadata") ? el("cfgEmbedSearchMetadata").checked : true;
       const aiOn = metaOn && (el("cfgAutoLocalAIMetadata") ? el("cfgAutoLocalAIMetadata").checked : true);
-      const subOn = !!el("stillBurnSub")?.checked;
-      stillEl.textContent = `${presetMap[pKey] || pKey} / ${stillFmtMap[fKey] || fKey}${metaOn ? " / メタ埋込ON" : ""}${aiOn ? " / AI自動" : ""}${subOn ? " / 字幕ON" : ""}`;
+      stillEl.textContent = `${presetMap[pKey] || pKey} / ${stillFmtMap[fKey] || fKey}${metaOn ? " / メタ埋込ON" : ""}${aiOn ? " / AI自動" : ""}`;
     }
     const gifEl = el("gifSummaryText");
     if (gifEl) {
@@ -148,23 +146,23 @@
       const lim = Number(el("gifMaxSizeMB")?.value || 0);
       const bnc = !!el("gifBoomerang")?.checked;
       const xOn = (el("gifEncoder")?.value === "gifski" || el("gifEncoder")?.value === "ffmpeg_palette") && (el("gifXCompat") ? el("gifXCompat").checked : true);
-      gifEl.textContent = `${enc} / ${fps}fps / ${w}px / ${spd}x${lim > 0 ? ` / ≤${lim}MB` : ""}${bnc ? " / 往復" : ""}${xOn ? " / 標準GIF89a" : ""}`;
+      gifEl.textContent = `${enc} / ${fps}fps / ${w}px / ${spd}x${lim > 0 ? ` / <=${lim}MB` : ""}${bnc ? " / 往復" : ""}${xOn ? " / 標準GIF89a" : ""}`;
     }
     const clipEl = el("clipSummaryText");
     if (clipEl) {
       const pr = el("clipPreset")?.value || "nvenc_h264_60";
       const cq = el("clipCq")?.value || "17";
-      const sub = !!el("clipBurnSub")?.checked;
-      clipEl.textContent = pr === "lossless_ts" ? "無再エンコード TS" : `品質 CQ ${cq} / 字幕${sub ? "ON" : "OFF"}`;
+      clipEl.textContent = pr === "lossless_ts" ? "無再エンコード TS" : `品質 CQ ${cq}`;
     }
     const stitchEl = el("stitchSummaryText");
     if (stitchEl) {
       const sfps = el("stitchSampleFps")?.value || "12";
-      const logoOn = (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true));
+      const logoOn = el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true;
       const cropOn = el("stitchAutoCrop") ? el("stitchAutoCrop").checked : true;
       const fKey = el("stillFormat")?.value || "png";
       stitchEl.textContent = `${sfps}fps解析 / ロゴ軽減${logoOn ? "ON" : "OFF"} / 自動トリム${cropOn ? "ON" : "OFF"} / ${stillFmtMap[fKey] || fKey}`;
     }
+    updateClipOverlayAvailability();
   }
 
   function showToast(msg) {
@@ -255,7 +253,8 @@
     const btn = el("btnPinSession");
     if (!btn) return;
     btn.classList.toggle("pinned", !!state.pinned);
-    btn.textContent = state.pinned ? "📌 保護中" : "📌 保護";
+    btn.setAttribute("aria-pressed", state.pinned ? "true" : "false");
+    btn.textContent = state.pinned ? "保護中" : "保護";
   }
 
   function renderSegmentsUI() {
@@ -443,7 +442,7 @@
       ctx.rect(0, 0, canvas.width, canvas.height);
       ctx.rect(state.crop.x, state.crop.y, state.crop.w, state.crop.h);
       ctx.fill("evenodd");
-      ctx.strokeStyle = "#f59e0b";
+      ctx.strokeStyle = "#e6eaf0";
       ctx.lineWidth = Math.max(2, Math.round(canvas.width / 640));
       ctx.strokeRect(state.crop.x, state.crop.y, state.crop.w, state.crop.h);
       ctx.restore();
@@ -537,7 +536,8 @@
       audio.volume = state.audioVolume;
     }
     if (btn) {
-      btn.textContent = state.audioMuted ? "🔇" : "🔊";
+      btn.setAttribute("aria-pressed", state.audioMuted ? "true" : "false");
+      btn.textContent = state.audioMuted ? "ミュート解除" : "ミュート";
       btn.title = state.audioMuted ? "ミュート解除 (M)" : "音声ミュート (M)";
     }
     if (vol) vol.value = String(state.audioVolume);
@@ -572,17 +572,14 @@
     const i1 = Math.min(allPeaks.length, Math.max(i0 + 1, Math.ceil((vEnd / dur) * allPeaks.length)));
     const peaks = allPeaks.slice(i0, i1);
 
-    const grad = ctx.createLinearGradient(0, h * 0.45, 0, h);
-    grad.addColorStop(0, "rgba(10, 13, 18, 0.0)");
-    grad.addColorStop(1, "rgba(10, 13, 18, 0.65)");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "rgba(8, 10, 13, 0.38)";
+    ctx.fillRect(0, h * 0.45, w, h * 0.55);
 
     const n = peaks.length;
     const step = w / n;
     const barW = Math.max(1, step * 0.72);
     const maxBarH = h * 0.74;
-    ctx.fillStyle = "rgba(56, 189, 248, 0.55)";
+    ctx.fillStyle = "rgba(76, 116, 201, 0.46)";
     for (let i = 0; i < n; i++) {
       const amp = Math.max(0.03, Math.min(1, Number(peaks[i]) || 0));
       const bh = amp * maxBarH;
@@ -590,7 +587,7 @@
       const y = h - bh;
       ctx.fillRect(x, y, barW, bh);
     }
-    ctx.fillStyle = "rgba(186, 230, 253, 0.85)";
+    ctx.fillStyle = "rgba(167, 192, 242, 0.78)";
     for (let i = 0; i < n; i++) {
       const amp = Math.max(0.03, Math.min(1, Number(peaks[i]) || 0));
       const bh = amp * maxBarH;
@@ -646,7 +643,9 @@
   function renderSceneChips() {
     document.querySelectorAll("#sceneChips .scene-chip").forEach((btn) => {
       const tag = btn.dataset.sceneTag;
-      btn.classList.toggle("active", state.selectedSceneTags.has(tag));
+      const active = state.selectedSceneTags.has(tag);
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
   }
 
@@ -719,8 +718,8 @@
     if (audio && !audio.paused) {
       try { audio.pause(); } catch (_) {}
     }
-    if (el("btnPlay")) el("btnPlay").textContent = "▶ 再生";
-    if (el("btnPlaySegments")) el("btnPlaySegments").textContent = "▶ 結合再生";
+    if (el("btnPlay")) el("btnPlay").textContent = "再生";
+    if (el("btnPlaySegments")) el("btnPlaySegments").textContent = "結合再生";
   }
 
   function applyLoadedState(st, snapshots) {
@@ -754,7 +753,11 @@
       if (typeof refreshNicoComments === "function") refreshNicoComments();
       if (typeof refreshSubtitleCues === "function") refreshSubtitleCues();
     }, 100);
-    document.querySelectorAll(".zoom-btn").forEach((b) => b.classList.toggle("active", b.dataset.zoom === "all"));
+    document.querySelectorAll(".zoom-btn").forEach((b) => {
+      const active = b.dataset.zoom === "all";
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    });
     if (el("filmstripBg")) el("filmstripBg").style.display = "flex";
     const durLong = st.probe ? Number(st.probe.duration) : 0;
     document.querySelectorAll(".long-vid-only").forEach((node) => {
@@ -763,7 +766,7 @@
     });
     const scList = el("stitchCandidates");
     if (scList) {
-      scList.innerHTML = '<div class="stitch-empty">アニメの背景パン・スクロールカットを自動検知して1枚のパノラマ画像に結合します。「🔍 スクロールシーンを自動検知」を押すか、手動で区間を指定してください。</div>';
+      scList.innerHTML = '<div class="stitch-empty">背景パン・スクロールカットを自動検知して1枚のパノラマ画像に結合します。自動検知を使うか、下部のタイムラインで区間を指定してください。</div>';
     }
     if (prevPath && prevPath !== st.path) {
       clearSceneInputs();
@@ -807,7 +810,7 @@
       opt.value = s.path;
       const ch = s.channelName || s.name;
       const ev = s.eventName ? ` — ${s.eventName}` : "";
-      const pinMark = s.pinned ? "📌 " : "";
+      const pinMark = s.pinned ? "[保護] " : "";
       opt.textContent = `${s.mtime} ${pinMark}${ch}${ev} (${s.sizeMB}MB)`;
       if (state.path && s.path === state.path) opt.selected = true;
       sel.appendChild(opt);
@@ -895,18 +898,34 @@
     }
   }
 
+  function updateClipOverlayAvailability() {
+    const isTS = el("clipPreset")?.value === "lossless_ts";
+    ["btnExportClipSub", "btnExportClipNico", "btnExportClipNicoSub"].forEach((id) => {
+      const btn = el(id);
+      if (btn) btn.disabled = isTS;
+    });
+    const hint = el("clipOverlayHint");
+    if (hint) hint.style.display = isTS ? "block" : "none";
+  }
+
   function exportStill(burstCount = 1, opts = {}) {
     const exactT = state.displayedTime !== null ? state.displayedTime : state.t;
     const mode = opts.mode || (opts.forceBurnSubtitles ? "arib" : "clean");
     const burnSub = mode === "arib" || mode === "nico_arib";
-    const burnNico = mode === "nico_arib";
-    const suppressLogos = (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true));
-    const btnId = burstCount > 1
-      ? "btnBurstSave"
-      : (mode === "nico_arib" ? "btnSaveStillNicoSub" : (mode === "arib" ? "btnSaveStillSub" : "btnSaveStill"));
-    const label = burstCount > 1
-      ? "連写PNG保存"
-      : (mode === "nico_arib" ? "ニコニコ+字幕付き静止画保存" : (mode === "arib" ? "字幕付き静止画保存" : "静止画保存"));
+    const burnNico = mode === "nico" || mode === "nico_arib";
+    const suppressLogos = el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true;
+    const btnMap = {
+      arib: "btnSaveStillSub",
+      nico: "btnSaveStillNico",
+      nico_arib: "btnSaveStillNicoSub",
+    };
+    const btnId = burstCount > 1 ? "btnBurstSave" : (btnMap[mode] || "btnSaveStill");
+    const labelMap = {
+      arib: "字幕付き静止画保存",
+      nico: "コメント付き静止画保存",
+      nico_arib: "字幕+コメント付き静止画保存",
+    };
+    const label = burstCount > 1 ? "連写PNG保存" : (labelMap[mode] || "静止画保存");
     return runExport(
       btnId,
       "/api/export/still",
@@ -934,11 +953,21 @@
     );
   }
 
-  function exportGif() {
+  function exportGif(opts = {}) {
     ensureActiveSegments();
     const active = state.segments[state.activeSegIdx] || { start: state.trimIn, end: state.trimOut };
+    const mode = opts.mode || "clean";
+    const burnSub = mode === "arib" || mode === "nico_arib";
+    const burnNico = mode === "nico" || mode === "nico_arib";
+    const btnMap = {
+      arib: "btnExportGifSub",
+      nico: "btnExportGifNico",
+      nico_arib: "btnExportGifNicoSub",
+    };
+    const labelPrefix = state.segments.length > 1 ? `連結GIF書き出し(${state.segments.length}区間)` : "GIF/アニメ書き出し";
+    const modeSuffix = mode === "arib" ? " [字幕付]" : (mode === "nico" ? " [コメント付]" : (mode === "nico_arib" ? " [字幕+コメント付]" : ""));
     return runExport(
-      "btnExportGif",
+      btnMap[mode] || "btnExportGif",
       "/api/export/gif",
       {
         instanceId: INSTANCE_ID,
@@ -958,43 +987,54 @@
         xCompatible: el("gifXCompat") ? el("gifXCompat").checked : true,
         dialogue: (el("stillDialogue")?.value || "").trim(),
         crop: state.crop,
-        burnSubtitles: el("gifBurnSub").checked,
-        suppressLogos: (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true)),
-        burnNicoComments: !!el("burnNicoComments")?.checked,
+        burnSubtitles: burnSub,
+        suppressLogos: el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true,
+        burnNicoComments: burnNico,
       },
-      state.segments.length > 1 ? `連結GIF書き出し(${state.segments.length}区間)` : "GIF/アニメ書き出し"
+      labelPrefix + modeSuffix
     );
   }
 
-  function exportClip() {
+  function exportClip(opts = {}) {
     ensureActiveSegments();
     const active = state.segments[state.activeSegIdx] || { start: state.trimIn, end: state.trimOut };
+    const pr = el("clipPreset").value;
+    const mode = pr === "lossless_ts" ? "clean" : (opts.mode || "clean");
+    const burnSub = mode === "arib" || mode === "nico_arib";
+    const burnNico = mode === "nico" || mode === "nico_arib";
+    const btnMap = {
+      arib: "btnExportClipSub",
+      nico: "btnExportClipNico",
+      nico_arib: "btnExportClipNicoSub",
+    };
+    const modeSuffix = mode === "arib" ? " [字幕付]" : (mode === "nico" ? " [コメント付]" : (mode === "nico_arib" ? " [字幕+コメント付]" : ""));
     return runExport(
-      "btnExportClip",
+      btnMap[mode] || "btnExportClip",
       "/api/export/clip",
       {
         instanceId: INSTANCE_ID,
         path: state.path,
         start: active.start,
         end: active.end,
-        preset: el("clipPreset").value,
+        preset: pr,
         crop: state.crop,
-        burnSubtitles: el("clipBurnSub").checked,
-        suppressLogos: (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true)),
-        burnNicoComments: !!el("burnNicoComments")?.checked,
+        burnSubtitles: burnSub,
+        suppressLogos: el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true,
+        burnNicoComments: burnNico,
         cq: Number(el("clipCq").value),
         dialogue: (el("stillDialogue")?.value || "").trim(),
         sceneNote: (el("stillSceneNote")?.value || "").trim(),
       },
-      "動画切り出し"
+      "動画切り出し" + modeSuffix
     );
   }
 
-  function exportStitch(overrideRange = null) {
+  function exportStitch(overrideRange = null, opts = {}) {
     ensureActiveSegments();
     const active = overrideRange || state.segments[state.activeSegIdx] || { start: state.trimIn, end: state.trimOut };
+    const burnSub = (opts.mode === "arib") || !!opts.burnSubtitles;
     return runExport(
-      "btnExportStitch",
+      burnSub ? "btnExportStitchSub" : "btnExportStitch",
       "/api/export/stitch",
       {
         instanceId: INSTANCE_ID,
@@ -1006,8 +1046,8 @@
         format: el("stillFormat")?.value || "png",
         enhancePreset: el("cfgCapturePreset")?.value || state.settings?.capturePreset || "anime_ai",
         crop: state.crop,
-        burnSubtitles: !!el("stillBurnSub")?.checked,
-        suppressLogos: (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true)),
+        burnSubtitles: burnSub,
+        suppressLogos: el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true,
         autoCrop: el("stitchAutoCrop") ? el("stitchAutoCrop").checked : true,
         copyClipboard: false,
         sceneNote: (el("stillSceneNote")?.value || "").trim(),
@@ -1016,7 +1056,7 @@
         embedMetadata: el("cfgEmbedSearchMetadata") ? el("cfgEmbedSearchMetadata").checked : true,
         includeSceneInFilename: el("cfgIncludeSceneInFilename") ? el("cfgIncludeSceneInFilename").checked : false,
       },
-      "パノラマ結合"
+      burnSub ? "字幕付きパノラマ結合" : "パノラマ結合"
     );
   }
 
@@ -1029,7 +1069,7 @@
     btn.textContent = "解析中...";
     if (listEl) listEl.innerHTML = '<div class="stitch-empty">動画全体のスクロールカットを解析しています...</div>';
     try {
-      const suppressLogos = (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true));
+      const suppressLogos = el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true;
       const payload = { instanceId: INSTANCE_ID, path: state.path, suppressLogos };
       if (state.probe && state.probe.duration > 120) {
         ensureActiveSegments();
@@ -1364,7 +1404,11 @@
     btn.addEventListener("click", () => {
       state.timelineZoom = btn.dataset.zoom || "all";
       state.zoomAnchorT = state.t;
-      document.querySelectorAll(".zoom-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".zoom-btn").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", active ? "true" : "false");
+      });
       if (el("filmstripBg")) el("filmstripBg").style.display = state.timelineZoom === "all" ? "flex" : "none";
       updateRangeUI();
       drawWaveform();
@@ -1413,7 +1457,7 @@
     }
     stopPlayback();
     state.playing = true;
-    el("btnPlay").textContent = "⏸ 一時停止";
+    el("btnPlay").textContent = "一時停止";
     const audio = el("previewAudio");
     if (audio && state.hasAudio && state.audioReady) {
       try {
@@ -1467,7 +1511,7 @@
     stopPlayback();
     ensureActiveSegments();
     state.playingSegments = true;
-    el("btnPlaySegments").textContent = "⏹ 停止";
+    el("btnPlaySegments").textContent = "停止";
     const audio = el("previewAudio");
     if (audio && state.hasAudio && state.audioReady) {
       try {
@@ -1578,7 +1622,7 @@
           t: state.t,
           start: startSec,
           end: endSec,
-          deint: el("stillDeint")?.value || "bwdif60",
+          deint: state.deint || "bwdif60",
         }),
       });
       const d = await res.json();
@@ -1595,7 +1639,7 @@
         parts.push(`<strong>作画特徴:</strong> ${escSakugaHtml(sk.styleSummary)}`);
       }
       if (Array.isArray(sk.matches) && sk.matches.length > 0) {
-        const links = sk.matches.map((m) => `<a href="${escSakugaHtml(m.postUrl)}" target="_blank" rel="noopener" style="color:#7dd3fc;">#${m.postId} (${m.similarity}%)</a>`).join(" ");
+        const links = sk.matches.map((m) => `<a href="${escSakugaHtml(m.postUrl)}" target="_blank" rel="noopener">#${m.postId} (${m.similarity}%)</a>`).join(" ");
         parts.push(`<strong>Sakugabooru一致:</strong> ${links}`);
       }
       if (box) {
@@ -1607,7 +1651,7 @@
         const merged = [...new Set([...cur, ...sk.tags])];
         el("stillSceneTags").value = merged.join(", ");
       }
-      showToast(`🎨 作画分析完了 (${sk.elapsedSec || "?"}s / ${sk.frameCount || 0}フレーム)`);
+      showToast(`作画分析完了 (${sk.elapsedSec || "?"}s / ${sk.frameCount || 0}フレーム)`);
     } catch (e) {
       showToast("作画分析エラー: " + e.message);
     } finally {
@@ -1692,7 +1736,7 @@
       }
       state.aiAnalyzedKey = `${state.path}|${exactT.toFixed(3)}`;
       const charNote = Array.isArray(d.characters) && d.characters.length ? ` [人物: ${d.characters.slice(0, 3).join(", ")}]` : "";
-      showToast(`🤖 AI分析完了 (${d.elapsedSec || "?"}s)${charNote}: ${(d.caption || d.cutType || "").slice(0, 36)}`);
+      showToast(`AI分析完了 (${d.elapsedSec || "?"}s)${charNote}: ${(d.caption || d.cutType || "").slice(0, 36)}`);
     } catch (e) {
       showToast("AI分析エラー: " + e.message);
     } finally {
@@ -1724,7 +1768,7 @@
         el("stillDialogue").value = String(d.dialogue).replace(/\n+/g, " / ");
         if (state.subtitleCues.length === 0) refreshSubtitleCues();
         else updatePreviewSubtitleOverlay(exactT);
-        showToast(`💬 字幕取得: ${el("stillDialogue").value.slice(0, 40)}`);
+        showToast(`字幕取得: ${el("stillDialogue").value.slice(0, 40)}`);
       }
     } catch (e) {
       showToast("字幕エラー: " + e.message);
@@ -1877,22 +1921,48 @@
     }
   }
 
+  function setOptionsError(msg) {
+    const errEl = el("optSaveError");
+    if (!errEl) return;
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.style.display = "block";
+    } else {
+      errEl.textContent = "";
+      errEl.style.display = "none";
+    }
+  }
+
+  function setOptionsDirty(dirty) {
+    state.optionsDirty = !!dirty;
+    const hint = el("optDirtyHint");
+    if (hint) hint.style.display = state.optionsDirty ? "inline" : "none";
+    if (!dirty) setOptionsError("");
+  }
+
   function populateOptionsFields(settings) {
     if (!settings) return;
     if (el("cfgStillDir")) el("cfgStillDir").value = settings.stillOutputDir || "";
     if (el("cfgGifDir")) el("cfgGifDir").value = settings.gifOutputDir || "";
     if (el("cfgClipDir")) el("cfgClipDir").value = settings.clipOutputDir || "";
     if (el("cfgTempDir")) el("cfgTempDir").value = settings.tempDir || "";
+    if (el("cfgSubtitlesDir")) el("cfgSubtitlesDir").value = settings.subtitlesDir || "";
+    if (el("cfgNicoCommentsDir")) el("cfgNicoCommentsDir").value = settings.nicoCommentsDir || "";
     if (el("cfgNicoJKLogDir")) el("cfgNicoJKLogDir").value = settings.nicoJKLogDir || "";
+    if (el("cfgAutoFetchNicoComments")) el("cfgAutoFetchNicoComments").checked = settings.autoFetchNicoComments !== false;
     if (el("cfgFolderStructure")) el("cfgFolderStructure").value = settings.folderStructure || "program_episode";
     if (el("cfgCustomSubdirTemplate")) el("cfgCustomSubdirTemplate").value = settings.customSubdirTemplate ?? "{program}\\{episode}";
     if (el("cfgCustomFilenameTemplate")) el("cfgCustomFilenameTemplate").value = settings.customFilenameTemplate || "{date}_{time}_{ms}";
     if (el("cfgCapturePreset")) el("cfgCapturePreset").value = settings.capturePreset || "anime_ai";
-    if (el("stillClipboard")) el("stillClipboard").checked = !!settings.stillCopyClipboard;
+    if (el("cfgCaptureDelayMs")) el("cfgCaptureDelayMs").value = String(settings.captureDelayMs ?? 300);
+    if (el("cfgQuickClipSec")) el("cfgQuickClipSec").value = String(settings.quickClipSeconds ?? 30);
     if (el("cfgAutoPreset")) el("cfgAutoPreset").value = settings.autoCapturePreset || "anime_ai";
     if (el("cfgAutoIntervalSec")) el("cfgAutoIntervalSec").value = ((settings.autoCaptureIntervalMs || 2000) / 1000).toFixed(1);
     if (el("cfgAutoMode")) el("cfgAutoMode").value = settings.autoCaptureMode || "interval";
     if (el("cfgAutoSkipDup")) el("cfgAutoSkipDup").checked = settings.autoCaptureSkipDuplicate !== false;
+    if (el("cfgAutoSkipBlack")) el("cfgAutoSkipBlack").checked = settings.autoCaptureSkipBlack !== false;
+    if (el("cfgAutoDupThresh")) el("cfgAutoDupThresh").value = String(settings.autoCaptureDuplicateThreshold ?? 3.5);
+    if (el("cfgAutoSceneThresh")) el("cfgAutoSceneThresh").value = String(settings.autoCaptureSceneThreshold ?? 12);
     if (el("cfgEmbedSearchMetadata")) el("cfgEmbedSearchMetadata").checked = settings.embedSearchMetadata !== false;
     if (el("cfgIncludeSceneInFilename")) el("cfgIncludeSceneInFilename").checked = !!settings.includeSceneInFilename;
     if (el("cfgMaxRewindMin")) el("cfgMaxRewindMin").value = String(settings.maxRewindMinutes ?? 30);
@@ -1902,7 +1972,6 @@
     if (el("cfgEnableWebCharacterSearch")) el("cfgEnableWebCharacterSearch").checked = settings.enableWebCharacterSearch !== false;
     const logoOn = settings.suppressLogos !== false;
     if (el("cfgSuppressLogos")) el("cfgSuppressLogos").checked = logoOn;
-    if (el("stitchSuppressLogos")) el("stitchSuppressLogos").checked = logoOn;
     if (el("cfgSubtitleFontName")) el("cfgSubtitleFontName").value = settings.subtitleFontName || "Yu Gothic UI";
     if (el("cfgSubtitleFontSize")) el("cfgSubtitleFontSize").value = String(settings.subtitleFontSize ?? 64);
     if (el("cfgSubtitleFontColor")) el("cfgSubtitleFontColor").value = (settings.subtitleFontColor || "#ffffff").toLowerCase();
@@ -1915,6 +1984,7 @@
     if (el("cfgCatalogDbPath")) el("cfgCatalogDbPath").value = settings.catalogDbPath || "";
     updateModalCustomVisibility();
     updateLocalAiEndpointVisibility();
+    setOptionsDirty(false);
   }
 
   function syncSaveCardFromSettings() {
@@ -1965,7 +2035,9 @@
     });
     const d = await res.json();
     if (!res.ok || !d.ok) {
-      showToast(d.error || "設定の保存に失敗しました");
+      const errMsg = d.error || "設定の保存に失敗しました";
+      setOptionsError(errMsg);
+      showToast(errMsg);
       syncSaveCardFromSettings();
       await refreshPathPreview();
       return false;
@@ -1973,6 +2045,7 @@
     state.settings = d.settings;
     syncSaveCardFromSettings();
     await refreshPathPreview();
+    setOptionsDirty(false);
     if (!silentToast) showToast("保存先設定を更新しました");
     return true;
   }
@@ -1981,7 +2054,10 @@
     const targetSec = el("opt-sec-" + sec) ? sec : "paths";
     state.activeOptSec = targetSec;
     document.querySelectorAll(".opt-nav-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.optSec === targetSec);
+      const active = b.dataset.optSec === targetSec;
+      b.classList.toggle("active", active);
+      if (active) b.setAttribute("aria-current", "true");
+      else b.removeAttribute("aria-current");
     });
     document.querySelectorAll(".opt-section").forEach((s) => {
       s.classList.toggle("active", s.id === "opt-sec-" + targetSec);
@@ -2011,9 +2087,17 @@
     const shell = document.querySelector(".app-shell");
     shell?.classList.toggle("in-options", view === "options");
     shell?.classList.toggle("in-catalog", view === "catalog");
-    el("navStudio")?.classList.toggle("active", view === "studio");
-    el("navCatalog")?.classList.toggle("active", view === "catalog");
-    el("navOptions")?.classList.toggle("active", view === "options");
+    [
+      ["navStudio", view === "studio"],
+      ["navCatalog", view === "catalog"],
+      ["navOptions", view === "options"],
+    ].forEach(([id, active]) => {
+      const n = el(id);
+      if (!n) return;
+      n.classList.toggle("active", active);
+      if (active) n.setAttribute("aria-current", "page");
+      else n.removeAttribute("aria-current");
+    });
     if (el("studioView")) el("studioView").style.display = view === "studio" ? "grid" : "none";
     if (el("catalogView")) el("catalogView").style.display = view === "catalog" ? "flex" : "none";
     if (el("optionsView")) el("optionsView").style.display = view === "options" ? "grid" : "none";
@@ -2060,9 +2144,13 @@
   // Tabs
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.remove("active");
+        b.setAttribute("aria-selected", "false");
+      });
       document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
+      btn.setAttribute("aria-selected", "true");
       state.activeTab = btn.dataset.tab;
       el("tab-" + state.activeTab).classList.add("active");
       syncSaveCardFromSettings();
@@ -2126,34 +2214,42 @@
     });
   });
 
-  el("stillBurnSub")?.addEventListener("change", () => {
-    if (el("stillBurnSub").checked && state.subtitleCues.length === 0) refreshSubtitleCues();
+  function syncPreviewOverlayToggles() {
+    const subBtn = el("btnPreviewSub");
+    if (subBtn) subBtn.setAttribute("aria-pressed", state.previewSub ? "true" : "false");
+    const nicoBtn = el("btnPreviewNico");
+    if (nicoBtn) nicoBtn.setAttribute("aria-pressed", state.previewNico ? "true" : "false");
+  }
+
+  el("btnPreviewSub")?.addEventListener("click", () => {
+    state.previewSub = !state.previewSub;
+    syncPreviewOverlayToggles();
+    if (state.previewSub && state.subtitleCues.length === 0) refreshSubtitleCues();
     updatePreviewSubtitleOverlay(state.displayedTime !== null ? state.displayedTime : state.t);
   });
-  el("burnNicoComments")?.addEventListener("change", () => {
-    if (el("burnNicoComments").checked && state.nicoComments.length === 0) refreshNicoComments();
+  el("btnPreviewNico")?.addEventListener("click", () => {
+    state.previewNico = !state.previewNico;
+    syncPreviewOverlayToggles();
+    if (state.previewNico && state.nicoComments.length === 0) refreshNicoComments();
     updatePreviewNicoOverlay(state.displayedTime !== null ? state.displayedTime : state.t);
   });
   ["cfgSubtitleFontName", "cfgSubtitleFontSize", "cfgSubtitleFontColor", "cfgSubtitleBgOpacity"].forEach((id) => {
     el(id)?.addEventListener("input", () => updatePreviewSubtitleOverlay());
     el(id)?.addEventListener("change", () => updatePreviewSubtitleOverlay());
   });
-  ["stillFormat", "stillBurnSub", "stitchSampleFps", "stitchSuppressLogos", "stitchAutoCrop", "gifEncoder", "gifFps", "gifWidth", "gifSpeed", "gifBoomerang", "gifMaxSizeMB", "gifCompressLevel", "gifBurnSub", "gifXCompat", "clipPreset", "clipBurnSub"].forEach((id) => {
+  ["stillFormat", "stitchSampleFps", "stitchAutoCrop", "gifEncoder", "gifFps", "gifWidth", "gifSpeed", "gifBoomerang", "gifMaxSizeMB", "gifCompressLevel", "gifXCompat", "clipPreset"].forEach((id) => {
     el(id)?.addEventListener("change", () => {
       saveUiPrefs();
       updateOptionSummaries();
       refreshPathPreview();
     });
   });
-  ["cfgCapturePreset", "stillClipboard", "cfgEmbedSearchMetadata", "cfgIncludeSceneInFilename", "cfgAutoLocalAIMetadata", "cfgSuppressLogos"].forEach((id) => {
+  ["cfgCapturePreset", "cfgEmbedSearchMetadata", "cfgIncludeSceneInFilename", "cfgAutoLocalAIMetadata", "cfgSuppressLogos"].forEach((id) => {
     el(id)?.addEventListener("change", () => updateOptionSummaries());
   });
-  el("cfgSuppressLogos")?.addEventListener("change", () => {
-    if (el("stitchSuppressLogos")) el("stitchSuppressLogos").checked = el("cfgSuppressLogos").checked;
-    saveUiPrefs();
-  });
-  el("stitchSuppressLogos")?.addEventListener("change", () => {
-    if (el("cfgSuppressLogos")) el("cfgSuppressLogos").checked = el("stitchSuppressLogos").checked;
+  document.querySelectorAll("#optionsView input, #optionsView select").forEach((node) => {
+    node.addEventListener("input", () => setOptionsDirty(true));
+    node.addEventListener("change", () => setOptionsDirty(true));
   });
   el("cfgLocalAIMode")?.addEventListener("change", () => {
     updateLocalAiEndpointVisibility();
@@ -2162,6 +2258,7 @@
 
   el("btnSaveStill").addEventListener("click", () => exportStill(1, { mode: "clean" }));
   el("btnSaveStillSub")?.addEventListener("click", () => exportStill(1, { mode: "arib" }));
+  el("btnSaveStillNico")?.addEventListener("click", () => exportStill(1, { mode: "nico" }));
   el("btnSaveStillNicoSub")?.addEventListener("click", () => exportStill(1, { mode: "nico_arib" }));
   el("btnBurstSave").addEventListener("click", () => exportStill(9, { mode: "clean" }));
 
@@ -2198,7 +2295,7 @@
     const ov = el("previewSubOverlay");
     if (!ov) return;
     applySubtitleOverlayStyle();
-    const enabled = !!el("stillBurnSub")?.checked;
+    const enabled = !!state.previewSub;
     if (!enabled || !state.loaded) {
       ov.style.display = "none";
       return;
@@ -2287,7 +2384,7 @@
   function updatePreviewNicoOverlay(tSec) {
     const ov = el("previewNicoOverlay");
     if (!ov) return;
-    const enabled = !!el("burnNicoComments")?.checked;
+    const enabled = !!state.previewNico;
     const list = Array.isArray(state.nicoComments) ? state.nicoComments : [];
     if (!enabled || !state.loaded || list.length === 0) {
       ov.style.display = "none";
@@ -2417,16 +2514,19 @@
       if (!res.ok || !d.ok) throw new Error(d.error || "ニコニコ字幕の保存に失敗しました");
       state.nicoComments = Array.isArray(d.comments) ? d.comments : [];
       if (el("nicoStatusText")) el("nicoStatusText").textContent = `(${d.count}件保存済)`;
-      if (el("burnNicoComments")) el("burnNicoComments").checked = true;
-      showToast(`💬 ニコニコ字幕を保存しました (${d.count}件) — Overlay有効`);
+      state.previewNico = true;
+      syncPreviewOverlayToggles();
+      updatePreviewNicoOverlay();
+      showToast(`ニコニココメントを保存しました (${d.count}件)`);
     } catch (e) {
-      showToast("ニコニコ字幕エラー: " + e.message);
+      showToast("ニコニココメントエラー: " + e.message);
     } finally {
       ev.target.value = "";
     }
   });
   el("btnDetectScroll")?.addEventListener("click", detectScrollScenes);
-  el("btnExportStitch")?.addEventListener("click", () => exportStitch());
+  el("btnExportStitch")?.addEventListener("click", () => exportStitch(null, { mode: "clean" }));
+  el("btnExportStitchSub")?.addEventListener("click", () => exportStitch(null, { mode: "arib" }));
   el("btnCopyFrame").addEventListener("click", () => {
     const exactT = state.displayedTime !== null ? state.displayedTime : state.t;
     runExport("btnCopyFrame", "/api/export/still", {
@@ -2434,9 +2534,9 @@
       path: state.path, t: exactT, deint: state.deint, format: "png",
       enhancePreset: el("cfgCapturePreset")?.value || state.settings?.capturePreset || "anime_ai",
       crop: state.crop,
-      burnSubtitles: el("stillBurnSub").checked,
-      suppressLogos: (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true)),
-      burnNicoComments: !!el("burnNicoComments")?.checked,
+      burnSubtitles: false,
+      suppressLogos: el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true,
+      burnNicoComments: false,
       copyClipboard: true, burstCount: 1,
       sceneNote: (el("stillSceneNote")?.value || "").trim(),
       dialogue: (el("stillDialogue")?.value || "").trim(),
@@ -2446,8 +2546,14 @@
       skipAutoAI: state.aiAnalyzedKey === `${state.path}|${exactT.toFixed(3)}`,
     }, "クリップボードコピー");
   });
-  el("btnExportGif").addEventListener("click", exportGif);
-  el("btnExportClip").addEventListener("click", exportClip);
+  el("btnExportGif").addEventListener("click", () => exportGif({ mode: "clean" }));
+  el("btnExportGifSub")?.addEventListener("click", () => exportGif({ mode: "arib" }));
+  el("btnExportGifNico")?.addEventListener("click", () => exportGif({ mode: "nico" }));
+  el("btnExportGifNicoSub")?.addEventListener("click", () => exportGif({ mode: "nico_arib" }));
+  el("btnExportClip").addEventListener("click", () => exportClip({ mode: "clean" }));
+  el("btnExportClipSub")?.addEventListener("click", () => exportClip({ mode: "arib" }));
+  el("btnExportClipNico")?.addEventListener("click", () => exportClip({ mode: "nico" }));
+  el("btnExportClipNicoSub")?.addEventListener("click", () => exportClip({ mode: "nico_arib" }));
 
   el("btnOpenFolder").addEventListener("click", async () => {
     if (!state.lastResult) return;
@@ -2686,11 +2792,14 @@
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "cat-tag-chip" + (catState.activeTag === tg.tag ? " active" : "");
+          btn.setAttribute("aria-pressed", catState.activeTag === tg.tag ? "true" : "false");
           btn.textContent = `#${tg.tag} (${tg.count})`;
           btn.addEventListener("click", () => {
             catState.activeTag = catState.activeTag === tg.tag ? "" : tg.tag;
             chipsBox.querySelectorAll(".cat-tag-chip").forEach((c) => {
-              c.classList.toggle("active", c.textContent.startsWith(`#${catState.activeTag} `));
+              const act = c.textContent.startsWith(`#${catState.activeTag} `);
+              c.classList.toggle("active", act);
+              c.setAttribute("aria-pressed", act ? "true" : "false");
             });
             runCatalogSearch(false);
           });
@@ -2705,7 +2814,7 @@
     if (!grid) return;
     grid.innerHTML = "";
     if (!catState.items.length) {
-      grid.innerHTML = '<div class="catalog-empty">該当するキャプチャがありません。<br>条件をゆるめるか「🔄 フォルダ再スキャン」を実行してください。</div>';
+      grid.innerHTML = '<div class="catalog-empty">該当するキャプチャがありません。<br>検索条件をゆるめるか「フォルダ再スキャン」を実行してください。</div>';
       if (el("catLoadMoreRow")) el("catLoadMoreRow").style.display = "none";
       return;
     }
@@ -2719,6 +2828,7 @@
       tBox.className = "cat-thumb-box";
       const img = document.createElement("img");
       img.loading = "lazy";
+      img.decoding = "async";
       img.src = it.thumbUrl || `/api/catalog/thumb?id=${encodeURIComponent(it.id)}`;
       img.alt = it.fileName || "";
       const badge = document.createElement("span");
@@ -2749,7 +2859,7 @@
       const snip = document.createElement("div");
       snip.className = "cat-card-snippet";
       snip.textContent = it.dialogue
-        ? `💬 ${it.dialogue}`
+        ? `「${it.dialogue}」`
         : (it.sceneNote || it.sceneCut || it.tags || it.fileName);
       snip.title = snip.textContent;
 
@@ -2913,8 +3023,11 @@
 
   document.querySelectorAll("#catTypePills .cat-pill").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll("#catTypePills .cat-pill").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
+      document.querySelectorAll("#catTypePills .cat-pill").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", active ? "true" : "false");
+      });
       catState.mediaType = btn.dataset.catType || "all";
       runCatalogSearch(false);
     });
@@ -3027,7 +3140,7 @@
       renderCatalogGrid();
       openCatalogDetail(d.item);
       loadCatalogFacets(el("catProgram")?.value || "");
-      showToast(`🤖 AI分析補完完了 (${d.ai?.elapsedSec || "?"}s)`);
+      showToast(`AI分析補完完了 (${d.ai?.elapsedSec || "?"}s)`);
     } catch (e) {
       showToast("AIエラー: " + e.message);
     } finally {
@@ -3059,7 +3172,7 @@
         renderCatalogGrid();
         openCatalogDetail(d.item);
       }
-      showToast(`👤 「${charName.trim()}」を参照ギャラリーへ学習しました`);
+      showToast(`「${charName.trim()}」を参照ギャラリーへ学習しました`);
     } catch (e) {
       showToast("キャラ学習エラー: " + e.message);
     } finally {
@@ -3091,7 +3204,7 @@
       const anims = Array.isArray(sk.animators) && sk.animators.length > 0
         ? sk.animators.map((a) => `${a.name}(${Math.round((a.confidence || 0) * 100)}%)`).join(", ")
         : "候補なし";
-      showToast(`🎨 作画分析完了: ${anims}${sk.styleSummary ? " — " + sk.styleSummary.slice(0, 36) : ""}`);
+      showToast(`作画分析完了: ${anims}${sk.styleSummary ? " — " + sk.styleSummary.slice(0, 36) : ""}`);
     } catch (e) {
       showToast("作画分析エラー: " + e.message);
     } finally {
@@ -3209,47 +3322,63 @@
     }
   });
   el("btnSaveSettings").addEventListener("click", async () => {
-    const capPreset = el("cfgCapturePreset").value;
-    const skipDup = el("cfgAutoSkipDup").checked;
-    const ok = await saveSettingsPatch({
-      stillOutputDir: el("cfgStillDir").value,
-      gifOutputDir: el("cfgGifDir").value,
-      clipOutputDir: el("cfgClipDir").value,
-      tempDir: el("cfgTempDir").value,
-      nicoJKLogDir: (el("cfgNicoJKLogDir")?.value || "").trim(),
-      stillCopyClipboard: el("stillClipboard").checked,
-      folderStructure: el("cfgFolderStructure").value,
-      customSubdirTemplate: el("cfgCustomSubdirTemplate").value,
-      customFilenameTemplate: el("cfgCustomFilenameTemplate").value,
-      capturePreset: capPreset,
-      autoCapturePreset: el("cfgAutoPreset").value,
-      autoCaptureIntervalMs: Math.round(Math.max(0.5, Number(el("cfgAutoIntervalSec").value) || 2.0) * 1000),
-      autoCaptureMode: el("cfgAutoMode").value,
-      autoCaptureSkipDuplicate: skipDup,
-      autoCaptureSkipBlack: skipDup,
-      embedSearchMetadata: el("cfgEmbedSearchMetadata").checked,
-      includeSceneInFilename: el("cfgIncludeSceneInFilename").checked,
-      maxRewindMinutes: Number(el("cfgMaxRewindMin")?.value || 30),
-      defaultDumpSeconds: Number(el("cfgDefaultDumpSec")?.value || 300),
-      ringBufferMB: Number(el("cfgRingBufferMB")?.value || 6144),
-      autoLocalAIMetadata: el("cfgAutoLocalAIMetadata") ? el("cfgAutoLocalAIMetadata").checked : true,
-      enableWebCharacterSearch: el("cfgEnableWebCharacterSearch") ? el("cfgEnableWebCharacterSearch").checked : true,
-      suppressLogos: (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true)),
-      subtitleFontName: el("cfgSubtitleFontName")?.value || "Yu Gothic UI",
-      subtitleFontSize: Number(el("cfgSubtitleFontSize")?.value || 64),
-      subtitleFontColor: el("cfgSubtitleFontColor")?.value || "#ffffff",
-      subtitleBgOpacity: Number(el("cfgSubtitleBgOpacity")?.value ?? 68) / 100,
-      localAIMode: el("cfgLocalAIMode")?.value || "llama_server",
-      localAIEndpoint: (el("cfgLocalAIEndpoint")?.value || "").trim(),
-      localAIModel: (el("cfgLocalAIModel")?.value || "Qwen3VL-4B-Instruct-Q4_K_M.gguf").trim(),
-      localAIIdleSec: Number(el("cfgLocalAIIdleSec")?.value || 180),
-      catalogDbPath: (el("cfgCatalogDbPath")?.value || "").trim(),
-    }, true);
-    if (ok) {
-      saveUiPrefs();
-      updateOptionSummaries();
-      showToast("設定を保存しました");
-      closeOptionsView();
+    const saveBtn = el("btnSaveSettings");
+    const origLabel = saveBtn.textContent;
+    saveBtn.disabled = true;
+    saveBtn.textContent = "保存中...";
+    setOptionsError("");
+    try {
+      const capPreset = el("cfgCapturePreset").value;
+      const ok = await saveSettingsPatch({
+        stillOutputDir: el("cfgStillDir").value,
+        gifOutputDir: el("cfgGifDir").value,
+        clipOutputDir: el("cfgClipDir").value,
+        tempDir: el("cfgTempDir").value,
+        subtitlesDir: (el("cfgSubtitlesDir")?.value || "").trim(),
+        nicoCommentsDir: (el("cfgNicoCommentsDir")?.value || "").trim(),
+        nicoJKLogDir: (el("cfgNicoJKLogDir")?.value || "").trim(),
+        autoFetchNicoComments: el("cfgAutoFetchNicoComments") ? el("cfgAutoFetchNicoComments").checked : true,
+        stillCopyClipboard: false,
+        folderStructure: el("cfgFolderStructure").value,
+        customSubdirTemplate: el("cfgCustomSubdirTemplate").value,
+        customFilenameTemplate: el("cfgCustomFilenameTemplate").value,
+        capturePreset: capPreset,
+        captureDelayMs: Number(el("cfgCaptureDelayMs")?.value || 300),
+        quickClipSeconds: Number(el("cfgQuickClipSec")?.value || 30),
+        autoCapturePreset: el("cfgAutoPreset").value,
+        autoCaptureIntervalMs: Math.round(Math.max(0.5, Number(el("cfgAutoIntervalSec").value) || 2.0) * 1000),
+        autoCaptureMode: el("cfgAutoMode").value,
+        autoCaptureSkipDuplicate: el("cfgAutoSkipDup").checked,
+        autoCaptureSkipBlack: el("cfgAutoSkipBlack") ? el("cfgAutoSkipBlack").checked : true,
+        autoCaptureDuplicateThreshold: Number(el("cfgAutoDupThresh")?.value ?? 3.5),
+        autoCaptureSceneThreshold: Number(el("cfgAutoSceneThresh")?.value ?? 12),
+        embedSearchMetadata: el("cfgEmbedSearchMetadata").checked,
+        includeSceneInFilename: el("cfgIncludeSceneInFilename").checked,
+        maxRewindMinutes: Number(el("cfgMaxRewindMin")?.value || 30),
+        defaultDumpSeconds: Number(el("cfgDefaultDumpSec")?.value || 300),
+        ringBufferMB: Number(el("cfgRingBufferMB")?.value || 6144),
+        autoLocalAIMetadata: el("cfgAutoLocalAIMetadata") ? el("cfgAutoLocalAIMetadata").checked : true,
+        enableWebCharacterSearch: el("cfgEnableWebCharacterSearch") ? el("cfgEnableWebCharacterSearch").checked : true,
+        suppressLogos: el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true,
+        subtitleFontName: el("cfgSubtitleFontName")?.value || "Yu Gothic UI",
+        subtitleFontSize: Number(el("cfgSubtitleFontSize")?.value || 64),
+        subtitleFontColor: el("cfgSubtitleFontColor")?.value || "#ffffff",
+        subtitleBgOpacity: Number(el("cfgSubtitleBgOpacity")?.value ?? 68) / 100,
+        localAIMode: el("cfgLocalAIMode")?.value || "llama_server",
+        localAIEndpoint: (el("cfgLocalAIEndpoint")?.value || "").trim(),
+        localAIModel: (el("cfgLocalAIModel")?.value || "Qwen3VL-4B-Instruct-Q4_K_M.gguf").trim(),
+        localAIIdleSec: Number(el("cfgLocalAIIdleSec")?.value || 180),
+        catalogDbPath: (el("cfgCatalogDbPath")?.value || "").trim(),
+      }, true);
+      if (ok) {
+        saveUiPrefs();
+        updateOptionSummaries();
+        showToast("設定を保存しました");
+        closeOptionsView();
+      }
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = origLabel;
     }
   });
 
@@ -3317,10 +3446,10 @@
           applyAudioReadyData(msg);
         } else if (msg.type === "nico_comments_ready" && msg.path === state.path) {
           refreshNicoComments();
-          showToast(`💬 ニコニコ字幕を自動保存しました (${msg.count || 0}件)`);
+          showToast(`ニコニココメントを自動保存しました (${msg.count || 0}件)`);
         } else if (msg.type === "subtitles_ready" && msg.path === state.path) {
           refreshSubtitleCues();
-          showToast(`💬 ARIB字幕を自動保存しました (${msg.count || 0}件)`);
+          showToast(`ARIB字幕を自動保存しました (${msg.count || 0}件)`);
         } else if (msg.type === "toast") {
           if (msg.result && (!state.loaded || (msg.source !== "instant" && msg.source !== "auto"))) {
             showResult(msg.result);
@@ -3331,7 +3460,7 @@
           if (msg.result && !state.loaded) showResult(msg.result);
         } else if (msg.type === "ai_metadata_ready") {
           const charLabel = Array.isArray(msg.characters) && msg.characters.length > 0 ? ` [${msg.characters.join("・")}]` : "";
-          showToast(`🤖 AIメタデータ追記完了${charLabel}: ${msg.filename}${msg.caption ? " — " + String(msg.caption).slice(0, 36) : ""}`);
+          showToast(`AIメタデータ追記完了${charLabel}: ${msg.filename}${msg.caption ? " — " + String(msg.caption).slice(0, 36) : ""}`);
           if (state.lastResult && state.lastResult.path === msg.path && el("resultStats") && !el("resultStats").textContent.includes("AIタグ済")) {
             el("resultStats").textContent += charLabel ? ` · AIタグ済${charLabel}` : " · AIタグ済";
           }
@@ -3355,7 +3484,7 @@
           if (msg.error) {
             showToast("カタログスキャンエラー: " + msg.error);
           } else {
-            showToast(`📚 DuckDB スキャン完了: ${msg.count}件 (${msg.elapsedSec}s)`);
+            showToast(`DuckDB スキャン完了: ${msg.count}件 (${msg.elapsedSec}s)`);
           }
           if (state.activeView === "catalog") {
             loadCatalogFacets(el("catProgram")?.value || "");
@@ -3379,6 +3508,8 @@
 
   async function init() {
     loadUiPrefs();
+    syncPreviewOverlayToggles();
+    updateClipOverlayAvailability();
     try {
       const res = await fetch(`/api/state?instance=${INSTANCE_ID}`);
       const data = await res.json();
