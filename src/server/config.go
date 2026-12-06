@@ -359,7 +359,13 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 	var lines []string
 	if raw, err := os.ReadFile(iniPath); err == nil {
 		s := strings.ReplaceAll(string(raw), "\r\n", "\n")
-		lines = strings.Split(strings.TrimRight(s, "\n"), "\n")
+		trimmed := strings.TrimRight(s, "\n")
+		if strings.TrimSpace(trimmed) != "" {
+			lines = strings.Split(trimmed, "\n")
+		}
+	}
+	if len(lines) == 0 {
+		lines = []string{"[Settings]"}
 	}
 	fs := ResolveEffectiveStructure(&cfg, "", nil)
 	defaultTemp := filepath.Clean(filepath.Join(baseDir, "Temp"))
