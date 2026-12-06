@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -465,7 +466,7 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 			out = append(out, k+"="+updates[k])
 		}
 	}
-	return os.WriteFile(iniPath, []byte(strings.Join(out, "\n")+"\n"), 0644)
+	return atomicWriteFile(iniPath, []byte(strings.Join(out, "\n")+"\n"), 0644)
 }
 
 var (
@@ -887,6 +888,11 @@ func ResolveOutputPathParts(
 	return d, base, progDir, epDir
 }
 
+var (
+	outputPathMu        sync.Mutex
+	reservedOutputPaths = make(map[string]time.Time)
+)
+
 func BuildOutputPath(
 	outDir, ext, channel, event, tag string,
 	organizePtr *bool,
@@ -899,11 +905,26 @@ func BuildOutputPath(
 		return "", err
 	}
 	ext = strings.TrimPrefix(ext, ".")
+
+	outputPathMu.Lock()
+	defer outputPathMu.Unlock()
+
+	now := time.Now()
+	for k, ts := range reservedOutputPaths {
+		if now.Sub(ts) > 30*time.Second {
+			delete(reservedOutputPaths, k)
+		}
+	}
+
 	cand := filepath.Join(d, base+"."+ext)
 	idx := 2
 	for {
-		if _, err := os.Stat(cand); os.IsNotExist(err) {
-			return cand, nil
+		key := strings.ToLower(cand)
+		if _, reserved := reservedOutputPaths[key]; !reserved {
+			if _, err := os.Stat(cand); os.IsNotExist(err) {
+				reservedOutputPaths[key] = now
+				return cand, nil
+			}
 		}
 		cand = filepath.Join(d, fmt.Sprintf("%s_%d.%s", base, idx, ext))
 		idx++
@@ -1141,16 +1162,11 @@ func lessScore(a, b [3]int) bool {
 }
 
 func atomicWriteJSON(path string, v any) error {
-	_ = os.MkdirAll(filepath.Dir(path), 0755)
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := strings.TrimSuffix(path, filepath.Ext(path)) + ".tmp.json"
-	if err := os.WriteFile(tmp, b, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return atomicWriteFile(path, b, 0644)
 }
 
 func IsNumericASCII(s string) bool {

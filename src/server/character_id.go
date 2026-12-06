@@ -430,7 +430,7 @@ func SaveLearnedCharacterFromFile(program, charName, imagePath, traits string) (
 		list = append([]CastCandidate{cand}, list...)
 	}
 	if b, mErr := json.MarshalIndent(list, "", "  "); mErr == nil {
-		_ = os.WriteFile(idxPath, b, 0644)
+		_ = atomicWriteFile(idxPath, b, 0644)
 	}
 	logMsg("[char-learn] Saved learned portrait for %q (%s) -> %s", name, prog, filepath.Base(portraitPath))
 	return cand, nil

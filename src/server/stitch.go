@@ -1743,25 +1743,8 @@ func ExportStitch(
 		return nil, err
 	}
 
-	if ext == "png" {
-		if metaVal != nil {
-			rawPNG = EmbedPNGMetadata(rawPNG, *metaVal)
-		}
-		if err := os.WriteFile(outPath, rawPNG, 0644); err != nil {
-			return nil, err
-		}
-	} else {
-		convArgs := append([]string{"-i", workPNG}, encArgs...)
-		convArgs = append(convArgs, outPath)
-		if err := runFFmpeg(convArgs...); err != nil {
-			return nil, err
-		}
-		if metaVal != nil {
-			_ = EmbedMetadataOnFile(outPath, ext, *metaVal)
-		}
-	}
-	if metaVal != nil {
-		_ = os.Chtimes(outPath, metaVal.DT, metaVal.DT)
+	if err := writeStillOutputFile(outPath, ext, workPNG, rawPNG, encArgs, metaVal); err != nil {
+		return nil, err
 	}
 
 	copied := false

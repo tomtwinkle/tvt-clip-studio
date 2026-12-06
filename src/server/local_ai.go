@@ -1010,7 +1010,10 @@ func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
 	}
 	metaVal := BuildStillMetadata(job.Channel, job.Event, job.DT, w, h, &sc, mergedNote, mergedTags, job.TimeSec, job.IsLive, job.RangeText)
 
-	// Re-read current bytes so we embed cleanly & atomically while preserving DT mtime
+	// Re-read current bytes so we embed cleanly & atomically under per-file lock while preserving DT mtime
+	unlock := lockFilePath(job.FilePath)
+	defer unlock()
+
 	curRaw, err := os.ReadFile(job.FilePath)
 	if err != nil {
 		return
@@ -1027,13 +1030,7 @@ func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
 		return
 	}
 
-	tmpPath := job.FilePath + ".aitmp"
-	if err := os.WriteFile(tmpPath, outBytes, 0644); err != nil {
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := os.Rename(tmpPath, job.FilePath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := atomicWriteFile(job.FilePath, outBytes, 0644); err != nil {
 		return
 	}
 	_ = os.Chtimes(job.FilePath, metaVal.DT, metaVal.DT)

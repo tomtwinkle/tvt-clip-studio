@@ -1057,6 +1057,12 @@ func CopyGIFMetadataWithOptions(srcPath, dstPath string, includeXMP bool) error 
 }
 
 func EmbedMetadataOnFile(filePath, ext string, m StillMetadata) error {
+	unlock := lockFilePath(filePath)
+	defer unlock()
+
+	if strings.EqualFold(strings.TrimPrefix(ext, "."), "gif") {
+		return EmbedGIFMetadata(filePath, m)
+	}
 	raw, err := os.ReadFile(filePath)
 	if err != nil {
 		return err
@@ -1069,12 +1075,13 @@ func EmbedMetadataOnFile(filePath, ext string, m StillMetadata) error {
 		out = EmbedJPEGMetadata(raw, m)
 	case "webp":
 		out = EmbedWebPMetadata(raw, m)
-	case "gif":
-		return EmbedGIFMetadata(filePath, m)
 	default:
 		return nil
 	}
-	if err := os.WriteFile(filePath, out, 0644); err != nil {
+	if len(out) == 0 {
+		return fmt.Errorf("empty metadata output for %s", filePath)
+	}
+	if err := atomicWriteFile(filePath, out, 0644); err != nil {
 		return err
 	}
 	_ = os.Chtimes(filePath, m.DT, m.DT)

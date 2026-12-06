@@ -279,7 +279,7 @@ func SaveNicoCommentsForMedia(cfg StudioConfig, mediaPath, channel, event string
 	if err != nil {
 		return "", nil, err
 	}
-	if err := os.WriteFile(outPath, b, 0644); err != nil {
+	if err := atomicWriteFile(outPath, b, 0644); err != nil {
 		return "", nil, err
 	}
 	return outPath, comments, nil
@@ -648,7 +648,7 @@ func saveNicoCommentsStruct(cfg StudioConfig, mediaPath, channel, event, source 
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(outPath, b, 0644); err != nil {
+	if err := atomicWriteFile(outPath, b, 0644); err != nil {
 		return "", err
 	}
 	return outPath, nil

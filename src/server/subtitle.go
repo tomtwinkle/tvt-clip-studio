@@ -692,10 +692,10 @@ func SaveARIBSubtitlesForMedia(cfg StudioConfig, mediaPath, channel, event strin
 	if err != nil {
 		return "", "", err
 	}
-	if err := os.WriteFile(jsonPath, b, 0644); err != nil {
+	if err := atomicWriteFile(jsonPath, b, 0644); err != nil {
 		return "", "", err
 	}
-	if err := os.WriteFile(srtPath, []byte(FormatCuesToSRT(cues)), 0644); err != nil {
+	if err := atomicWriteFile(srtPath, []byte(FormatCuesToSRT(cues)), 0644); err != nil {
 		return "", jsonPath, err
 	}
 	return srtPath, jsonPath, nil
@@ -1163,8 +1163,7 @@ func BuildShiftedARIBASS(probe MediaProbe, cfg StudioConfig, startSec, endSec fl
 	} else if probe.HasSubtitles || probe.SubtitleStreamIndex != nil || probe.SubtitlePID > 0 {
 		if ex, err := ExtractARIBSubtitlesASS(probe); err == nil && strings.Contains(ex, "Dialogue:") {
 			rawASS = ex
-			_ = os.MkdirAll(dir, 0755)
-			_ = os.WriteFile(assCachePath, []byte(ex), 0644)
+			_ = atomicWriteFile(assCachePath, []byte(ex), 0644)
 		}
 	}
 	if shifted := ShiftASSToWindow(rawASS, startSec, endSec); shifted != "" {

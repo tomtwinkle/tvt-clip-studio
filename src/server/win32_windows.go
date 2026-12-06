@@ -46,6 +46,7 @@ var (
 	procOpenProcess         = modKernel32.NewProc("OpenProcess")
 	procWaitForSingleObject = modKernel32.NewProc("WaitForSingleObject")
 	procCloseHandle         = modKernel32.NewProc("CloseHandle")
+	procGetDiskFreeSpaceExW = modKernel32.NewProc("GetDiskFreeSpaceExW")
 
 	procOpenClipboard            = modUser32.NewProc("OpenClipboard")
 	procEmptyClipboard           = modUser32.NewProc("EmptyClipboard")
@@ -74,6 +75,38 @@ func hideCmdWindow(cmd *exec.Cmd) {
 		HideWindow:    true,
 		CreationFlags: createNoWindow,
 	}
+}
+
+func diskFreeBytes(dir string) (uint64, bool) {
+	cur := filepath.Clean(strings.TrimSpace(dir))
+	for cur != "" && cur != "." {
+		if st, err := os.Stat(cur); err == nil && st.IsDir() {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if cur == "" || cur == "." {
+		return 0, false
+	}
+	ptr, err := syscall.UTF16PtrFromString(cur)
+	if err != nil {
+		return 0, false
+	}
+	var freeAvail uint64
+	r1, _, _ := procGetDiskFreeSpaceExW.Call(
+		uintptr(unsafe.Pointer(ptr)),
+		uintptr(unsafe.Pointer(&freeAvail)),
+		0,
+		0,
+	)
+	if r1 == 0 {
+		return 0, false
+	}
+	return freeAvail, true
 }
 
 func imageToDIB24(img image.Image) []byte {

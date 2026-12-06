@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -548,12 +549,17 @@ func splitMJPEG(raw []byte) [][]byte {
 
 func runFFmpegPipe(args ...string) ([]byte, error) {
 	fullArgs := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, args...)
-	cmd := exec.Command("ffmpeg", fullArgs...)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffmpeg", fullArgs...)
 	hideCmdWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("ffmpeg timed out after %v", defaultCmdTimeout)
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if len(msg) > 300 {
 			msg = msg[:300]

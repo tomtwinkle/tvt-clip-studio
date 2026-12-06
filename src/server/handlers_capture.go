@@ -270,8 +270,21 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		if len(segs) > 0 {
 			rStart, rEnd = segs[0].Start, segs[len(segs)-1].End
 		}
-		dlg, dSrc := s.resolveDialogueRange(st.Probe, rStart, rEnd, explicitDlg)
+		dlg := strings.TrimSpace(explicitDlg)
+		dSrc := ""
+		if dlg != "" {
+			dSrc = "manual"
+		}
 		s.enqueueCatalogFromResult(res, "gif", st.ChannelName, st.EventName, dlg, dSrc, "", st.Path, &rStart)
+		if dlg == "" && st.Probe.HasSubtitles && s.catalog != nil {
+			if fp, _ := res["path"].(string); fp != "" {
+				go func(pr MediaProbe, a, b float64, outFile string) {
+					if resolved, rSrc := s.resolveDialogueRange(pr, a, b, ""); resolved != "" {
+						s.catalog.EnqueueDialogueUpdate(outFile, resolved, rSrc)
+					}
+				}(st.Probe, rStart, rEnd, fp)
+			}
+		}
 		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
 		writeJSON(w, 200, res)
 	})
@@ -437,8 +450,21 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		dlg, dSrc := s.resolveDialogueRange(st.Probe, sStart, sEnd, explicitDlg)
+		dlg := strings.TrimSpace(explicitDlg)
+		dSrc := ""
+		if dlg != "" {
+			dSrc = "manual"
+		}
 		s.enqueueCatalogFromResult(res, "panorama", st.ChannelName, st.EventName, dlg, dSrc, sceneNoteVal, st.Path, &sStart)
+		if dlg == "" && st.Probe.HasSubtitles && s.catalog != nil {
+			if fp, _ := res["path"].(string); fp != "" {
+				go func(pr MediaProbe, a, b float64, outFile string) {
+					if resolved, rSrc := s.resolveDialogueRange(pr, a, b, ""); resolved != "" {
+						s.catalog.EnqueueDialogueUpdate(outFile, resolved, rSrc)
+					}
+				}(st.Probe, sStart, sEnd, fp)
+			}
+		}
 		s.maybeEnqueueAI(res, instID, jsonBool(body, "skipAutoAI", false))
 		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
 		writeJSON(w, 200, res)

@@ -92,9 +92,8 @@ func SaveLogoProfile(baseDir, channel string, w, h int, regions []LogoRegion) {
 	logoProfileMu.Unlock()
 
 	dir := filepath.Join(baseDir, "Data")
-	_ = os.MkdirAll(dir, 0755)
 	if b, err := json.MarshalIndent(list, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(dir, "logo_profiles.json"), b, 0644)
+		_ = atomicWriteFile(filepath.Join(dir, "logo_profiles.json"), b, 0644)
 	}
 }
 
@@ -558,6 +557,50 @@ func BuildFFmpegDelogoChain(boxes []image.Rectangle, w, h int) string {
 
 // DetectCornerLogoBoxesFromMedia samples multiple frames across the video to detect ONLY
 // persistent semi-transparent station watermarks (rejecting opaque/changing telops).
+var (
+	mediaLogoBoxMu    sync.RWMutex
+	mediaLogoBoxCache = make(map[string][]image.Rectangle)
+)
+
+// ResolveCornerLogoBoxes returns corner station logo bounding boxes by consulting:
+// (1) persistent per-channel logo_profiles cache, (2) in-memory per-file media cache,
+// and only finally multi-frame temporal detection via FFmpeg.
+func ResolveCornerLogoBoxes(channel string, probe MediaProbe, deint string) []image.Rectangle {
+	if regs, ok := GetCachedLogoRegions(channel, probe.DisplayWidth, probe.DisplayHeight); ok && len(regs) > 0 {
+		out := make([]image.Rectangle, 0, len(regs))
+		for _, rg := range regs {
+			out = append(out, image.Rect(rg.X, rg.Y, rg.X+rg.W, rg.Y+rg.H))
+		}
+		return out
+	}
+	cleanPath := strings.TrimSpace(probe.Path)
+	if cleanPath == "" || probe.DisplayWidth <= 0 || probe.DisplayHeight <= 0 || probe.Duration < 3.0 {
+		return nil
+	}
+	var cacheKey string
+	if st, err := os.Stat(cleanPath); err == nil && st != nil {
+		cacheKey = fmt.Sprintf("%s|%d|%d|%s", strings.ToLower(filepath.Clean(cleanPath)), st.Size(), st.ModTime().UnixNano(), deint)
+		mediaLogoBoxMu.RLock()
+		if cached, ok := mediaLogoBoxCache[cacheKey]; ok {
+			mediaLogoBoxMu.RUnlock()
+			return append([]image.Rectangle{}, cached...)
+		}
+		mediaLogoBoxMu.RUnlock()
+	}
+
+	boxes := DetectCornerLogoBoxesFromMedia(probe, 0, deint)
+	if cacheKey != "" {
+		mediaLogoBoxMu.Lock()
+		if len(mediaLogoBoxCache) >= 64 {
+			mediaLogoBoxCache = make(map[string][]image.Rectangle)
+		}
+		mediaLogoBoxCache[cacheKey] = append([]image.Rectangle{}, boxes...)
+		mediaLogoBoxMu.Unlock()
+	}
+	return boxes
+}
+
+// DetectCornerLogoBoxesFromMedia extracts corner bounding boxes of static watermarks in probe.
 func DetectCornerLogoBoxesFromMedia(probe MediaProbe, t float64, deint string) []image.Rectangle {
 	masks := DetectStaticLogoMasksFromMedia(probe, deint)
 	if len(masks) == 0 {
@@ -571,7 +614,7 @@ func DetectCornerLogoBoxesFromMedia(probe MediaProbe, t float64, deint string) [
 }
 
 // DetectStaticLogoMasksFromMedia extracts up to 6 temporally separated frames across probe.Duration
-// and runs multi-frame temporal watermark detection.
+// in bounded parallel workers and runs multi-frame temporal watermark detection.
 func DetectStaticLogoMasksFromMedia(probe MediaProbe, deint string) []LogoMask {
 	if strings.TrimSpace(probe.Path) == "" || probe.DisplayWidth <= 0 || probe.DisplayHeight <= 0 || probe.Duration < 3.0 {
 		return nil
@@ -580,24 +623,41 @@ func DetectStaticLogoMasksFromMedia(probe MediaProbe, deint string) []LogoMask {
 	deintFlt := BuildFFmpegDeintFilter(deint)
 	vf := fmt.Sprintf("%s,scale=%d:%d:flags=bilinear", deintFlt, probe.DisplayWidth, probe.DisplayHeight)
 
-	sampleCount := 6
-	var frames []*image.NRGBA
+	const sampleCount = 6
+	results := make([]*image.NRGBA, sampleCount)
+	sem := make(chan struct{}, 3)
+	var wg sync.WaitGroup
 	for i := 0; i < sampleCount; i++ {
-		frac := (float64(i) + 0.5) / float64(sampleCount)
-		ts := probe.Duration * frac
-		preSS := math.Max(0, ts-0.6)
-		relSS := math.Max(0, ts-preSS)
-		raw, err := runFFmpegPipe(
-			"-analyzeduration", "8000000", "-probesize", "10000000",
-			"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
-			"-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn",
-			"-f", "image2pipe", "-vcodec", "png", "pipe:1",
-		)
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-		if im, _, dErr := image.Decode(bytes.NewReader(raw)); dErr == nil {
-			frames = append(frames, toNRGBA(im))
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			frac := (float64(idx) + 0.5) / float64(sampleCount)
+			ts := probe.Duration * frac
+			preSS := math.Max(0, ts-0.6)
+			relSS := math.Max(0, ts-preSS)
+			raw, err := runFFmpegPipe(
+				"-analyzeduration", "8000000", "-probesize", "10000000",
+				"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
+				"-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn",
+				"-f", "image2pipe", "-vcodec", "png", "pipe:1",
+			)
+			if err != nil || len(raw) == 0 {
+				return
+			}
+			if im, _, dErr := image.Decode(bytes.NewReader(raw)); dErr == nil {
+				results[idx] = toNRGBA(im)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	var frames []*image.NRGBA
+	for _, f := range results {
+		if f != nil {
+			frames = append(frames, f)
 		}
 	}
 	if len(frames) < 3 {
