@@ -2036,9 +2036,9 @@
     const d = await res.json();
     if (!res.ok || !d.ok) {
       const errMsg = d.error || "設定の保存に失敗しました";
+      if (state.activeView !== "options") syncSaveCardFromSettings();
       setOptionsError(errMsg);
       showToast(errMsg);
-      syncSaveCardFromSettings();
       await refreshPathPreview();
       return false;
     }
@@ -2304,6 +2304,7 @@
     const t = typeof tSec === "number" ? tSec : (state.displayedTime !== null ? state.displayedTime : state.t);
     const active = cues.filter((c) => c.start <= t + 0.05 && t < c.end - 0.02);
     const maxStart = active.reduce((mx, c) => (c.start > mx ? c.start : mx), -1);
+    const defaultColor = el("cfgSubtitleFontColor")?.value || state.settings?.subtitleFontColor || "#FFFFFF";
     const items = [];
     const seenKey = new Set();
     for (const c of active) {
@@ -2316,7 +2317,7 @@
       const key = `${txt}|${px.toFixed(1)}|${py.toFixed(1)}`;
       if (txt && !seenKey.has(key)) {
         seenKey.add(key);
-        items.push({ text: txt, color: c.color || "#FFFFFF", posX: px, posY: py, fontScale: fs > 0 ? fs : 1.0, align: an });
+        items.push({ text: txt, color: c.color || defaultColor, posX: px, posY: py, fontScale: fs > 0 ? fs : 1.0, align: an });
       }
     }
     if (items.length === 0) {
