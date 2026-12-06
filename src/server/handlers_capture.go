@@ -1,0 +1,549 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+)
+
+func decodeTVTMetaHeader(r *http.Request) map[string]any {
+	meta := map[string]any{}
+	if hdr := r.Header.Get("X-TVT-Meta"); hdr != "" {
+		if raw, err := base64.StdEncoding.DecodeString(hdr); err == nil {
+			_ = json.Unmarshal(raw, &meta)
+		}
+	}
+	return meta
+}
+
+func (s *StudioServer) enqueueARIBDialogueAsync(tsBytes []byte, outFile, tmpDir string, svcID, vidPID, subPID int, delaySec float64) {
+	if outFile == "" || s.catalog == nil {
+		return
+	}
+	go func(raw []byte) {
+		if dlg := ExtractARIBDialogueFromTSBytesForService(raw, tmpDir, svcID, vidPID, subPID, delaySec); dlg != "" {
+			s.catalog.EnqueueDialogueUpdate(outFile, dlg, "arib_auto")
+		}
+	}(tsBytes)
+}
+
+func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/api/instant_capture", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		tsPath := jsonStr(body, "path", "")
+		tsBytes, err := os.ReadFile(tsPath)
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		s.mu.RLock()
+		cfg := s.cfg
+		s.mu.RUnlock()
+		preset := jsonStr(body, "preset", "")
+		if preset == "" {
+			preset = cfg.CapturePreset
+		}
+		var orgPtr *bool
+		if v, ok := body["organizeByProgram"]; ok && v != nil {
+			b := jsonBool(body, "organizeByProgram", true)
+			orgPtr = &b
+		}
+		chName := jsonStr(body, "channelName", "")
+		evName := jsonStr(body, "eventName", "")
+		// Never write to clipboard unless explicitly triggered by a clipboard copy button/key
+		copyClip := jsonBool(body, "explicitClipboard", false)
+		burnSub := jsonBool(body, "burnSubtitles", false)
+		suppressLogos := jsonBool(body, "suppressLogos", cfg.SuppressLogos)
+		var nicoList []NicoComment
+		if jsonBool(body, "burnNicoComments", false) {
+			_, nicoList = LoadNicoCommentsForMedia(cfg, tsPath)
+		}
+		svcID := jsonInt(body, "serviceId", 0)
+		vidPID := jsonInt(body, "videoPid", 0)
+		subPID := jsonInt(body, "subtitlePid", 0)
+		res, err := CaptureFromTSBytesWithOptions(
+			baseDir, tsBytes, cfg,
+			chName, evName,
+			svcID, vidPID, subPID, preset, "bwdif", "png", nil,
+			burnSub, suppressLogos, copyClip, false, "interval",
+			jsonStr(body, "outputDir", ""), orgPtr, jsonStr(body, "folderStructure", ""),
+			nicoList,
+		)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		s.enqueueCatalogFromResult(res, "still", chName, evName, "", "", "", tsPath, nil)
+		if fp, _ := res["path"].(string); fp != "" {
+			s.enqueueARIBDialogueAsync(tsBytes, fp, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
+		}
+		s.maybeEnqueueAI(res, instID, false)
+		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
+		s.broadcast(instID, map[string]any{
+			"type":    "toast",
+			"source":  "instant",
+			"message": fmt.Sprintf("静止画保存 (%vs): %s", res["elapsedSec"], res["path"]),
+			"result":  res,
+		})
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/capture_bytes", func(w http.ResponseWriter, r *http.Request) {
+		s.handleCaptureBytes(w, r, false)
+	})
+
+	mux.HandleFunc("/api/capture_subtitle_bytes", func(w http.ResponseWriter, r *http.Request) {
+		// Dedicated endpoint for TVTest [C] key: captures with ARIB subtitles burned in, without touching clipboard.
+		s.handleCaptureBytes(w, r, true)
+	})
+
+	mux.HandleFunc("/api/auto_status", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		inst := s.getOrCreateInstance(instID)
+		s.mu.Lock()
+		inst.AutoStatus.Active = jsonBool(body, "active", false)
+		inst.AutoStatus.Mode = jsonStr(body, "mode", s.cfg.AutoCaptureMode)
+		if jsonBool(body, "reset", false) {
+			inst.AutoStatus.Saved = 0
+			inst.AutoStatus.Skipped = 0
+			ClearAutoFingerprints()
+		}
+		autoCopy := inst.AutoStatus
+		s.mu.Unlock()
+		s.broadcast(instID, map[string]any{"type": "auto_status", "autoStatus": autoCopy})
+		writeJSON(w, 200, map[string]any{"ok": true, "autoStatus": autoCopy})
+	})
+
+	mux.HandleFunc("/api/quick_clip", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		p, err := ProbeMedia(jsonStr(body, "path", ""), jsonInt(body, "serviceId", 0), jsonInt(body, "videoPid", 0))
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		s.mu.RLock()
+		cfg := s.cfg
+		s.mu.RUnlock()
+		chName := jsonStr(body, "channelName", "")
+		evName := jsonStr(body, "eventName", "")
+		res, err := ExportClipWithMeta(p, cfg, chName, evName, 0, p.Duration, "nvenc_h264_60", nil, false, 17, jsonStr(body, "outputDir", ""), "", "", "", "クイック切り出し", []string{"動画切り出し"})
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		dlg, dSrc := s.resolveDialogueRange(p, 0, p.Duration, "")
+		s.enqueueCatalogFromResult(res, "video", chName, evName, dlg, dSrc, "クイック切り出し", p.Path, nil)
+		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
+		s.broadcast(instID, map[string]any{"type": "toast", "message": fmt.Sprintf("クイック切り出し完了: %s", res["filename"]), "result": res})
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/export/still", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		st, err := s.resolveSessionState(instID, jsonStr(body, "path", ""))
+		if err != nil || st == nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "No media loaded"})
+			return
+		}
+		var cropMap map[string]any
+		if c, ok := body["crop"].(map[string]any); ok {
+			cropMap = c
+		}
+		var tagsList []string
+		if arr, ok := body["sceneTags"].([]any); ok {
+			for _, it := range arr {
+				if str, ok := it.(string); ok {
+					tagsList = append(tagsList, str)
+				}
+			}
+		}
+		var embedPtr, incScenePtr *bool
+		if v, ok := body["embedMetadata"]; ok && v != nil {
+			b := jsonBool(body, "embedMetadata", true)
+			embedPtr = &b
+		}
+		if v, ok := body["includeSceneInFilename"]; ok && v != nil {
+			b := jsonBool(body, "includeSceneInFilename", false)
+			incScenePtr = &b
+		}
+		s.mu.RLock()
+		cfg := s.cfg
+		s.mu.RUnlock()
+		tVal := jsonFloat(body, "t", 0)
+		sceneNoteVal := jsonStr(body, "sceneNote", "")
+		explicitDlg := jsonStr(body, "dialogue", "")
+		suppressLogos := jsonBool(body, "suppressLogos", cfg.SuppressLogos)
+		var nicoList []NicoComment
+		if jsonBool(body, "burnNicoComments", false) {
+			_, nicoList = s.resolveNicoCommentsForSession(cfg, st)
+		}
+		res, err := ExportStillWithOptions(
+			baseDir, st.Probe, cfg, st.ChannelName, st.EventName,
+			tVal, jsonStr(body, "deint", "bwdif60"), jsonStr(body, "format", "png"),
+			cropMap, jsonBool(body, "burnSubtitles", false), suppressLogos, jsonBool(body, "copyClipboard", false),
+			jsonInt(body, "burstCount", 1), jsonStr(body, "outputDir", ""), jsonStr(body, "enhancePreset", ""),
+			jsonStr(body, "folderStructure", ""), st.CapturedAt, sceneNoteVal,
+			jsonStr(body, "sceneTags", ""), tagsList, embedPtr, incScenePtr, nicoList,
+		)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		dlg := strings.TrimSpace(explicitDlg)
+		dSrc := ""
+		if dlg != "" {
+			dSrc = "manual"
+		}
+		s.enqueueCatalogFromResult(res, "still", st.ChannelName, st.EventName, dlg, dSrc, sceneNoteVal, st.Path, &tVal)
+		if st.Probe.HasSubtitles && s.catalog != nil {
+			if fp, _ := res["path"].(string); fp != "" {
+				go func(pr MediaProbe, ts float64, ex, outFile string) {
+					if resolved, rSrc := s.resolveDialogueAt(pr, ts, ex); resolved != "" && resolved != ex {
+						s.catalog.EnqueueDialogueUpdate(outFile, resolved, rSrc)
+					}
+				}(st.Probe, tVal, dlg, fp)
+			}
+		}
+		s.maybeEnqueueAI(res, instID, jsonBool(body, "skipAutoAI", false))
+		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/export/gif", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		st, err := s.resolveSessionState(instID, jsonStr(body, "path", ""))
+		if err != nil || st == nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "No media loaded"})
+			return
+		}
+		var cropMap map[string]any
+		if c, ok := body["crop"].(map[string]any); ok {
+			cropMap = c
+		}
+		var segs []GifSegment
+		if rawSegs, ok := body["segments"].([]any); ok {
+			for _, it := range rawSegs {
+				if sm, ok := it.(map[string]any); ok {
+					segs = append(segs, GifSegment{
+						Start: jsonFloat(sm, "start", 0),
+						End:   jsonFloat(sm, "end", 0),
+					})
+				}
+			}
+		}
+		s.mu.RLock()
+		cfg := s.cfg
+		s.mu.RUnlock()
+		gStart := jsonFloat(body, "start", 0)
+		gEnd := jsonFloat(body, "end", 3)
+		explicitDlg := jsonStr(body, "dialogue", "")
+		suppressLogos := jsonBool(body, "suppressLogos", cfg.SuppressLogos)
+		var nicoList []NicoComment
+		if jsonBool(body, "burnNicoComments", false) {
+			_, nicoList = s.resolveNicoCommentsForSession(cfg, st)
+		}
+		res, err := ExportGIFWithOptions(
+			baseDir, st.Probe, cfg, st.ChannelName, st.EventName,
+			gStart, gEnd,
+			jsonStr(body, "encoder", "gifski"), jsonStr(body, "deint", "ivtc24"),
+			jsonInt(body, "fps", 24), jsonInt(body, "width", 720), jsonInt(body, "quality", 95),
+			jsonFloat(body, "speed", 1.0), jsonBool(body, "boomerang", false),
+			cropMap, jsonBool(body, "burnSubtitles", false), suppressLogos,
+			jsonStr(body, "outputDir", ""), jsonStr(body, "folderStructure", ""),
+			segs, jsonStr(body, "compressLevel", "balanced"), jsonFloat(body, "maxSizeMB", 0),
+			st.CapturedAt, jsonBool(body, "xCompatible", true), nicoList,
+		)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		rStart, rEnd := gStart, gEnd
+		if len(segs) > 0 {
+			rStart, rEnd = segs[0].Start, segs[len(segs)-1].End
+		}
+		dlg, dSrc := s.resolveDialogueRange(st.Probe, rStart, rEnd, explicitDlg)
+		s.enqueueCatalogFromResult(res, "gif", st.ChannelName, st.EventName, dlg, dSrc, "", st.Path, &rStart)
+		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/compress_gif", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		p := strings.TrimSpace(jsonStr(body, "path", ""))
+		if p == "" {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "GIF path is required"})
+			return
+		}
+		s.mu.RLock()
+		cfg := s.cfg
+		s.mu.RUnlock()
+		res, err := CompressExistingGIF(baseDir, p, cfg, jsonFloat(body, "maxSizeMB", 15.0), jsonStr(body, "compressLevel", "high"), jsonBool(body, "xCompatible", true))
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		var pCh, pEv, pDlg, pDSrc, pNote, pSrcPath string
+		var pSrcT *float64
+		if s.catalog != nil {
+			if par, gErr := s.catalog.GetByID(CanonicalFileID(p)); gErr == nil && par != nil {
+				pCh = par.Channel
+				pEv = par.EventRaw
+				pDlg = par.Dialogue
+				pDSrc = par.DialogueSource
+				pNote = par.SceneNote
+				pSrcPath = par.SourcePath
+				pSrcT = par.SourceTimeSec
+			}
+		}
+		s.enqueueCatalogFromResult(res, "gif", pCh, pEv, pDlg, pDSrc, pNote, pSrcPath, pSrcT)
+		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/export/clip", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		st, err := s.resolveSessionState(instID, jsonStr(body, "path", ""))
+		if err != nil || st == nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "No media loaded"})
+			return
+		}
+		var cropMap map[string]any
+		if c, ok := body["crop"].(map[string]any); ok {
+			cropMap = c
+		}
+		cStart := jsonFloat(body, "start", 0)
+		cEnd := jsonFloat(body, "end", 5)
+		explicitDlg := jsonStr(body, "dialogue", "")
+		sceneNoteVal := jsonStr(body, "sceneNote", "")
+		dlg, dSrc := s.resolveDialogueRange(st.Probe, cStart, cEnd, explicitDlg)
+		s.mu.RLock()
+		cfg := s.cfg
+		s.mu.RUnlock()
+		suppressLogos := jsonBool(body, "suppressLogos", cfg.SuppressLogos)
+		var nicoList []NicoComment
+		if jsonBool(body, "burnNicoComments", false) {
+			_, nicoList = s.resolveNicoCommentsForSession(cfg, st)
+		}
+		res, err := ExportClipWithFullOptions(
+			st.Probe, cfg, st.ChannelName, st.EventName,
+			cStart, cEnd,
+			jsonStr(body, "preset", "nvenc_h264_60"), cropMap,
+			jsonBool(body, "burnSubtitles", false), suppressLogos, jsonInt(body, "cq", 17),
+			jsonStr(body, "outputDir", ""), jsonStr(body, "folderStructure", ""),
+			st.CapturedAt, dlg, sceneNoteVal, nil, nicoList,
+		)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		s.enqueueCatalogFromResult(res, "video", st.ChannelName, st.EventName, dlg, dSrc, sceneNoteVal, st.Path, &cStart)
+		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/detect_scroll_scenes", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		st, err := s.resolveSessionState(instID, jsonStr(body, "path", ""))
+		if err != nil || st == nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "No media loaded"})
+			return
+		}
+		startSec := jsonFloat(body, "start", 0)
+		endSec := jsonFloat(body, "end", 0)
+		suppressLogos := jsonBool(body, "suppressLogos", true)
+		cands, err := DetectScrollScenes(st.Probe, startSec, endSec, suppressLogos)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"ok":         true,
+			"candidates": cands,
+			"count":      len(cands),
+		})
+	})
+
+	mux.HandleFunc("/api/export/stitch", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		st, err := s.resolveSessionState(instID, jsonStr(body, "path", ""))
+		if err != nil || st == nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "No media loaded"})
+			return
+		}
+		var cropMap map[string]any
+		if c, ok := body["crop"].(map[string]any); ok {
+			cropMap = c
+		}
+		var tagsList []string
+		for _, key := range []string{"sceneTags", "tags"} {
+			if arr, ok := body[key].([]any); ok {
+				for _, it := range arr {
+					if str, ok := it.(string); ok {
+						tagsList = append(tagsList, str)
+					}
+				}
+			}
+		}
+		var embedPtr, incScenePtr *bool
+		if v, ok := body["embedMetadata"]; ok && v != nil {
+			b := jsonBool(body, "embedMetadata", true)
+			embedPtr = &b
+		}
+		if v, ok := body["includeSceneInFilename"]; ok && v != nil {
+			b := jsonBool(body, "includeSceneInFilename", false)
+			incScenePtr = &b
+		}
+		preset := jsonStr(body, "enhancePreset", "")
+		if preset == "" {
+			preset = jsonStr(body, "preset", "")
+		}
+		fmtName := jsonStr(body, "format", "")
+		if fmtName == "" {
+			fmtName = jsonStr(body, "fmt", "png")
+		}
+		s.mu.RLock()
+		cfg := s.cfg
+		s.mu.RUnlock()
+		sStart := jsonFloat(body, "start", 0)
+		sEnd := jsonFloat(body, "end", 0)
+		sceneNoteVal := jsonStr(body, "sceneNote", "")
+		explicitDlg := jsonStr(body, "dialogue", "")
+		res, err := ExportStitch(
+			baseDir, st.Probe, cfg, st.ChannelName, st.EventName,
+			sStart, sEnd,
+			jsonFloat(body, "sampleFps", 12), jsonStr(body, "deint", "bwdif30"),
+			preset, fmtName, cropMap,
+			jsonBool(body, "burnSubtitles", false),
+			jsonBool(body, "suppressLogos", cfg.SuppressLogos),
+			jsonBool(body, "autoCrop", true),
+			jsonBool(body, "copyClipboard", false),
+			jsonStr(body, "outputDir", ""), jsonStr(body, "folderStructure", ""),
+			st.CapturedAt, sceneNoteVal, jsonStr(body, "sceneTags", ""),
+			tagsList, embedPtr, incScenePtr,
+		)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		dlg, dSrc := s.resolveDialogueRange(st.Probe, sStart, sEnd, explicitDlg)
+		s.enqueueCatalogFromResult(res, "panorama", st.ChannelName, st.EventName, dlg, dSrc, sceneNoteVal, st.Path, &sStart)
+		s.maybeEnqueueAI(res, instID, jsonBool(body, "skipAutoAI", false))
+		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
+		writeJSON(w, 200, res)
+	})
+}
+
+func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request, forceBurnSub bool) {
+	meta := decodeTVTMetaHeader(r)
+	tsBytes, err := io.ReadAll(io.LimitReader(r.Body, 48*1024*1024))
+	if err != nil || len(tsBytes) < 188*10 {
+		writeJSON(w, 400, map[string]any{"ok": false, "error": "Empty or too-small TS payload"})
+		return
+	}
+	instID := parseInstanceID(r, meta)
+	inst := s.getOrCreateInstance(instID)
+	s.mu.RLock()
+	cfg := s.cfg
+	s.mu.RUnlock()
+
+	isAuto := !forceBurnSub && jsonBool(meta, "isAuto", false)
+	autoMode := "interval"
+	if !forceBurnSub {
+		autoMode = jsonStr(meta, "autoMode", cfg.AutoCaptureMode)
+	}
+	preset := jsonStr(meta, "preset", "")
+	if preset == "" {
+		if isAuto {
+			preset = cfg.AutoCapturePreset
+		} else {
+			preset = cfg.CapturePreset
+		}
+	}
+	// Pressing V/C alone must NOT copy to clipboard; require explicitClipboard=true
+	copyClip := false
+	if !isAuto {
+		copyClip = jsonBool(meta, "explicitClipboard", false)
+	}
+	burnSub := forceBurnSub || jsonBool(meta, "burnSubtitles", false)
+	suppressLogos := jsonBool(meta, "suppressLogos", cfg.SuppressLogos)
+	var orgPtr *bool
+	if v, ok := meta["organizeByProgram"]; ok && v != nil {
+		b := jsonBool(meta, "organizeByProgram", true)
+		orgPtr = &b
+	}
+	chName := jsonStr(meta, "channelName", "")
+	evName := jsonStr(meta, "eventName", "")
+	svcID := jsonInt(meta, "serviceId", 0)
+	vidPID := jsonInt(meta, "videoPid", 0)
+	subPID := jsonInt(meta, "subtitlePid", 0)
+	res, err := CaptureFromTSBytesWithOptions(
+		baseDir, tsBytes, cfg,
+		chName, evName,
+		svcID, vidPID, subPID, preset, "bwdif", "png", nil,
+		burnSub, suppressLogos, copyClip, isAuto, autoMode,
+		jsonStr(meta, "outputDir", ""), orgPtr, jsonStr(meta, "folderStructure", ""),
+		nil,
+	)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.enqueueCatalogFromResult(res, "still", chName, evName, "", "", "", "", nil)
+	if fp, _ := res["path"].(string); fp != "" {
+		if sk, _ := res["skipped"].(bool); !sk {
+			s.enqueueARIBDialogueAsync(tsBytes, fp, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
+		}
+	}
+	s.maybeEnqueueAI(res, instID, false)
+	if isAuto {
+		s.mu.Lock()
+		inst.AutoStatus.Active = true
+		inst.AutoStatus.Mode = autoMode
+		if sk, _ := res["skipped"].(bool); sk {
+			inst.AutoStatus.Skipped++
+			autoCopy := inst.AutoStatus
+			s.mu.Unlock()
+			s.broadcast(instID, map[string]any{"type": "auto_status", "autoStatus": autoCopy})
+			writeJSON(w, 200, res)
+			return
+		}
+		inst.AutoStatus.Saved++
+		inst.AutoStatus.LastFile, _ = res["filename"].(string)
+		autoCopy := inst.AutoStatus
+		s.mu.Unlock()
+		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
+		s.broadcast(instID, map[string]any{
+			"type":       "auto_status",
+			"source":     "auto",
+			"autoStatus": autoCopy,
+			"result":     res,
+			"message":    fmt.Sprintf("自動連写保存: %s", res["path"]),
+		})
+		writeJSON(w, 200, res)
+		return
+	}
+	res["previewUrl"] = s.registerOutputToken(res["path"].(string))
+	toastPrefix := "高画質キャプチャ"
+	if forceBurnSub {
+		toastPrefix = "字幕付きキャプチャ"
+	}
+	s.broadcast(instID, map[string]any{
+		"type":    "toast",
+		"source":  "instant",
+		"message": fmt.Sprintf("%s (%vs): %s", toastPrefix, res["elapsedSec"], res["path"]),
+		"result":  res,
+	})
+	writeJSON(w, 200, res)
+}

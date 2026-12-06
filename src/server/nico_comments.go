@@ -362,7 +362,7 @@ func GenerateNicoASS(comments []NicoComment, width, height int, startSec, endSec
 		opacity = 0.85
 	}
 	alphaHex := fmt.Sprintf("%02X", int(math.Round((1.0-opacity)*255.0)))
-	baseFontSize := maxInt(20, int(math.Round(float64(height)/16.5)))
+	baseFontSize := max(20, int(math.Round(float64(height)/16.5)))
 	scrollDur := 4.2
 	fixedDur := 3.0
 
@@ -379,7 +379,7 @@ func GenerateNicoASS(comments []NicoComment, width, height int, startSec, endSec
 	b.WriteString("[Events]\n")
 	b.WriteString("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
 
-	lanes := maxInt(8, height/(baseFontSize+8))
+	lanes := max(8, height/(baseFontSize+8))
 	nakaLaneFreeAt := make([]float64, lanes)
 	ueLaneFreeAt := make([]float64, lanes)
 	shitaLaneFreeAt := make([]float64, lanes)
@@ -398,7 +398,7 @@ func GenerateNicoASS(comments []NicoComment, width, height int, startSec, endSec
 		case "big":
 			fs = int(math.Round(float64(baseFontSize) * 1.32))
 		case "small":
-			fs = maxInt(16, int(math.Round(float64(baseFontSize)*0.74)))
+			fs = max(16, int(math.Round(float64(baseFontSize)*0.74)))
 		}
 		bgr := hexRGBToASSBGR(c.Color)
 		escTxt := escapeASSText(c.Text)

@@ -179,22 +179,22 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 	}
 	if v, ok := kv["RingBufferMB"]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
-			cfg.RingBufferMB = maxInt(64, minInt(8192, n))
+			cfg.RingBufferMB = max(64, min(8192, n))
 		}
 	}
 	if v, ok := kv["MaxRewindMinutes"]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
-			cfg.MaxRewindMinutes = maxInt(1, minInt(30, n))
+			cfg.MaxRewindMinutes = max(1, min(30, n))
 		}
 	}
 	if v, ok := kv["DefaultDumpSeconds"]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
-			cfg.DefaultDumpSeconds = maxInt(5, minInt(1800, n))
+			cfg.DefaultDumpSeconds = max(5, min(1800, n))
 		}
 	}
 	if v, ok := kv["QuickClipSeconds"]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
-			cfg.QuickClipSeconds = maxInt(3, minInt(1800, n))
+			cfg.QuickClipSeconds = max(3, min(1800, n))
 		}
 	}
 	if v := kv["StillOutputDir"]; v != "" {
@@ -282,7 +282,7 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 	}
 	if v, ok := kv["LocalAIIdleSec"]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
-			cfg.LocalAIIdleSec = maxInt(30, minInt(1800, n))
+			cfg.LocalAIIdleSec = max(30, min(1800, n))
 		}
 	}
 	rawTemp := kv["TempDir"]
@@ -336,7 +336,7 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 	}
 	if v, ok := kv["SubtitleFontSize"]; ok {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-			cfg.SubtitleFontSize = maxInt(20, minInt(140, n))
+			cfg.SubtitleFontSize = max(20, min(140, n))
 		}
 	}
 	if v := strings.TrimSpace(kv["SubtitleFontColor"]); v != "" {
@@ -399,10 +399,10 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"CatalogDBPath",
 	}
 	updates := map[string]string{
-		"RingBufferMB":             strconv.Itoa(maxInt(64, minInt(8192, cfg.RingBufferMB))),
-		"MaxRewindMinutes":         strconv.Itoa(maxInt(1, minInt(30, cfg.MaxRewindMinutes))),
-		"DefaultDumpSeconds":       strconv.Itoa(maxInt(5, minInt(1800, cfg.DefaultDumpSeconds))),
-		"QuickClipSeconds":         strconv.Itoa(maxInt(3, minInt(1800, cfg.QuickClipSeconds))),
+		"RingBufferMB":             strconv.Itoa(max(64, min(8192, cfg.RingBufferMB))),
+		"MaxRewindMinutes":         strconv.Itoa(max(1, min(30, cfg.MaxRewindMinutes))),
+		"DefaultDumpSeconds":       strconv.Itoa(max(5, min(1800, cfg.DefaultDumpSeconds))),
+		"QuickClipSeconds":         strconv.Itoa(max(3, min(1800, cfg.QuickClipSeconds))),
 		"StillOutputDir":           cfg.StillOutputDir,
 		"GifOutputDir":             cfg.GifOutputDir,
 		"ClipOutputDir":            cfg.ClipOutputDir,
@@ -425,7 +425,7 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"LocalAIMode":              cfg.LocalAIMode,
 		"LocalAIEndpoint":          cfg.LocalAIEndpoint,
 		"LocalAIModel":             cfg.LocalAIModel,
-		"LocalAIIdleSec":           strconv.Itoa(maxInt(30, minInt(1800, cfg.LocalAIIdleSec))),
+		"LocalAIIdleSec":           strconv.Itoa(max(30, min(1800, cfg.LocalAIIdleSec))),
 		"SuppressLogos":            bool01(cfg.SuppressLogos),
 		"EnableWebCharacterSearch": bool01(cfg.EnableWebCharacterSearch),
 		"NicoCommentsDir":          cfg.NicoCommentsDir,
@@ -433,7 +433,7 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"AutoFetchNicoComments":    bool01(cfg.AutoFetchNicoComments),
 		"SubtitlesDir":             cfg.SubtitlesDir,
 		"SubtitleFontName":         cfg.SubtitleFontName,
-		"SubtitleFontSize":         strconv.Itoa(maxInt(20, minInt(140, cfg.SubtitleFontSize))),
+		"SubtitleFontSize":         strconv.Itoa(max(20, min(140, cfg.SubtitleFontSize))),
 		"SubtitleFontColor":        cfg.SubtitleFontColor,
 		"SubtitleBgOpacity":        fmt.Sprintf("%.2f", cfg.SubtitleBgOpacity),
 	}

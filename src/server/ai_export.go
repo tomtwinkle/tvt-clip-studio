@@ -47,8 +47,8 @@ func NormalizeCrop(crop map[string]any, dispW, dispH int) *CropBox {
 		}
 		return 0
 	}
-	x := maxInt(0, getInt("x"))
-	y := maxInt(0, getInt("y"))
+	x := max(0, getInt("x"))
+	y := max(0, getInt("y"))
 	w := getInt("w")
 	h := getInt("h")
 	if w < 16 || h < 16 {
@@ -133,7 +133,7 @@ func imagesVisiblyDiffer(a, b image.Image) bool {
 	}
 	w, h := ab.Dx(), ab.Dy()
 	diffCnt := 0
-	step := maxInt(1, minInt(w, h)/120)
+	step := max(1, min(w, h)/120)
 	for y := 0; y < h; y += step {
 		for x := 0; x < w; x += step {
 			r1, g1, b1, _ := a.At(ab.Min.X+x, ab.Min.Y+y).RGBA()
@@ -183,8 +183,8 @@ func burnSubtitleTextWithDrawtext(tmpDir, inPNG, outPNG, text string, dispH int,
 	if baseFS < 20 || baseFS > 140 {
 		baseFS = 64
 	}
-	fs := maxInt(20, int(math.Round(float64(baseFS)*float64(dispH)/1080.0)))
-	marginBottom := maxInt(28, int(math.Round(float64(dispH)*0.055)))
+	fs := max(20, int(math.Round(float64(baseFS)*float64(dispH)/1080.0)))
+	marginBottom := max(28, int(math.Round(float64(dispH)*0.055)))
 	colHex := strings.TrimPrefix(strings.TrimSpace(cfg.SubtitleFontColor), "#")
 	if len(colHex) != 6 {
 		colHex = "FFFFFF"
@@ -244,10 +244,10 @@ func cropImageInMemory(img image.Image, cb *CropBox) *image.NRGBA {
 		return src
 	}
 	b := src.Bounds()
-	x0 := maxInt(b.Min.X, b.Min.X+cb.X)
-	y0 := maxInt(b.Min.Y, b.Min.Y+cb.Y)
-	x1 := minInt(b.Max.X, x0+cb.W)
-	y1 := minInt(b.Max.Y, y0+cb.H)
+	x0 := max(b.Min.X, b.Min.X+cb.X)
+	y0 := max(b.Min.Y, b.Min.Y+cb.Y)
+	x1 := min(b.Max.X, x0+cb.W)
+	y1 := min(b.Max.Y, y0+cb.H)
 	if x1 <= x0 || y1 <= y0 {
 		return src
 	}
@@ -276,7 +276,7 @@ func resizeNRGBABilinear(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
 			sy = 0
 		}
 		y0 := int(sy)
-		y1 := minInt(sh-1, y0+1)
+		y1 := min(sh-1, y0+1)
 		fy := sy - float64(y0)
 		ify := 1.0 - fy
 		row0 := y0 * src.Stride
@@ -288,7 +288,7 @@ func resizeNRGBABilinear(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
 				sx = 0
 			}
 			x0 := int(sx)
-			x1 := minInt(sw-1, x0+1)
+			x1 := min(sw-1, x0+1)
 			fx := sx - float64(x0)
 			ifx := 1.0 - fx
 			w00 := ifx * ify
@@ -775,25 +775,8 @@ func CaptureFromTSBytesWithOptions(
 	if err != nil {
 		return nil, err
 	}
-	if ext == "png" {
-		if metaVal != nil {
-			rawImgBytes = EmbedPNGMetadata(rawImgBytes, *metaVal)
-		}
-		if err := os.WriteFile(outPath, rawImgBytes, 0644); err != nil {
-			return nil, err
-		}
-	} else {
-		convArgs := append([]string{"-i", finalWorkPNG}, encArgs...)
-		convArgs = append(convArgs, outPath)
-		if err := runFFmpeg(convArgs...); err != nil {
-			return nil, err
-		}
-		if metaVal != nil {
-			_ = EmbedMetadataOnFile(outPath, ext, *metaVal)
-		}
-	}
-	if metaVal != nil {
-		_ = os.Chtimes(outPath, metaVal.DT, metaVal.DT)
+	if err := writeStillOutputFile(outPath, ext, finalWorkPNG, rawImgBytes, encArgs, metaVal); err != nil {
+		return nil, err
 	}
 
 	clipOK := false
@@ -1084,41 +1067,21 @@ func ExportStillWithOptions(
 		if err != nil {
 			return nil, err
 		}
-		if ext == "png" {
-			if modified || len(rawPNG) == 0 {
-				rawPNG, err = encodePNGFast(workImg)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if metaVal != nil {
-				rawPNG = EmbedPNGMetadata(rawPNG, *metaVal)
-			}
-			if err := os.WriteFile(outPath, rawPNG, 0644); err != nil {
+		if modified || len(rawPNG) == 0 {
+			rawPNG, err = encodePNGFast(workImg)
+			if err != nil {
 				return nil, err
-			}
-		} else {
-			finalSrc := filepath.Join(tmpWorkDir, "final_src.png")
-			if modified || len(rawPNG) == 0 {
-				rawPNG, err = encodePNGFast(workImg)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if err := os.WriteFile(finalSrc, rawPNG, 0644); err != nil {
-				return nil, err
-			}
-			convArgs := append([]string{"-i", finalSrc}, encArgs...)
-			convArgs = append(convArgs, outPath)
-			if err := runFFmpeg(convArgs...); err != nil {
-				return nil, err
-			}
-			if metaVal != nil {
-				_ = EmbedMetadataOnFile(outPath, ext, *metaVal)
 			}
 		}
-		if metaVal != nil {
-			_ = os.Chtimes(outPath, metaVal.DT, metaVal.DT)
+		srcPNG := ""
+		if ext != "png" {
+			srcPNG = filepath.Join(tmpWorkDir, "final_src.png")
+			if err := os.WriteFile(srcPNG, rawPNG, 0644); err != nil {
+				return nil, err
+			}
+		}
+		if err := writeStillOutputFile(outPath, ext, srcPNG, rawPNG, encArgs, metaVal); err != nil {
+			return nil, err
 		}
 		primaryPath = outPath
 		savedPaths = []string{outPath}
@@ -1427,15 +1390,15 @@ func enforceXGIFLimits(frames []string, fps, targetW, targetH int, boomerang boo
 	adjW := targetW
 	adjH := targetH
 	if adjW > 1280 {
-		adjH = maxInt(2, (int(math.Round(float64(1280)*float64(adjH)/float64(maxInt(1, adjW))))/2)*2)
+		adjH = max(2, (int(math.Round(float64(1280)*float64(adjH)/float64(max(1, adjW))))/2)*2)
 		adjW = 1280
 	}
 	if adjH > 1080 {
-		adjW = maxInt(120, (int(math.Round(float64(1080)*float64(adjW)/float64(maxInt(1, adjH))))/2)*2)
+		adjW = max(120, (int(math.Round(float64(1080)*float64(adjW)/float64(max(1, adjH))))/2)*2)
 		adjH = 1080
 	}
 
-	adjFPS := minInt(50, maxInt(1, fps))
+	adjFPS := min(50, max(1, fps))
 	adjFrames := subsampleFrames(frames, fps, adjFPS)
 	maxIn := 350
 	if boomerang {
@@ -1453,18 +1416,18 @@ func enforceXGIFLimits(frames []string, fps, targetW, targetH int, boomerang boo
 			}
 		}
 		adjFrames = sampled
-		adjFPS = maxInt(1, int(math.Round(float64(adjFPS)*float64(len(adjFrames))/float64(origN))))
+		adjFPS = max(1, int(math.Round(float64(adjFPS)*float64(len(adjFrames))/float64(origN))))
 	}
 
 	totalOut := calcOutFrames(len(adjFrames))
 	const maxTotalPixels int64 = 290_000_000
 	if int64(adjW)*int64(adjH)*int64(totalOut) > maxTotalPixels {
 		scale := math.Sqrt(float64(maxTotalPixels) / float64(int64(adjW)*int64(adjH)*int64(totalOut)))
-		newW := maxInt(120, (int(float64(adjW)*scale)/2)*2)
-		newH := maxInt(2, (int(math.Round(float64(newW)*float64(adjH)/float64(maxInt(1, adjW))))/2)*2)
+		newW := max(120, (int(float64(adjW)*scale)/2)*2)
+		newH := max(2, (int(math.Round(float64(newW)*float64(adjH)/float64(max(1, adjW))))/2)*2)
 		for int64(newW)*int64(newH)*int64(totalOut) > maxTotalPixels && newW > 120 {
 			newW -= 2
-			newH = maxInt(2, (int(math.Round(float64(newW)*float64(adjH)/float64(maxInt(1, adjW))))/2)*2)
+			newH = max(2, (int(math.Round(float64(newW)*float64(adjH)/float64(max(1, adjW))))/2)*2)
 		}
 		adjW, adjH = newW, newH
 	}
@@ -1479,18 +1442,18 @@ func enforceXGIFLimits(frames []string, fps, targetW, targetH int, boomerang boo
 func runGifskiEncode(gifskiExe string, frames []string, fpsVal, qualityVal, widthVal int, outPath string, boomerang, useExtra bool, lossyQ, motionQ *int) (int64, error) {
 	args := []string{
 		"--quiet", "--no-sort",
-		"-r", strconv.Itoa(maxInt(1, fpsVal)),
-		"-Q", strconv.Itoa(maxInt(1, minInt(100, qualityVal))),
-		"-W", strconv.Itoa(maxInt(120, widthVal)),
+		"-r", strconv.Itoa(max(1, fpsVal)),
+		"-Q", strconv.Itoa(max(1, min(100, qualityVal))),
+		"-W", strconv.Itoa(max(120, widthVal)),
 	}
 	if useExtra {
 		args = append(args, "--extra")
 	}
 	if lossyQ != nil {
-		args = append(args, "--lossy-quality", strconv.Itoa(maxInt(1, minInt(100, *lossyQ))))
+		args = append(args, "--lossy-quality", strconv.Itoa(max(1, min(100, *lossyQ))))
 	}
 	if motionQ != nil {
-		args = append(args, "--motion-quality", strconv.Itoa(maxInt(1, minInt(100, *motionQ))))
+		args = append(args, "--motion-quality", strconv.Itoa(max(1, min(100, *motionQ))))
 	}
 	if boomerang {
 		args = append(args, "--bounce")
@@ -1523,13 +1486,13 @@ func compressFramesToGifski(gifskiExe string, frames []string, srcFPS, quality, 
 	extra0 := true
 	switch compressLevel {
 	case "high":
-		q0 = minInt(quality, 80)
-		lVal, mVal := minInt(quality, 68), minInt(quality, 72)
+		q0 = min(quality, 80)
+		lVal, mVal := min(quality, 68), min(quality, 72)
 		lq0, mq0 = &lVal, &mVal
 		extra0 = false
 	case "balanced":
-		q0 = minInt(quality, 90)
-		lVal, mVal := minInt(quality, 85), minInt(quality, 88)
+		q0 = min(quality, 90)
+		lVal, mVal := min(quality, 85), min(quality, 88)
 		lq0, mq0 = &lVal, &mVal
 		extra0 = false
 	}
@@ -1561,21 +1524,21 @@ func compressFramesToGifski(gifskiExe string, frames []string, srcFPS, quality, 
 		{srcFPS, targetW, 66, 56, 62},
 		{srcFPS, targetW, 54, 44, 50},
 	}
-	ratio := float64(sz) / float64(maxInt64(1, limitBytes))
+	ratio := float64(sz) / float64(max(1, limitBytes))
 	if ratio > 1.8 {
 		cands = cands[2:]
 	}
-	scaleRatio := math.Min(0.82, math.Max(0.42, math.Pow(float64(limitBytes)/float64(maxInt64(1, sz)), 0.52)))
-	estW := maxInt(320, (int(float64(targetW)*scaleRatio)/2)*2)
+	scaleRatio := math.Min(0.82, math.Max(0.42, math.Pow(float64(limitBytes)/float64(max(1, sz)), 0.52)))
+	estW := max(320, (int(float64(targetW)*scaleRatio)/2)*2)
 	if estW < targetW {
 		cands = append(cands, passCand{srcFPS, estW, 68, 58, 64}, passCand{srcFPS, estW, 54, 42, 48})
 	}
-	lowW := maxInt(240, (minInt(estW, int(float64(targetW)*0.55))/2)*2)
+	lowW := max(240, (min(estW, int(float64(targetW)*0.55))/2)*2)
 	cands = append(cands,
-		passCand{maxInt(5, minInt(srcFPS, 15)), minInt(targetW, estW), 58, 46, 54},
-		passCand{maxInt(5, minInt(srcFPS, 12)), minInt(targetW, lowW), 52, 40, 46},
-		passCand{maxInt(5, minInt(srcFPS, 10)), minInt(targetW, maxInt(240, ((lowW*3/4)/2)*2)), 45, 32, 38},
-		passCand{maxInt(5, minInt(srcFPS, 8)), minInt(targetW, 240), 38, 25, 30},
+		passCand{max(5, min(srcFPS, 15)), min(targetW, estW), 58, 46, 54},
+		passCand{max(5, min(srcFPS, 12)), min(targetW, lowW), 52, 40, 46},
+		passCand{max(5, min(srcFPS, 10)), min(targetW, max(240, ((lowW*3/4)/2)*2)), 45, 32, 38},
+		passCand{max(5, min(srcFPS, 8)), min(targetW, 240), 38, 25, 30},
 	)
 	for idx, c := range cands {
 		if idx >= 7 {
@@ -1661,9 +1624,9 @@ func compressFramesToFFmpegPalette(tmpDir string, frames []string, srcFPS, targe
 		return gifCompMeta{sz, initSz, compressLevel != "none", limitBytes <= 0 || sz <= limitBytes, curW, curFPS, curColors}, nil
 	}
 
-	scaleRatio := math.Min(0.8, math.Max(0.42, math.Pow(float64(limitBytes)/float64(maxInt64(1, sz)), 0.52)))
-	estW := maxInt(320, (int(float64(targetW)*scaleRatio)/2)*2)
-	lowW := maxInt(240, (minInt(estW, int(float64(targetW)*0.55))/2)*2)
+	scaleRatio := math.Min(0.8, math.Max(0.42, math.Pow(float64(limitBytes)/float64(max(1, sz)), 0.52)))
+	estW := max(320, (int(float64(targetW)*scaleRatio)/2)*2)
+	lowW := max(240, (min(estW, int(float64(targetW)*0.55))/2)*2)
 	type palPass struct {
 		fps, w, colors int
 		dither         string
@@ -1671,13 +1634,13 @@ func compressFramesToFFmpegPalette(tmpDir string, frames []string, srcFPS, targe
 	passes := []palPass{
 		{srcFPS, targetW, 128, "bayer:bayer_scale=4"},
 		{srcFPS, estW, 128, "bayer:bayer_scale=4"},
-		{maxInt(5, minInt(srcFPS, 15)), estW, 96, "bayer:bayer_scale=5"},
-		{maxInt(5, minInt(srcFPS, 12)), lowW, 64, "bayer:bayer_scale=5"},
-		{maxInt(5, minInt(srcFPS, 10)), maxInt(240, ((lowW*3/4)/2)*2), 64, "none"},
-		{maxInt(5, minInt(srcFPS, 8)), 240, 48, "none"},
+		{max(5, min(srcFPS, 15)), estW, 96, "bayer:bayer_scale=5"},
+		{max(5, min(srcFPS, 12)), lowW, 64, "bayer:bayer_scale=5"},
+		{max(5, min(srcFPS, 10)), max(240, ((lowW*3/4)/2)*2), 64, "none"},
+		{max(5, min(srcFPS, 8)), 240, 48, "none"},
 	}
 	for pIdx, p := range passes {
-		curFPS, curW, curColors = p.fps, minInt(targetW, p.w), p.colors
+		curFPS, curW, curColors = p.fps, min(targetW, p.w), p.colors
 		sz, err = runPal(pIdx+1, curFPS, curW, curColors, p.dither)
 		if err != nil {
 			return gifCompMeta{}, err
@@ -1767,9 +1730,9 @@ func ExportGIFWithOptions(
 	}
 	start, end = normSegs[0][0], normSegs[0][1]
 
-	fps = maxInt(5, minInt(60, fps))
-	width = maxInt(120, minInt(1920, width))
-	quality = maxInt(1, minInt(100, quality))
+	fps = max(5, min(60, fps))
+	width = max(120, min(1920, width))
+	quality = max(1, min(100, quality))
 	if speed < 0.25 {
 		speed = 0.25
 	} else if speed > 4.0 {
@@ -1786,14 +1749,14 @@ func ExportGIFWithOptions(
 	cropBox := NormalizeCrop(crop, dispW, dispH)
 	var targetW, targetH int
 	if cropBox != nil {
-		targetW = minInt(width, cropBox.W)
+		targetW = min(width, cropBox.W)
 		targetH = int(math.Round(float64(targetW)*float64(cropBox.H)/float64(cropBox.W)/2.0)) * 2
 	} else {
 		targetW = width
 		targetH = int(math.Round(float64(targetW)*float64(dispH)/float64(dispW)/2.0)) * 2
 	}
 	targetW = (targetW / 2) * 2
-	targetH = maxInt(2, targetH)
+	targetH = max(2, targetH)
 
 	vSpec := ffmpegStreamSpec(probe, "video")
 	deintFlt := BuildFFmpegDeintFilter(deint)
@@ -1954,16 +1917,16 @@ func ExportGIFWithOptions(
 		}
 		q0 := quality
 		if compressLevel == "high" {
-			q0 = minInt(quality, 82)
+			q0 = min(quality, 82)
 		}
 		type wAttempt struct{ fps, w, q int }
 		attempts := []wAttempt{{fps, targetW, q0}}
 		if limitBytes > 0 {
 			attempts = append(attempts,
 				wAttempt{fps, targetW, 72},
-				wAttempt{fps, maxInt(360, ((targetW*3/4)/2)*2), 62},
-				wAttempt{maxInt(5, minInt(fps, 15)), 480, 52},
-				wAttempt{maxInt(5, minInt(fps, 10)), 320, 42},
+				wAttempt{fps, max(360, ((targetW*3/4)/2)*2), 62},
+				wAttempt{max(5, min(fps, 15)), 480, 52},
+				wAttempt{max(5, min(fps, 10)), 320, 42},
 			)
 		}
 		curW, curFPS, curQ := targetW, fps, q0
@@ -2025,7 +1988,7 @@ func ExportGIFWithOptions(
 	}
 
 	finalW := compMeta.finalWidth
-	finalH := int(math.Round(float64(finalW)*float64(targetH)/float64(maxInt(1, targetW))/2.0)) * 2
+	finalH := int(math.Round(float64(finalW)*float64(targetH)/float64(max(1, targetW))/2.0)) * 2
 	outExt := strings.ToLower(strings.TrimPrefix(filepath.Ext(outPath), "."))
 	dtAnim := ResolveCaptureDateTime(capturedAt, &start, dur)
 	progDir, epDir := ParseProgramAndEpisode(event, channel)
@@ -2053,7 +2016,7 @@ func ExportGIFWithOptions(
 	if origSz == 0 {
 		origSz = finalSz
 	}
-	effDur := float64(outFrameCount) / float64(maxInt(1, compMeta.finalFps))
+	effDur := float64(outFrameCount) / float64(max(1, compMeta.finalFps))
 	return map[string]any{
 		"ok":                true,
 		"path":              outPath,
@@ -2152,7 +2115,7 @@ func CompressExistingGIF(baseDir, srcPath string, cfg StudioConfig, maxSizeMB fl
 		_ = CopyGIFMetadataWithOptions(srcPath, outPath, !xCompatible)
 	}
 	finalW := meta.finalWidth
-	finalH := int(math.Round(float64(finalW)*float64(adjH)/float64(maxInt(1, adjW))/2.0)) * 2
+	finalH := int(math.Round(float64(finalW)*float64(adjH)/float64(max(1, adjW))/2.0)) * 2
 	stOut, _ := os.Stat(outPath)
 	return map[string]any{
 		"ok":                true,
@@ -2231,7 +2194,7 @@ func ExportClipWithFullOptions(
 	start = math.Max(0, math.Min(dur-0.1, start))
 	end = math.Max(start+0.1, math.Min(dur, end))
 	clipDur := end - start
-	cq = maxInt(10, minInt(35, cq))
+	cq = max(10, min(35, cq))
 
 	dispW, dispH := probe.DisplayWidth, probe.DisplayHeight
 	outW, outH := dispW, dispH
@@ -2361,11 +2324,11 @@ func ExportClipWithFullOptions(
 		case "nvenc_hevc_60":
 			vEnc = []string{"-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", strconv.Itoa(cq), "-b:v", "0", "-spatial-aq", "1", "-temporal-aq", "1"}
 		case "x264_hq":
-			vEnc = []string{"-c:v", "libx264", "-preset", "medium", "-crf", strconv.Itoa(maxInt(14, cq-1))}
+			vEnc = []string{"-c:v", "libx264", "-preset", "medium", "-crf", strconv.Itoa(max(14, cq-1))}
 			pix = "yuv420p"
 		case "sns_mp4":
 			deintFlt = "bwdif=mode=send_frame:parity=auto:deint=all"
-			vEnc = []string{"-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", strconv.Itoa(maxInt(20, cq+4)), "-b:v", "0"}
+			vEnc = []string{"-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", strconv.Itoa(max(20, cq+4)), "-b:v", "0"}
 			scaleW = 1280
 			scaleH = int(math.Round(1280.0*float64(dispH)/float64(dispW)/2.0)) * 2
 			if aSpec != "" {
@@ -2408,7 +2371,7 @@ func ExportClipWithFullOptions(
 		if cropBox != nil {
 			fc += fmt.Sprintf(",crop=%d:%d:%d:%d", cropBox.W, cropBox.H, cropBox.X, cropBox.Y)
 			if preset == "sns_mp4" {
-				outW = minInt(scaleW, cropBox.W)
+				outW = min(scaleW, cropBox.W)
 				outH = int(math.Round(float64(outW)*float64(cropBox.H)/float64(cropBox.W)/2.0)) * 2
 				fc += fmt.Sprintf(",zscale=w=%d:h=%d:f=lanczos", outW, outH)
 			} else {
@@ -2460,9 +2423,28 @@ func sha1Short(s string) string {
 	return hex.EncodeToString(h[:])[:12]
 }
 
-func maxInt64(a, b int64) int64 {
-	if a > b {
-		return a
+// writeStillOutputFile writes a still image (PNG directly in-memory, non-PNG via FFmpeg
+// transcode from srcPNGPath), embeds search metadata when metaVal != nil, and syncs mtime.
+func writeStillOutputFile(outPath, ext, srcPNGPath string, rawPNG []byte, encArgs []string, metaVal *StillMetadata) error {
+	if ext == "png" {
+		if metaVal != nil {
+			rawPNG = EmbedPNGMetadata(rawPNG, *metaVal)
+		}
+		if err := os.WriteFile(outPath, rawPNG, 0644); err != nil {
+			return err
+		}
+	} else {
+		convArgs := append([]string{"-i", srcPNGPath}, encArgs...)
+		convArgs = append(convArgs, outPath)
+		if err := runFFmpeg(convArgs...); err != nil {
+			return err
+		}
+		if metaVal != nil {
+			_ = EmbedMetadataOnFile(outPath, ext, *metaVal)
+		}
 	}
-	return b
+	if metaVal != nil {
+		_ = os.Chtimes(outPath, metaVal.DT, metaVal.DT)
+	}
+	return nil
 }

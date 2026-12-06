@@ -572,9 +572,9 @@ func resizeForVision(img image.Image, maxDim int) image.Image {
 	if w <= maxDim && h <= maxDim {
 		return img
 	}
-	scale := float64(maxDim) / float64(maxInt(w, h))
-	nw := maxInt(32, int(math.Round(float64(w)*scale)))
-	nh := maxInt(32, int(math.Round(float64(h)*scale)))
+	scale := float64(maxDim) / float64(max(w, h))
+	nw := max(32, int(math.Round(float64(w)*scale)))
+	nh := max(32, int(math.Round(float64(h)*scale)))
 	dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
 	for y := 0; y < nh; y++ {
 		sy := b.Min.Y + (y*h)/nh
@@ -587,12 +587,21 @@ func resizeForVision(img image.Image, maxDim int) image.Image {
 }
 
 var (
-	reThinkTag  = regexp.MustCompile(`(?s)<think>.*?</think>`)
-	reCodeFence = regexp.MustCompile("(?s)^```(?:json)?\\s*(.*?)\\s*```$")
+	reThinkTag          = regexp.MustCompile(`(?s)<think>.*?</think>`)
+	reCodeFence         = regexp.MustCompile("(?s)^```(?:json)?\\s*(.*?)\\s*```$")
+	errVLMResponseParse = errors.New("invalid chat completion response")
 )
 
-func parseAIAnalysisJSON(raw string) LocalAIAnalysis {
-	var out LocalAIAnalysis
+type vlmHTTPError struct {
+	statusCode int
+	body       string
+}
+
+func (e *vlmHTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.statusCode, e.body)
+}
+
+func extractJSONObject(raw string) string {
 	clean := strings.TrimSpace(reThinkTag.ReplaceAllString(raw, ""))
 	if m := reCodeFence.FindStringSubmatch(clean); len(m) == 2 {
 		clean = strings.TrimSpace(m[1])
@@ -600,6 +609,72 @@ func parseAIAnalysisJSON(raw string) LocalAIAnalysis {
 	if i0, i1 := strings.IndexByte(clean, '{'), strings.LastIndexByte(clean, '}'); i0 >= 0 && i1 > i0 {
 		clean = clean[i0 : i1+1]
 	}
+	return clean
+}
+
+func postVLMChatCompletion(endpoint, modelName, systemPrompt string, userContent any, temperature float64, maxTokens int, timeout time.Duration, maxRespBytes int64) (content string, respModel string, err error) {
+	reqBody := map[string]any{
+		"model": modelName,
+		"messages": []map[string]any{
+			{
+				"role":    "system",
+				"content": systemPrompt,
+			},
+			{
+				"role":    "user",
+				"content": userContent,
+			},
+		},
+		"temperature": temperature,
+		"max_tokens":  maxTokens,
+		"chat_template_kwargs": map[string]any{
+			"enable_thinking": false,
+		},
+	}
+	b, _ := json.Marshal(reqBody)
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Post(endpoint+"/chat/completions", "application/json", bytes.NewReader(b))
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", &vlmHTTPError{statusCode: resp.StatusCode, body: strings.TrimSpace(string(respBytes))}
+	}
+	var chatResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
+		return "", "", errVLMResponseParse
+	}
+	return chatResp.Choices[0].Message.Content, chatResp.Model, nil
+}
+
+// mergeUniqueTags trims, skips empties, and deduplicates tags across groups preserving first-seen order.
+func mergeUniqueTags(groups ...[]string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, g := range groups {
+		for _, raw := range g {
+			tg := strings.TrimSpace(raw)
+			if tg != "" && !seen[tg] {
+				seen[tg] = true
+				out = append(out, tg)
+			}
+		}
+	}
+	return out
+}
+
+func parseAIAnalysisJSON(raw string) LocalAIAnalysis {
+	var out LocalAIAnalysis
+	clean := extractJSONObject(raw)
 
 	var parsed struct {
 		Caption    string   `json:"caption"`
@@ -691,56 +766,31 @@ func (m *LocalAIManager) AnalyzeImageWithDialogue(img image.Image, channel, even
 		"\n出力JSONスキーマ:\n" +
 		`{"caption":"場面・人物・服装・表情・背景・行動を具体的に説明する40〜110文字の日本語","cutType":"表情・アップ|全身|アクション|背景・風景|テロップ・字幕|タイトル・ロゴ|パノラマ結合|通常カット のうち最も近い1つ","characters":["画像の特徴と番組候補から特定できた人物名・キャラクター名(一致する候補が無ければ空配列)"],"tags":["人物・キャラ名を含む検索用日本語キーワード4〜12個"],"ocr":"画面内に読めるセリフ字幕・テロップ・看板の文字があればそのまま記載(無ければ空文字)"}`
 
-	reqBody := map[string]any{
-		"model": modelName,
-		"messages": []map[string]any{
-			{
-				"role":    "system",
-				"content": "You are a concise Japanese image metadata tagger. Always output strict valid JSON only.",
-			},
-			{
-				"role": "user",
-				"content": []map[string]any{
-					{"type": "text", "text": prompt},
-					{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
-				},
-			},
-		},
-		"temperature": 0.2,
-		"max_tokens":  384,
-		"chat_template_kwargs": map[string]any{
-			"enable_thinking": false,
-		},
+	userContent := []map[string]any{
+		{"type": "text", "text": prompt},
+		{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
 	}
-	b, _ := json.Marshal(reqBody)
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Post(ep+"/chat/completions", "application/json", bytes.NewReader(b))
+	content, respModel, err := postVLMChatCompletion(
+		ep, modelName,
+		"You are a concise Japanese image metadata tagger. Always output strict valid JSON only.",
+		userContent, 0.2, 384, 60*time.Second, 4*1024*1024,
+	)
 	if err != nil {
+		var he *vlmHTTPError
+		if errors.As(err, &he) {
+			return LocalAIAnalysis{}, fmt.Errorf("ローカルAI応答エラー HTTP %d: %s", he.statusCode, he.body)
+		}
+		if errors.Is(err, errVLMResponseParse) {
+			return LocalAIAnalysis{}, errors.New("ローカルAI応答JSONの解析に失敗しました")
+		}
 		return LocalAIAnalysis{}, fmt.Errorf("ローカルAI推論通信エラー: %w", err)
-	}
-	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return LocalAIAnalysis{}, fmt.Errorf("ローカルAI応答エラー HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
-	}
-
-	var chatResp struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
-		return LocalAIAnalysis{}, errors.New("ローカルAI応答JSONの解析に失敗しました")
 	}
 
 	m.mu.Lock()
 	m.lastUsed = time.Now()
 	m.mu.Unlock()
 
-	res := parseAIAnalysisJSON(chatResp.Choices[0].Message.Content)
+	res := parseAIAnalysisJSON(content)
 	// Stage 2: Dedicated visual character verification against full ranked cast list
 	if useWebCast && len(castCtx.Candidates) > 0 && res.CutType != "背景・風景" && res.CutType != "タイトル・ロゴ" {
 		ranked := RankCastCandidatesForScene(castCtx, res.Caption, res.OCR, dialogue, 20)
@@ -752,8 +802,8 @@ func (m *LocalAIManager) AnalyzeImageWithDialogue(img image.Image, channel, even
 	}
 	res.WebSources = webSources
 	res.Model = modelName
-	if chatResp.Model != "" {
-		res.Model = filepath.Base(chatResp.Model)
+	if respModel != "" {
+		res.Model = filepath.Base(respModel)
 	}
 	res.ElapsedSec = math.Round(time.Since(t0).Seconds()*1000) / 1000
 	return res, nil
@@ -850,52 +900,15 @@ func identifyCharactersWithVLM(ep, modelName, dataURI, program, sceneCaption, oc
 		}
 	}
 
-	reqBody := map[string]any{
-		"model": modelName,
-		"messages": []map[string]any{
-			{
-				"role":    "system",
-				"content": "You are a precise anime and TV character visual matcher. Output strict valid JSON only.",
-			},
-			{
-				"role":    "user",
-				"content": userContent,
-			},
-		},
-		"temperature": 0.1,
-		"max_tokens":  256,
-		"chat_template_kwargs": map[string]any{
-			"enable_thinking": false,
-		},
-	}
-	reqBytes, _ := json.Marshal(reqBody)
-	client := &http.Client{Timeout: 45 * time.Second}
-	resp, err := client.Post(ep+"/chat/completions", "application/json", bytes.NewReader(reqBytes))
+	content, _, err := postVLMChatCompletion(
+		ep, modelName,
+		"You are a precise anime and TV character visual matcher. Output strict valid JSON only.",
+		userContent, 0.1, 256, 45*time.Second, 2*1024*1024,
+	)
 	if err != nil {
 		return nil
 	}
-	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil
-	}
-	var chatResp struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
-		return nil
-	}
-	clean := strings.TrimSpace(reThinkTag.ReplaceAllString(chatResp.Choices[0].Message.Content, ""))
-	if mm := reCodeFence.FindStringSubmatch(clean); len(mm) == 2 {
-		clean = strings.TrimSpace(mm[1])
-	}
-	if i0, i1 := strings.IndexByte(clean, '{'), strings.LastIndexByte(clean, '}'); i0 >= 0 && i1 > i0 {
-		clean = clean[i0 : i1+1]
-	}
+	clean := extractJSONObject(content)
 	var parsed struct {
 		Characters []struct {
 			Index      int     `json:"index"`
@@ -1044,7 +1057,7 @@ func (m *LocalAIManager) DetectStationLogoWithVLM(img image.Image, channel strin
 	if fullW < 320 || fullH < 180 {
 		return nil, nil
 	}
-	stripH := maxInt(40, int(math.Round(float64(fullH)*0.20)))
+	stripH := max(40, int(math.Round(float64(fullH)*0.20)))
 	strip := image.NewNRGBA(image.Rect(0, 0, fullW, stripH))
 	for y := 0; y < stripH; y++ {
 		for x := 0; x < fullW; x++ {
@@ -1076,59 +1089,30 @@ func (m *LocalAIManager) DetectStationLogoWithVLM(img image.Image, channel strin
 		"\n必ず有効なJSONのみを返してください。box_2dは渡された帯画像に対する0〜1000の正規化座標[ymin,xmin,ymax,xmax]です:" +
 		`{"logos":[{"label":"局ロゴ名","box_2d":[ymin,xmin,ymax,xmax],"confidence":0.9}]}`
 
-	reqBody := map[string]any{
-		"model": modelName,
-		"messages": []map[string]any{
-			{
-				"role":    "system",
-				"content": "You are a precise broadcast watermark detector. Never label program titles or news telops as station logos. Output strict JSON only.",
-			},
-			{
-				"role": "user",
-				"content": []map[string]any{
-					{"type": "text", "text": prompt},
-					{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
-				},
-			},
-		},
-		"temperature": 0.1,
-		"max_tokens":  256,
-		"chat_template_kwargs": map[string]any{
-			"enable_thinking": false,
-		},
+	userContent := []map[string]any{
+		{"type": "text", "text": prompt},
+		{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
 	}
-	reqBytes, _ := json.Marshal(reqBody)
-	client := &http.Client{Timeout: 45 * time.Second}
-	resp, err := client.Post(ep+"/chat/completions", "application/json", bytes.NewReader(reqBytes))
+	content, _, err := postVLMChatCompletion(
+		ep, modelName,
+		"You are a precise broadcast watermark detector. Never label program titles or news telops as station logos. Output strict JSON only.",
+		userContent, 0.1, 256, 45*time.Second, 2*1024*1024,
+	)
 	if err != nil {
+		var he *vlmHTTPError
+		if errors.As(err, &he) {
+			return nil, fmt.Errorf("VLM logo detect HTTP %d", he.statusCode)
+		}
+		if errors.Is(err, errVLMResponseParse) {
+			return nil, errors.New("VLM logo response parse error")
+		}
 		return nil, err
-	}
-	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("VLM logo detect HTTP %d", resp.StatusCode)
-	}
-	var chatResp struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
-		return nil, errors.New("VLM logo response parse error")
 	}
 	m.mu.Lock()
 	m.lastUsed = time.Now()
 	m.mu.Unlock()
 
-	clean := strings.TrimSpace(reThinkTag.ReplaceAllString(chatResp.Choices[0].Message.Content, ""))
-	if mm := reCodeFence.FindStringSubmatch(clean); len(mm) == 2 {
-		clean = strings.TrimSpace(mm[1])
-	}
-	if i0, i1 := strings.IndexByte(clean, '{'), strings.LastIndexByte(clean, '}'); i0 >= 0 && i1 > i0 {
-		clean = clean[i0 : i1+1]
-	}
+	clean := extractJSONObject(content)
 	var parsed struct {
 		Logos []struct {
 			Label      string    `json:"label"`
@@ -1148,10 +1132,10 @@ func (m *LocalAIManager) DetectStationLogoWithVLM(img image.Image, channel strin
 		x0 := int(math.Round(lg.Box2D[1] / 1000.0 * float64(fullW)))
 		y1 := int(math.Round(lg.Box2D[2] / 1000.0 * float64(stripH)))
 		x1 := int(math.Round(lg.Box2D[3] / 1000.0 * float64(fullW)))
-		x0 = maxInt(2, minInt(fullW-2, x0))
-		y0 = maxInt(2, minInt(stripH-2, y0))
-		x1 = maxInt(x0+1, minInt(fullW-2, x1))
-		y1 = maxInt(y0+1, minInt(stripH-2, y1))
+		x0 = max(2, min(fullW-2, x0))
+		y0 = max(2, min(stripH-2, y0))
+		x1 = max(x0+1, min(fullW-2, x1))
+		y1 = max(y0+1, min(stripH-2, y1))
 		rw, rh := x1-x0, y1-y0
 		// Sanity bounds: station watermark must be compact (not a wide title banner!)
 		if rw < 10 || rh < 8 || rw > int(float64(fullW)*0.13) || rh > int(float64(fullH)*0.09) {

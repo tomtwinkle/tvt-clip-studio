@@ -290,7 +290,7 @@ func BuildStillMetadata(
 
 	altTail := sceneNote
 	if altTail == "" {
-		limit := minInt(4, len(cutTags))
+		limit := min(4, len(cutTags))
 		altTail = strings.Join(cutTags[:limit], ", ")
 	}
 
@@ -808,8 +808,8 @@ func EmbedWebPMetadata(webpBytes []byte, m StillMetadata) []byte {
 		pos = padEnd
 	}
 	if canvasW <= 0 || canvasH <= 0 {
-		canvasW = maxInt(1, m.Width)
-		canvasH = maxInt(1, m.Height)
+		canvasW = max(1, m.Width)
+		canvasH = max(1, m.Height)
 	}
 	// Set EXIF (bit 3 = 0x08) and XMP (bit 2 = 0x04) flags in VP8X first byte
 	if !hasVP8X {
@@ -873,7 +873,7 @@ func EmbedGIFMetadataWithOptions(gifPath string, m StillMetadata, includeXMP boo
 	var cmt bytes.Buffer
 	cmt.Write([]byte{0x21, 0xFE})
 	for i := 0; i < len(descBytes); i += 255 {
-		end := minInt(len(descBytes), i+255)
+		end := min(len(descBytes), i+255)
 		part := descBytes[i:end]
 		cmt.WriteByte(byte(len(part)))
 		cmt.Write(part)

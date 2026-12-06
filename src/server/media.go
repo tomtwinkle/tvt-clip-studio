@@ -780,7 +780,7 @@ func GetFilmstrip(p MediaProbe, count int) []FilmstripThumb {
 	jpegs := splitMJPEG(raw)
 	out := make([]FilmstripThumb, 0, len(jpegs))
 	for i, jb := range jpegs {
-		t := dur * (float64(i) + 0.5) / float64(maxInt(1, len(jpegs)))
+		t := dur * (float64(i) + 0.5) / float64(max(1, len(jpegs)))
 		out = append(out, FilmstripThumb{
 			T:       math.Round(t*1000) / 1000,
 			DataURL: "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jb),
@@ -811,7 +811,7 @@ func GetBurstThumbs(p MediaProbe, t float64, deint string, count int) []BurstThu
 	effFPS := DeintEffectiveFPS(p.FPS, deint, true)
 	centerIdx := int(math.Round(t * effFPS))
 	half := count / 2
-	startIdx := maxInt(0, centerIdx-half)
+	startIdx := max(0, centerIdx-half)
 	startT := float64(startIdx) / effFPS
 	preSS := math.Max(0, startT-1.5)
 	relSS := math.Max(0, startT-preSS)
@@ -940,7 +940,7 @@ func ExtractAudioAndWaveform(p MediaProbe, audioOutPath, waveOutPath string, num
 					peaks = append(peaks, math.Round(pv*1000)/1000)
 				}
 			} else if nSamples > 0 {
-				step := maxInt(1, nSamples/numBins)
+				step := max(1, nSamples/numBins)
 				maxP := 0.0
 				var raw []float64
 				for i := 0; i < nSamples && len(raw) < numBins; i += step {
@@ -976,18 +976,4 @@ func ExtractAudioAndWaveform(p MediaProbe, audioOutPath, waveOutPath string, num
 	res := WaveformResult{HasAudio: false, Peaks: []float64{}, Duration: math.Round(dur*1000) / 1000, OffsetSec: 0}
 	_ = atomicWriteJSON(waveOutPath, res)
 	return res
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

@@ -1075,7 +1075,7 @@ func (m *CatalogManager) ListAIPending(limit int, excludeIDs []string) ([]Catalo
 	if m.isStopped() {
 		return nil, errors.New("catalog stopped")
 	}
-	limit = maxInt(1, minInt(200, limit))
+	limit = max(1, min(200, limit))
 	excludeSQL := ""
 	if len(excludeIDs) > 0 {
 		quoted := make([]string, 0, len(excludeIDs))
@@ -1413,7 +1413,7 @@ func (m *CatalogManager) runScanInternal(cfg StudioConfig) (int, error) {
 	}
 
 	for i := 0; i < len(ops); i += 64 {
-		end := minInt(len(ops), i+64)
+		end := min(len(ops), i+64)
 		if err := m.applyBatch(ops[i:end]); err != nil {
 			if m.onScanDone != nil {
 				m.onScanDone(len(ops), time.Since(t0).Seconds(), err)
@@ -1548,7 +1548,7 @@ func inferMediaTypeFromPathAndMeta(filePath, ext, desc, tags string) string {
 		if strings.Contains(tags, "WebPアニメ") || strings.Contains(lowName, "anim") || strings.Contains(lowName, "fps") || strings.Contains(lowName, "mb") {
 			return "gif"
 		}
-		if raw, err := os.ReadFile(filePath); err == nil && bytes.Contains(raw[:minInt(len(raw), 128)], []byte("ANIM")) {
+		if raw, err := os.ReadFile(filePath); err == nil && bytes.Contains(raw[:min(len(raw), 128)], []byte("ANIM")) {
 			return "gif"
 		}
 	}
@@ -1914,7 +1914,7 @@ func extractGIFMeta(filePath string, rec *CatalogRecord) {
 				cb.WriteByte(' ')
 				continue
 			}
-			end := minInt(len(comments), p+sz)
+			end := min(len(comments), p+sz)
 			cb.Write(comments[p:end])
 			p = end
 		}
@@ -2100,7 +2100,7 @@ func resizeThumbNearest(img image.Image, maxW int) image.Image {
 		return img
 	}
 	nw := maxW
-	nh := maxInt(2, (h*nw)/w)
+	nh := max(2, (h*nw)/w)
 	dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
 	for y := 0; y < nh; y++ {
 		sy := b.Min.Y + (y*h)/nh

@@ -889,8 +889,8 @@ func GenerateARIBFallbackASSWithStyle(cues []SubtitleCue, width, height int, sta
 	if baseFS < 20 || baseFS > 140 {
 		baseFS = 64
 	}
-	fs := maxInt(20, int(math.Round(float64(baseFS)*float64(height)/1080.0)))
-	marginV := maxInt(24, int(math.Round(float64(height)*0.055)))
+	fs := max(20, int(math.Round(float64(baseFS)*float64(height)/1080.0)))
+	marginV := max(24, int(math.Round(float64(height)*0.055)))
 
 	primaryBGR := hexRGBToASSBGR(cfg.SubtitleFontColor)
 	bgOpacity := cfg.SubtitleBgOpacity
@@ -1023,7 +1023,7 @@ func ApplyUserStyleToNativeASS(assRaw string, cfg StudioConfig) string {
 			if len(cols) >= 21 {
 				cols[1] = fontName
 				if origFS, err := strconv.ParseFloat(strings.TrimSpace(cols[2]), 64); err == nil && origFS > 0 {
-					newFS := maxInt(20, int(math.Round(origFS*1.25*fsScale)))
+					newFS := max(20, int(math.Round(origFS*1.25*fsScale)))
 					cols[2] = strconv.Itoa(newFS)
 				}
 				cols[6] = bgCol

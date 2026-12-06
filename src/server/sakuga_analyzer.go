@@ -624,55 +624,19 @@ func analyzeSakugaSheetWithVLM(ep, modelName string, sheetBytes []byte, program,
 	b.WriteString("\n\n重要: 原画マンの断定はSakugabooru一致または明確な作風一致がある場合のみ行い、不明な場合は animators を空配列にしてください。\n" +
 		`必ず有効なJSONのみ返してください: {"styleSummary":"作画・動きの特徴を40〜110文字の日本語で解説","tags":["アクション作画","エフェクト作画","芝居作画","カメラワーク"等の検索タグ3〜6個],"animators":[{"name":"候補内の原画マン名","confidence":0.75,"reason":"根拠"}]}`)
 
-	reqBody := map[string]any{
-		"model": modelName,
-		"messages": []map[string]any{
-			{
-				"role":    "system",
-				"content": "You are an expert Japanese anime sakuga (key animation) analyst. Never hallucinate animator names outside provided candidates. Output strict valid JSON only.",
-			},
-			{
-				"role": "user",
-				"content": []map[string]any{
-					{"type": "text", "text": b.String()},
-					{"type": "image_url", "image_url": map[string]any{"url": sheetURI}},
-				},
-			},
-		},
-		"temperature": 0.2,
-		"max_tokens":  320,
-		"chat_template_kwargs": map[string]any{
-			"enable_thinking": false,
-		},
+	userContent := []map[string]any{
+		{"type": "text", "text": b.String()},
+		{"type": "image_url", "image_url": map[string]any{"url": sheetURI}},
 	}
-	reqBytes, _ := json.Marshal(reqBody)
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Post(ep+"/chat/completions", "application/json", bytes.NewReader(reqBytes))
+	content, _, err := postVLMChatCompletion(
+		ep, modelName,
+		"You are an expert Japanese anime sakuga (key animation) analyst. Never hallucinate animator names outside provided candidates. Output strict valid JSON only.",
+		userContent, 0.2, 320, 60*time.Second, 2*1024*1024,
+	)
 	if err != nil {
 		return "", nil, nil
 	}
-	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", nil, nil
-	}
-	var chatResp struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
-		return "", nil, nil
-	}
-	clean := strings.TrimSpace(reThinkTag.ReplaceAllString(chatResp.Choices[0].Message.Content, ""))
-	if mm := reCodeFence.FindStringSubmatch(clean); len(mm) == 2 {
-		clean = strings.TrimSpace(mm[1])
-	}
-	if i0, i1 := strings.IndexByte(clean, '{'), strings.LastIndexByte(clean, '}'); i0 >= 0 && i1 > i0 {
-		clean = clean[i0 : i1+1]
-	}
+	clean := extractJSONObject(content)
 	var parsed struct {
 		StyleSummary string   `json:"styleSummary"`
 		Tags         []string `json:"tags"`

@@ -85,7 +85,7 @@ func TestCornerLogoDetectionAndRemoval(t *testing.T) {
 		f := image.NewNRGBA(image.Rect(0, 0, w, h))
 		for y := 0; y < h; y++ {
 			for x := 0; x < w; x++ {
-				f.SetNRGBA(x, y, color.NRGBA{R: bv / 2, G: bv, B: minUint8(255, int(bv)+20), A: 255})
+				f.SetNRGBA(x, y, color.NRGBA{R: bv / 2, G: bv, B: uint8(min(255, int(bv)+20)), A: 255})
 			}
 		}
 		// Semi-transparent station watermark in top-right (x: 572..612, y: 14..30)
@@ -130,13 +130,6 @@ func TestCornerLogoDetectionAndRemoval(t *testing.T) {
 	if telopPx.R != 255 || telopPx.G != 220 || telopPx.B != 0 {
 		t.Fatalf("bottom-left telop was wrongly altered: %+v", telopPx)
 	}
-}
-
-func minUint8(a, b int) uint8 {
-	if a < b {
-		return uint8(a)
-	}
-	return uint8(b)
 }
 
 func TestNicoCommentsParseSaveAndASS(t *testing.T) {

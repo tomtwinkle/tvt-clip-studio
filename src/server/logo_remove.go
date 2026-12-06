@@ -122,11 +122,11 @@ func broadcastStationLogoROIs(w, h int) []cornerROI {
 	if w < 320 || h < 180 {
 		return nil
 	}
-	mx := maxInt(8, int(math.Round(float64(w)*0.015)))
-	my := maxInt(6, int(math.Round(float64(h)*0.015)))
+	mx := max(8, int(math.Round(float64(w)*0.015)))
+	my := max(6, int(math.Round(float64(h)*0.015)))
 	// Compact upper corner zones (13% width x 9% height) to avoid program title telops
-	rw := maxInt(32, int(math.Round(float64(w)*0.13)))
-	rh := maxInt(20, int(math.Round(float64(h)*0.095)))
+	rw := max(32, int(math.Round(float64(w)*0.13)))
+	rh := max(20, int(math.Round(float64(h)*0.095)))
 	return []cornerROI{
 		{x0: w - mx - rw, y0: my, x1: w - mx, y1: my + rh, name: "top_right"},
 		{x0: mx, y0: my, x1: mx + rw, y1: my + rh, name: "top_left"},
@@ -219,10 +219,10 @@ func DetectStaticLogoMasksFromFrames(frames []*image.NRGBA) []LogoMask {
 
 	var masks []LogoMask
 	for _, roi := range rois {
-		x0 := maxInt(2, roi.x0)
-		y0 := maxInt(2, roi.y0)
-		x1 := minInt(w-2, roi.x1)
-		y1 := minInt(h-2, roi.y1)
+		x0 := max(2, roi.x0)
+		y0 := max(2, roi.y0)
+		x1 := min(w-2, roi.x1)
+		y1 := min(h-2, roi.y1)
 		rw, rh := x1-x0, y1-y0
 		if rw < 20 || rh < 14 {
 			continue
@@ -313,7 +313,7 @@ func DetectStaticLogoMasksFromFrames(frames []*image.NRGBA) []LogoMask {
 		if bw > int(float64(w)*0.115) || bh > int(float64(h)*0.075) || bw < 10 || bh < 8 {
 			continue
 		}
-		candRect := image.Rect(maxInt(2, minX-2), maxInt(2, minY-2), minInt(w-2, maxX+3), minInt(h-2, maxY+3))
+		candRect := image.Rect(max(2, minX-2), max(2, minY-2), min(w-2, maxX+3), min(h-2, maxY+3))
 		if isLikelyOpaqueTelop(frames, candRect) {
 			continue
 		}
@@ -438,9 +438,9 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 
 	b := img.Bounds()
 	for py := 0; py < ph; py++ {
-		y := minInt(b.Max.Y-1, maxInt(b.Min.Y, r.Min.Y-1+py))
+		y := min(b.Max.Y-1, max(b.Min.Y, r.Min.Y-1+py))
 		for px := 0; px < pw; px++ {
-			x := minInt(b.Max.X-1, maxInt(b.Min.X, r.Min.X-1+px))
+			x := min(b.Max.X-1, max(b.Min.X, r.Min.X-1+px))
 			c := img.NRGBAAt(x, y)
 			idx := py*pw + px
 			bufR[idx] = float64(c.R)
@@ -545,10 +545,10 @@ func BuildFFmpegDelogoChain(boxes []image.Rectangle, w, h int) string {
 	}
 	var parts []string
 	for _, r := range boxes {
-		x := maxInt(1, minInt(w-4, r.Min.X))
-		y := maxInt(1, minInt(h-4, r.Min.Y))
-		bw := minInt(w-1-x, r.Dx())
-		bh := minInt(h-1-y, r.Dy())
+		x := max(1, min(w-4, r.Min.X))
+		y := max(1, min(h-4, r.Min.Y))
+		bw := min(w-1-x, r.Dx())
+		bh := min(h-1-y, r.Dy())
 		if bw >= 4 && bh >= 4 {
 			parts = append(parts, fmt.Sprintf("delogo=x=%d:y=%d:w=%d:h=%d", x, y, bw, bh))
 		}

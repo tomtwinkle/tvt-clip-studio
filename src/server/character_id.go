@@ -95,7 +95,7 @@ func resizePortraitCover(src image.Image, dstW, dstH int) *image.RGBA {
 	sb := src.Bounds()
 	sw, sh := sb.Dx(), sb.Dy()
 	if sw <= 0 || sh <= 0 || dstW <= 0 || dstH <= 0 {
-		return image.NewRGBA(image.Rect(0, 0, maxInt(1, dstW), maxInt(1, dstH)))
+		return image.NewRGBA(image.Rect(0, 0, max(1, dstW), max(1, dstH)))
 	}
 	srcAspect := float64(sw) / float64(sh)
 	dstAspect := float64(dstW) / float64(dstH)

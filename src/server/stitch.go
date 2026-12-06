@@ -142,8 +142,8 @@ func cornerLogoFactor(x, y, w, h int, minCornerW float64) float64 {
 	if distX <= 0 || distY <= 0 {
 		return 1.0
 	}
-	ramp := minInt(distX, distY)
-	rampMax := maxInt(4, minInt(lx, ly)/3)
+	ramp := min(distX, distY)
+	rampMax := max(4, min(lx, ly)/3)
 	if ramp >= rampMax {
 		return minCornerW
 	}
@@ -158,7 +158,7 @@ func prepareFFTWindowedGray(frame grayFrame, fftW, fftH int, suppressLogos bool,
 	for _, px := range frame.Data {
 		sum += float64(px)
 	}
-	mean := sum / float64(maxInt(1, w*h))
+	mean := sum / float64(max(1, w*h))
 
 	hannX := make([]float64, w)
 	for x := 0; x < w; x++ {
@@ -193,9 +193,9 @@ func interiorPixelMAD(a, b grayFrame) float64 {
 	if w != b.W || h != b.H || len(a.Data) == 0 {
 		return 255.0
 	}
-	x0 := maxInt(2, w*6/100)
+	x0 := max(2, w*6/100)
 	x1 := w - x0
-	y0 := maxInt(2, h*6/100)
+	y0 := max(2, h*6/100)
 	y1 := h - y0
 	lx := w * 18 / 100
 	ly := h * 13 / 100
@@ -235,13 +235,13 @@ type shiftEval struct {
 func evaluateShiftMAD(prev, curr grayFrame, dx, dy int, suppressLogos bool) shiftEval {
 	w, h := prev.W, prev.H
 	res := shiftEval{mad: 255.0}
-	mrgX := maxInt(2, w*5/100)
-	mrgY := maxInt(2, h*5/100)
+	mrgX := max(2, w*5/100)
+	mrgY := max(2, h*5/100)
 
-	xStart := maxInt(mrgX, mrgX-dx)
-	xEnd := minInt(w-mrgX, w-mrgX-dx)
-	yStart := maxInt(mrgY, mrgY-dy)
-	yEnd := minInt(h-mrgY, h-mrgY-dy)
+	xStart := max(mrgX, mrgX-dx)
+	xEnd := min(w-mrgX, w-mrgX-dx)
+	yStart := max(mrgY, mrgY-dy)
+	yEnd := min(h-mrgY, h-mrgY-dy)
 	if xEnd-xStart < w*35/100 || yEnd-yStart < h*35/100 {
 		return res
 	}
@@ -333,8 +333,8 @@ func sampleBilinearGray(img grayFrame, fx, fy float64) float64 {
 
 func refineShiftSubpixel(prev, curr grayFrame, initDX, initDY int, suppressLogos bool) (float64, float64, float64) {
 	w, h := prev.W, prev.H
-	mrgX := maxInt(4, w*6/100)
-	mrgY := maxInt(4, h*6/100)
+	mrgX := max(4, w*6/100)
+	mrgY := max(4, h*6/100)
 	lx := w * 18 / 100
 	ly := h * 13 / 100
 
@@ -343,10 +343,10 @@ func refineShiftSubpixel(prev, curr grayFrame, initDX, initDY int, suppressLogos
 	bestMAD := 1e9
 
 	evalSub := func(sdx, sdy float64) float64 {
-		x0 := maxInt(mrgX, mrgX-int(math.Floor(sdx)))
-		x1 := minInt(w-mrgX, w-mrgX-int(math.Ceil(sdx)))
-		y0 := maxInt(mrgY, mrgY-int(math.Floor(sdy)))
-		y1 := minInt(h-mrgY, h-mrgY-int(math.Ceil(sdy)))
+		x0 := max(mrgX, mrgX-int(math.Floor(sdx)))
+		x1 := min(w-mrgX, w-mrgX-int(math.Ceil(sdx)))
+		y0 := max(mrgY, mrgY-int(math.Floor(sdy)))
+		y1 := min(h-mrgY, h-mrgY-int(math.Ceil(sdy)))
 		if x1-x0 < w*35/100 || y1-y0 < h*35/100 {
 			return 1e9
 		}
@@ -768,10 +768,10 @@ func DetectScrollScenes(probe MediaProbe, startSec, endSec float64, suppressLogo
 		return []ScrollCandidate{}, nil
 	}
 
-	dispW := maxInt(64, probe.DisplayWidth)
-	dispH := maxInt(64, probe.DisplayHeight)
+	dispW := max(64, probe.DisplayWidth)
+	dispH := max(64, probe.DisplayHeight)
 	detW := 320
-	detH := maxInt(90, int(math.Round(float64(detW)*float64(dispH)/float64(dispW))))
+	detH := max(90, int(math.Round(float64(detW)*float64(dispH)/float64(dispW))))
 	if detH%2 == 1 {
 		detH++
 	}
@@ -786,7 +786,7 @@ func DetectScrollScenes(probe MediaProbe, startSec, endSec float64, suppressLogo
 
 	fftW := nextPow2(detW)
 	fftH := nextPow2(detH)
-	colScratch := make([]complex128, maxInt(fftW, fftH))
+	colScratch := make([]complex128, max(fftW, fftH))
 
 	type stepMotion struct {
 		rigid   bool
@@ -835,7 +835,7 @@ func DetectScrollScenes(probe MediaProbe, startSec, endSec float64, suppressLogo
 
 	scaleX := float64(dispW) / float64(detW)
 	scaleY := float64(dispH) / float64(detH)
-	minTravelDisp := math.Max(140.0, 0.12*float64(minInt(dispW, dispH)))
+	minTravelDisp := math.Max(140.0, 0.12*float64(min(dispW, dispH)))
 
 	type activeSeg struct {
 		firstFrame int
@@ -897,10 +897,10 @@ func DetectScrollScenes(probe MediaProbe, startSec, endSec float64, suppressLogo
 		if estH%2 == 1 {
 			estH++
 		}
-		avgMAD := cur.madSum / float64(maxInt(1, cur.madCount))
+		avgMAD := cur.madSum / float64(max(1, cur.madCount))
 		conf := math.Min(0.99, math.Max(0.4, straightness*(1.0-avgMAD/32.0)))
-		stepPx := math.Max(1.0, 0.14*float64(minInt(dispW, dispH)))
-		estKF := maxInt(2, minInt(48, int(math.Ceil(dispTravel/stepPx))+1))
+		stepPx := math.Max(1.0, 0.14*float64(min(dispW, dispH)))
+		estKF := max(2, min(48, int(math.Ceil(dispTravel/stepPx))+1))
 
 		candidates = append(candidates, ScrollCandidate{
 			ID:             len(candidates) + 1,
@@ -1161,8 +1161,8 @@ func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRel
 	// Stage 2: Full-res +-4 px on strided interior pixels (step 3x3 for speed & precision)
 	bestX, bestY := centerX, centerY
 	bestMAD := 1e9
-	mrgX := maxInt(8, w*4/100)
-	mrgY := maxInt(8, h*4/100)
+	mrgX := max(8, w*4/100)
+	mrgY := max(8, h*4/100)
 	lx := w * 18 / 100
 	ly := h * 13 / 100
 
@@ -1172,10 +1172,10 @@ func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRel
 			ry := centerY + oy
 			dx := -rx
 			dy := -ry
-			x0 := maxInt(mrgX, mrgX-dx)
-			x1 := minInt(w-mrgX, w-mrgX-dx)
-			y0 := maxInt(mrgY, mrgY-dy)
-			y1 := minInt(h-mrgY, h-mrgY-dy)
+			x0 := max(mrgX, mrgX-dx)
+			x1 := min(w-mrgX, w-mrgX-dx)
+			y0 := max(mrgY, mrgY-dy)
+			y1 := min(h-mrgY, h-mrgY-dy)
 			if x1-x0 < w*30/100 || y1-y0 < h*30/100 {
 				continue
 			}
@@ -1231,19 +1231,19 @@ func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRel
 
 func buildBlendWeightMask(w, h int, suppressLogos bool) []float32 {
 	mask := make([]float32, w*h)
-	ramp := float64(minInt(48, minInt(w, h)/6))
+	ramp := float64(min(48, min(w, h)/6))
 	if ramp < 4 {
 		ramp = 4
 	}
 	for y := 0; y < h; y++ {
-		dy := float64(minInt(y+1, h-y))
+		dy := float64(min(y+1, h-y))
 		wy := 1.0
 		if dy < ramp {
 			wy = 0.04 + 0.96*(dy/ramp)
 		}
 		row := y * w
 		for x := 0; x < w; x++ {
-			dx := float64(minInt(x+1, w-x))
+			dx := float64(min(x+1, w-x))
 			wx := 1.0
 			if dx < ramp {
 				wx = 0.04 + 0.96*(dx/ramp)
@@ -1303,8 +1303,8 @@ func ExportStitch(
 		return nil, fmt.Errorf("選択範囲が短すぎます (%.2fs)", endSec-startSec)
 	}
 
-	dispW := maxInt(64, probe.DisplayWidth)
-	dispH := maxInt(64, probe.DisplayHeight)
+	dispW := max(64, probe.DisplayWidth)
+	dispH := max(64, probe.DisplayHeight)
 	cropBox := NormalizeCrop(crop, dispW, dispH)
 	frameDispW, frameDispH := dispW, dispH
 	if cropBox != nil {
@@ -1312,11 +1312,11 @@ func ExportStitch(
 	}
 
 	// Pass 1: Fast grayscale trajectory at ~480px width
-	p1W := minInt(480, frameDispW)
+	p1W := min(480, frameDispW)
 	if p1W%2 == 1 {
 		p1W++
 	}
-	p1H := maxInt(64, int(math.Round(float64(p1W)*float64(frameDispH)/float64(frameDispW))))
+	p1H := max(64, int(math.Round(float64(p1W)*float64(frameDispH)/float64(frameDispW))))
 	if p1H%2 == 1 {
 		p1H++
 	}
@@ -1330,7 +1330,7 @@ func ExportStitch(
 
 	fftW := nextPow2(p1W)
 	fftH := nextPow2(p1H)
-	colScratch := make([]complex128, maxInt(fftW, fftH))
+	colScratch := make([]complex128, max(fftW, fftH))
 	nP1 := len(p1Frames)
 	worldX := make([]float64, nP1)
 	worldY := make([]float64, nP1)
@@ -1455,7 +1455,7 @@ func ExportStitch(
 	}
 
 	// Keyframe selection (~14% minDim step -> ~86% overlap, capped at 48)
-	minStepPx := math.Max(48.0, 0.14*float64(minInt(frameDispW, frameDispH)))
+	minStepPx := math.Max(48.0, 0.14*float64(min(frameDispW, frameDispH)))
 	var keyIndices []int
 	firstK := validCompIdx[vStart]
 	lastK := validCompIdx[vEnd]
@@ -1497,7 +1497,7 @@ func ExportStitch(
 	if err != nil {
 		return nil, err
 	}
-	mCount := minInt(len(keyFrames), len(keyIndices))
+	mCount := min(len(keyFrames), len(keyIndices))
 	keyFrames = keyFrames[:mCount]
 	keyIndices = keyIndices[:mCount]
 
@@ -1651,9 +1651,9 @@ func ExportStitch(
 				r := int(math.Round(float64(accR[idx] / wVal)))
 				g := int(math.Round(float64(accG[idx] / wVal)))
 				b := int(math.Round(float64(accB[idx] / wVal)))
-				stitched.Pix[dOff] = uint8(minInt(255, maxInt(0, r)))
-				stitched.Pix[dOff+1] = uint8(minInt(255, maxInt(0, g)))
-				stitched.Pix[dOff+2] = uint8(minInt(255, maxInt(0, b)))
+				stitched.Pix[dOff] = uint8(min(255, max(0, r)))
+				stitched.Pix[dOff+1] = uint8(min(255, max(0, g)))
+				stitched.Pix[dOff+2] = uint8(min(255, max(0, b)))
 				stitched.Pix[dOff+3] = 255
 			} else {
 				stitched.Pix[dOff+3] = 255
@@ -1681,7 +1681,7 @@ func ExportStitch(
 		}
 	}
 
-	useAI := (preset == "anime_ai" || preset == "live_ai") && maxInt(outW, outH) <= 5000
+	useAI := (preset == "anime_ai" || preset == "live_ai") && max(outW, outH) <= 5000
 	if useAI {
 		aiPNG := filepath.Join(tmpWorkDir, "stitched_ai.png")
 		if runVulkanESRGAN(baseDir, workPNG, aiPNG, preset, outW, outH) {

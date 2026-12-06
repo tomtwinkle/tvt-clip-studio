@@ -210,24 +210,7 @@ func videoAISeekSec(durationSec float64) float64 {
 // preserveNote keeps an existing (user-written) scene note and appends the caption;
 // otherwise the caption replaces the note (manual re-analysis).
 func mergeCatalogAIPatch(rec CatalogRecord, ai LocalAIAnalysis, preserveNote bool) CatalogEditPatch {
-	var tags []string
-	seen := make(map[string]bool, len(ai.Characters)+len(ai.Tags)+4)
-	addTag := func(t string) {
-		t = strings.TrimSpace(t)
-		if t != "" && !seen[t] {
-			seen[t] = true
-			tags = append(tags, t)
-		}
-	}
-	for _, t := range ai.Characters {
-		addTag(t)
-	}
-	for _, t := range splitSceneTags(rec.Tags) {
-		addTag(t)
-	}
-	for _, t := range ai.Tags {
-		addTag(t)
-	}
+	tags := mergeUniqueTags(ai.Characters, splitSceneTags(rec.Tags), ai.Tags)
 
 	cut := strings.TrimSpace(rec.SceneCut)
 	if (cut == "" || cut == "通常カット") && strings.TrimSpace(ai.CutType) != "" {
