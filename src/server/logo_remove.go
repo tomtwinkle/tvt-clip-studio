@@ -162,7 +162,7 @@ func isLikelyOpaqueTelop(frames []*image.NRGBA, rect image.Rectangle) bool {
 	}
 	total := 0
 	opaqueCount := 0
-	saturatedCount := 0
+	opaqueSatCount := 0
 	for y := rect.Min.Y; y < rect.Max.Y; y += 2 {
 		for x := rect.Min.X; x < rect.Max.X; x += 2 {
 			total++
@@ -183,12 +183,15 @@ func isLikelyOpaqueTelop(frames []*image.NRGBA, rect image.Rectangle) bool {
 					sumSat += (cmax - cmin) / cmax
 				}
 			}
+			lumaSpan := maxY - minY
 			// Opaque telop pixels barely vary at all even when background changes behind them
-			if maxY-minY < 6.0 {
+			if lumaSpan < 6.0 {
 				opaqueCount++
 			}
-			if sumSat/float64(len(frames)) > 0.35 {
-				saturatedCount++
+			// Only treat high saturation as a colored opaque telop when it stays temporally flat;
+			// semi-transparent logos over colorful skies vary widely across frames.
+			if lumaSpan < 14.0 && sumSat/float64(len(frames)) > 0.35 {
+				opaqueSatCount++
 			}
 		}
 	}
@@ -196,9 +199,9 @@ func isLikelyOpaqueTelop(frames []*image.NRGBA, rect image.Rectangle) bool {
 		return true
 	}
 	opaqueRatio := float64(opaqueCount) / float64(total)
-	satRatio := float64(saturatedCount) / float64(total)
-	// Solid opaque banner (>55% completely static opaque pixels) or heavily colored telop box
-	return opaqueRatio > 0.55 || satRatio > 0.45
+	opaqueSatRatio := float64(opaqueSatCount) / float64(total)
+	// Solid opaque banner (>55% completely static opaque pixels) or static heavily colored telop box
+	return opaqueRatio > 0.55 || opaqueSatRatio > 0.45
 }
 
 // DetectStaticLogoMasksFromFrames analyzes multiple temporally separated frames (ideally 5..10)

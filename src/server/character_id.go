@@ -236,8 +236,9 @@ func EnsureCandidatePortraits(cands []CastCandidate, maxPortraits int) []CastCan
 	return out
 }
 
-// BuildCharacterReferenceSheet composes a 4-column numbered portrait contact sheet JPEG
-// from cached candidate portraits for 2-image visual-to-visual VLM character matching.
+// BuildCharacterReferenceSheet composes an adaptive 2-to-4 column numbered portrait
+// contact sheet JPEG (144x184px cells with 6px gaps) from cached candidate portraits
+// for 2-image visual-to-visual VLM character matching.
 func BuildCharacterReferenceSheet(cands []CastCandidate, maxCells int) ([]byte, []CastCandidate, error) {
 	if maxCells <= 0 {
 		maxCells = 16

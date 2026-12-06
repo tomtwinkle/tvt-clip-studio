@@ -501,8 +501,31 @@ func TestBuildCharacterReferenceSheet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode sheet jpeg: %v", err)
 	}
-	if dec.Bounds().Dx() < 500 || dec.Bounds().Dy() < 180 {
-		t.Fatalf("unexpected sheet bounds: %v", dec.Bounds())
+	// Adaptive grid: 4 portraits -> 3x2 grid (3*144+4*6 = 456w x 2*184+3*6 = 386h)
+	if dec.Bounds().Dx() != 456 || dec.Bounds().Dy() != 386 {
+		t.Fatalf("unexpected 4-cell sheet bounds: got %v, want 456x386", dec.Bounds())
+	}
+
+	// 7+ portraits switch to 4-column grid: 4*144+5*6 = 606w x 2*184+3*6 = 386h
+	seven := append(append([]CastCandidate{}, cands...), cands[:3]...)
+	sheet7, idx7, err := BuildCharacterReferenceSheet(seven, 16)
+	if err != nil {
+		t.Fatalf("BuildCharacterReferenceSheet(7) failed: %v", err)
+	}
+	if len(idx7) != 7 {
+		t.Fatalf("expected 7 indexed candidates, got %d", len(idx7))
+	}
+	dec7, _, err := image.Decode(bytes.NewReader(sheet7))
+	if err != nil {
+		t.Fatalf("decode 7-cell sheet jpeg: %v", err)
+	}
+	if dec7.Bounds().Dx() != 606 || dec7.Bounds().Dy() != 386 {
+		t.Fatalf("unexpected 7-cell sheet bounds: got %v, want 606x386", dec7.Bounds())
+	}
+
+	// Fewer than 2 portraits returns an error
+	if _, _, err := BuildCharacterReferenceSheet(cands[:1], 16); err == nil {
+		t.Fatal("expected error for <2 portraits")
 	}
 }
 
