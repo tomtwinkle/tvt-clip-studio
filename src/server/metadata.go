@@ -326,6 +326,15 @@ func encodeUTF16LENull(s string) []byte {
 	return out
 }
 
+func encodeUTF16LE(s string) []byte {
+	u := utf16.Encode([]rune(s))
+	out := make([]byte, len(u)*2)
+	for i, c := range u {
+		binary.LittleEndian.PutUint16(out[i*2:], c)
+	}
+	return out
+}
+
 func encodeUTF16BE(s string) []byte {
 	u := utf16.Encode([]rune(s))
 	out := make([]byte, len(u)*2)
@@ -381,7 +390,8 @@ func BuildExifBytes(m StillMetadata) []byte {
 		return tiffEntry{tag: tag, typ: 1, count: uint32(len(b)), data: b}
 	}
 
-	userComment := append([]byte("UNICODE\x00"), encodeUTF16BE(m.Description)...)
+	// TIFF byte order is Little Endian ('I','I'), so EXIF UserComment UNICODE payload must be UTF-16LE.
+	userComment := append([]byte("UNICODE\x00"), encodeUTF16LE(m.Description)...)
 	subEntries := []tiffEntry{
 		ascii(0x9003, m.ExifDT),
 		ascii(0x9004, m.ExifDT),
@@ -473,11 +483,19 @@ func BuildXMPBytes(m StillMetadata) []byte {
 		`xmlns:dc="http://purl.org/dc/elements/1.1/" ` +
 		`xmlns:xmp="http://ns.adobe.com/xap/1.0/" ` +
 		`xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" ` +
-		`xmlns:Iptc4xmpCore="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/">` +
+		`xmlns:Iptc4xmpCore="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/" ` +
+		`xmlns:lr="http://ns.adobe.com/lightroom/1.0/" ` +
+		`xmlns:digiKam="http://www.digikam.org/ns/1.0/" ` +
+		`xmlns:tiff="http://ns.adobe.com/tiff/1.0/" ` +
+		`xmlns:exif="http://ns.adobe.com/exif/1.0/">` +
 		`<dc:title><rdf:Alt><rdf:li xml:lang="x-default">` + cleanXMLText(m.Title) + `</rdf:li></rdf:Alt></dc:title>` +
 		`<dc:description><rdf:Alt><rdf:li xml:lang="x-default">` + cleanXMLText(m.Description) + `</rdf:li></rdf:Alt></dc:description>` +
 		`<dc:creator><rdf:Seq><rdf:li>` + cleanXMLText(creator) + `</rdf:li></rdf:Seq></dc:creator>` +
 		`<dc:subject><rdf:Bag>` + subj.String() + `</rdf:Bag></dc:subject>` +
+		`<lr:hierarchicalSubject><rdf:Bag>` + subj.String() + `</rdf:Bag></lr:hierarchicalSubject>` +
+		`<digiKam:TagsList><rdf:Seq>` + subj.String() + `</rdf:Seq></digiKam:TagsList>` +
+		`<tiff:ImageDescription><rdf:Alt><rdf:li xml:lang="x-default">` + cleanXMLText(m.Description) + `</rdf:li></rdf:Alt></tiff:ImageDescription>` +
+		`<exif:DateTimeOriginal>` + cleanXMLText(m.IsoDT) + `</exif:DateTimeOriginal>` +
 		`<xmp:CreateDate>` + cleanXMLText(m.IsoDT) + `</xmp:CreateDate>` +
 		`<xmp:ModifyDate>` + cleanXMLText(m.IsoDT) + `</xmp:ModifyDate>` +
 		`<xmp:CreatorTool>TVT Clip Studio</xmp:CreatorTool>` +
@@ -684,19 +702,55 @@ func EmbedJPEGMetadata(jpgBytes []byte, m StillMetadata) []byte {
 	if len(jpgBytes) < 6 || jpgBytes[0] != 0xFF || jpgBytes[1] != 0xD8 {
 		return jpgBytes
 	}
-	insertAt := 2
-	if jpgBytes[2] == 0xFF && jpgBytes[3] == 0xE0 {
-		app0Len := int(binary.BigEndian.Uint16(jpgBytes[4:6]))
-		if 4+app0Len < len(jpgBytes) {
-			insertAt = 4 + app0Len
-		}
-	}
 	metaSegs := buildJPEGSegments(m)
 	var out bytes.Buffer
 	out.Grow(len(jpgBytes) + len(metaSegs))
-	out.Write(jpgBytes[:insertAt])
-	out.Write(metaSegs)
-	out.Write(jpgBytes[insertAt:])
+	out.Write(jpgBytes[:2]) // SOI
+
+	pos := 2
+	inserted := false
+	for pos+4 <= len(jpgBytes) && jpgBytes[pos] == 0xFF {
+		marker := jpgBytes[pos+1]
+		if marker == 0xDA || marker == 0xD9 {
+			break
+		}
+		segLen := int(binary.BigEndian.Uint16(jpgBytes[pos+2 : pos+4]))
+		if segLen < 2 || pos+2+segLen > len(jpgBytes) {
+			break
+		}
+		segEnd := pos + 2 + segLen
+		payload := jpgBytes[pos+4 : segEnd]
+
+		// Preserve APP0 (JFIF) first, then insert fresh metadata segments once.
+		if marker == 0xE0 {
+			out.Write(jpgBytes[pos:segEnd])
+			pos = segEnd
+			if !inserted {
+				out.Write(metaSegs)
+				inserted = true
+			}
+			continue
+		}
+		// Strip prior EXIF/XMP (APP1) and Photoshop IPTC (APP13) to avoid duplicate conflicting metadata on AI re-embed.
+		if marker == 0xE1 && (bytes.HasPrefix(payload, []byte("Exif\x00\x00")) || bytes.HasPrefix(payload, []byte("http://ns.adobe.com/xap/1.0/\x00"))) {
+			pos = segEnd
+			continue
+		}
+		if marker == 0xED && bytes.HasPrefix(payload, []byte("Photoshop 3.0\x00")) {
+			pos = segEnd
+			continue
+		}
+		if !inserted {
+			out.Write(metaSegs)
+			inserted = true
+		}
+		out.Write(jpgBytes[pos:segEnd])
+		pos = segEnd
+	}
+	if !inserted {
+		out.Write(metaSegs)
+	}
+	out.Write(jpgBytes[pos:])
 	return out.Bytes()
 }
 

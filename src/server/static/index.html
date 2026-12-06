@@ -61,6 +61,8 @@
               <button type="button" id="btnEmptyOpen" class="btn btn-primary">TS / 動画ファイルを選択</button>
             </div>
           </div>
+          <div class="preview-sub-overlay" id="previewSubOverlay" style="display:none;"></div>
+          <div class="preview-nico-overlay" id="previewNicoOverlay" style="display:none;"></div>
           <div class="hud-badge" id="hudTime">00:00.000 / 00:00.000</div>
           <div class="hud-crop" id="hudCrop" style="display:none;"></div>
         </div>
@@ -199,6 +201,7 @@
             <div class="meta-note-row">
               <input type="text" id="stillSceneNote" placeholder="シーン・画像内容メモ (例: キャラ名・解説)" />
               <button type="button" id="btnAiAnalyzeFrame" class="btn btn-xs btn-accent" title="ローカルAI (VLM) で現在のフレームを分析してメモ・タグ自動入力">🤖 AI分析</button>
+              <button type="button" id="btnAnalyzeSakuga" class="btn btn-xs btn-secondary" title="選択カット（前後連続フレーム）からSakugabooru照合＋VLMで作画担当・特徴を分析">🎨 作画分析</button>
               <button type="button" id="btnOcrFrame" class="btn btn-xs btn-secondary" title="画面内の字幕・テロップ文字をWindows OCRで読取">文字OCR</button>
             </div>
             <div class="meta-note-row">
@@ -206,10 +209,21 @@
               <button type="button" id="btnLoadSubtitle" class="btn btn-xs btn-secondary" title="現在位置付近のARIB放送字幕を読み込む">💬 字幕読込</button>
             </div>
             <input type="text" id="stillSceneTags" placeholder="追加検索タグ (スペース/カンマ区切り)" />
+            <div id="sakugaResultBox" class="hint-text" style="display:none; margin-top:6px; padding:6px 8px; background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.12); border-radius:6px; line-height:1.45;"></div>
+            <div class="meta-note-row" style="margin-top:6px; align-items:center; gap:6px;">
+              <button type="button" id="btnLoadNicoFile" class="btn btn-xs btn-secondary" title="ニコニコ実況コメント (.jkl/.xml/.json/.txt) を保存してOverlay利用">💬 ニコニコ字幕を保存</button>
+              <input type="file" id="nicoFileInput" accept=".jkl,.xml,.jkc,.json,.txt" style="display:none;" />
+              <label style="font-size:12px; display:flex; align-items:center; gap:4px; cursor:pointer;">
+                <input type="checkbox" id="burnNicoComments" /> ニコニコOverlay (画像/GIF/動画)
+              </label>
+              <span id="nicoStatusText" class="hint" style="margin:0; font-size:11px;"></span>
+            </div>
           </div>
 
           <div class="action-stack">
-            <button type="button" id="btnSaveStill" class="btn btn-primary btn-lg">静止画を保存 (S)</button>
+            <button type="button" id="btnSaveStill" class="btn btn-primary btn-lg">静止画を保存 (S / V)</button>
+            <button type="button" id="btnSaveStillSub" class="btn btn-accent">字幕付きで静止画を保存 (C)</button>
+            <button type="button" id="btnSaveStillNicoSub" class="btn btn-accent">ニコニコ+字幕付きで静止画を保存</button>
             <button type="button" id="btnCopyFrame" class="btn btn-secondary">現在のフレームをコピー (Ctrl+C)</button>
             <button type="button" id="btnBurstSave" class="btn btn-secondary">前後9コマを連番PNG保存</button>
           </div>
@@ -246,7 +260,7 @@
           <div class="preset-grid">
             <button type="button" class="preset-chip" data-gif-preset="anime">アニメ最高画質 24fps</button>
             <button type="button" class="preset-chip" data-gif-preset="smooth">滑らか 50fps</button>
-            <button type="button" class="preset-chip" data-gif-preset="sns">軽量 15MB以内</button>
+            <button type="button" class="preset-chip" data-gif-preset="sns">X/SNS 15MB以内</button>
             <button type="button" class="preset-chip" data-gif-preset="webp">高画質 WebPアニメ</button>
           </div>
 
@@ -275,7 +289,7 @@
               <option value="nvenc_hevc_60">GPU高圧縮 NVENC 60fps HEVC MP4</option>
               <option value="lossless_ts">無劣化 TS 切り出し (無再エンコード・最速)</option>
               <option value="x264_hq">最高画質 CPU x264 60fps MP4</option>
-              <option value="sns_mp4">軽量 720p30 MP4</option>
+              <option value="sns_mp4">SNS/Discord軽量 720p30 MP4</option>
             </select>
           </div>
 
@@ -411,6 +425,8 @@
           <div class="cat-detail-actions">
             <button type="button" id="btnCatSaveEdit" class="btn btn-sm btn-primary">💾 メタデータ保存</button>
             <button type="button" id="btnCatAiAnalyzeItem" class="btn btn-sm btn-accent">🤖 AI分析で補完</button>
+            <button type="button" id="btnCatLearnChar" class="btn btn-sm btn-secondary" title="この画像をキャラクター参照ギャラリーへ登録し次回以降の自動判別精度を向上">👤 キャラ学習</button>
+            <button type="button" id="btnCatSakugaAnalyze" class="btn btn-sm btn-secondary" title="Sakugabooru照合＋ローカルVLMで作画担当・特徴を分析">🎨 作画分析</button>
             <button type="button" id="btnCatOpenFolder" class="btn btn-sm btn-secondary">フォルダを開く</button>
             <button type="button" id="btnCatCopyFile" class="btn btn-sm btn-secondary">コピー</button>
             <button type="button" id="btnCatOpenInStudio" class="btn btn-sm btn-secondary" style="display:none;">🎬 スタジオで開く</button>
@@ -469,6 +485,14 @@
                   <input type="text" id="cfgTempDir" />
                   <button type="button" class="btn btn-sm btn-secondary btn-browse-dir" data-target="cfgTempDir" data-title="作業用Tempフォルダを選択">参照...</button>
                   <button type="button" class="btn btn-sm btn-secondary btn-open-cfg-dir" data-target="cfgTempDir">開く</button>
+                </div>
+              </div>
+              <div class="form-row">
+                <label>NicoJK ログフォルダ (空欄で TVTest\Plugins\NicoJK を自動検出)</label>
+                <div class="input-browse-row">
+                  <input type="text" id="cfgNicoJKLogDir" placeholder="例: &lt;TVTestフォルダ&gt;\Plugins\NicoJK" />
+                  <button type="button" class="btn btn-sm btn-secondary btn-browse-dir" data-target="cfgNicoJKLogDir" data-title="NicoJKログフォルダを選択">参照...</button>
+                  <button type="button" class="btn btn-sm btn-secondary btn-open-cfg-dir" data-target="cfgNicoJKLogDir">開く</button>
                 </div>
               </div>
             </div>
@@ -548,10 +572,33 @@
                 </select>
               </div>
               <div class="check-row">
-                <label><input type="checkbox" id="stillClipboard" checked /> 静止画保存時にクリップボードへコピー</label>
+                <label><input type="checkbox" id="stillClipboard" /> 静止画保存時にクリップボードへ自動コピー (通常はOFF: コピーボタン / Ctrl+C のみコピー)</label>
               </div>
               <div class="check-row" id="subRowStill">
-                <label><input type="checkbox" id="stillBurnSub" /> ARIB字幕を静止画へ焼き込む</label>
+                <label><input type="checkbox" id="stillBurnSub" /> ARIB字幕を静止画へ焼き込む (プレビュー表示連動)</label>
+              </div>
+              <div class="form-2col" style="margin-top:6px;">
+                <div class="form-row">
+                  <label>字幕フォント</label>
+                  <select id="cfgSubtitleFontName">
+                    <option value="Yu Gothic UI">Yu Gothic UI (游ゴシック)</option>
+                    <option value="Meiryo">Meiryo (メイリオ)</option>
+                    <option value="BIZ UDGothic">BIZ UDGothic (UDゴシック)</option>
+                    <option value="MS Gothic">MS Gothic (MS ゴシック)</option>
+                    <option value="MS Mincho">MS Mincho (MS 明朝)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>字幕サイズ (<span id="cfgSubtitleFontSizeVal">64</span>px / 1080p基準)</label>
+                  <input type="range" id="cfgSubtitleFontSize" min="24" max="110" step="2" value="64" />
+                </div>
+              </div>
+              <div class="form-row">
+                <label>字幕背景の透過度 (<span id="cfgSubtitleBgOpacityVal">68</span>% / 0%で背景なし・文字色はARIB字幕の指定色を自動維持)</label>
+                <input type="range" id="cfgSubtitleBgOpacity" min="0" max="100" step="2" value="68" />
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="cfgSuppressLogos" checked /> 画面四隅の放送局ロゴ・透かしを自動軽減 (静止画・GIF・動画・パノラマ共通)</label>
               </div>
             </div>
 
@@ -564,7 +611,10 @@
                 <label><input type="checkbox" id="cfgIncludeSceneInFilename" /> 保存ファイル名にも番組名・シーンタグを含める (Drive検索強化)</label>
               </div>
               <div class="check-row">
-                <label><input type="checkbox" id="cfgAutoLocalAIMetadata" checked /> 保存後にローカルAI (VLM) で画像を自動解析して検索メタデータ (場面説明・タグ・文字) を追記</label>
+                <label><input type="checkbox" id="cfgAutoLocalAIMetadata" checked /> ローカルAI (VLM) が利用可能なら、保存した画像・GIF・動画とライブラリの未解析分を自動解析して検索メタデータ (場面説明・タグ・文字) を追記 (「AI分析」ボタン不要)</label>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="cfgEnableWebCharacterSearch" checked /> 番組タイトルからWeb検索し、画像の特徴から人物・キャラクター名を自動分析してタグへ追加</label>
               </div>
               <div class="form-2col">
                 <div class="form-row">
@@ -641,7 +691,7 @@
                 </select>
               </div>
               <div class="check-row">
-                <label><input type="checkbox" id="stitchSuppressLogos" checked /> 画面四隅の放送局ロゴ・透かしを自動軽減</label>
+                <label><input type="checkbox" id="stitchSuppressLogos" checked /> 画面四隅の放送局ロゴ・透かしを自動軽減 (キャプチャ・GIF・動画・パノラマ結合すべてに適用)</label>
               </div>
               <div class="check-row">
                 <label><input type="checkbox" id="stitchAutoCrop" checked /> 結合後の端の欠けを自動トリミング</label>
@@ -712,7 +762,7 @@
                   <select id="gifMaxSizeMB">
                     <option value="0">制限なし (最高画質)</option>
                     <option value="15">15 MB以内 (標準上限)</option>
-                    <option value="10">10 MB以内</option>
+                    <option value="10">10 MB以内 (Discord等)</option>
                     <option value="8">8 MB以内</option>
                     <option value="5">5 MB以内</option>
                     <option value="3">3 MB以内</option>
@@ -797,7 +847,9 @@
                     <tr><th>Alt + ← / →</th><td>選択区間全体を維持したまま移動</td></tr>
                     <tr><th>Ctrl + タイムラインドラッグ</th><td>離れた別区間を追加</td></tr>
                     <tr><th>Tab / Delete</th><td>複数区間の切替 / 削除</td></tr>
-                    <tr><th>S / Ctrl+C</th><td>静止画保存 / フレームをクリップボードへコピー</td></tr>
+                    <tr><th>S / V</th><td>字幕なし静止画を保存 (クリップボード非保存)</td></tr>
+                    <tr><th>C</th><td>ARIB字幕付き静止画を保存 (クリップボード非保存)</td></tr>
+                    <tr><th>Ctrl+C</th><td>現在のフレームをクリップボードへコピー</td></tr>
                     <tr><th>G / E</th><td>GIF・アニメ書き出し / 動画切り出し</td></tr>
                     <tr><th>Esc</th><td>オプション画面を閉じる</td></tr>
                   </tbody>
@@ -808,7 +860,8 @@
                 <h3>TVTest64 ショートカット</h3>
                 <table class="shortcut-table">
                   <tbody>
-                    <tr><th>V</th><td>ニアリアルタイム高画質キャプチャ (PNG+コピー)</td></tr>
+                    <tr><th>V</th><td>ニアリアルタイム高画質キャプチャ (PNG保存のみ・クリップボード非保存)</td></tr>
+                    <tr><th>C</th><td>字幕付き高画質キャプチャ (ARIB字幕焼込・クリップボード非保存)</td></tr>
                     <tr><th>F8</th><td>自動連続キャプチャ ON/OFF (定期間隔)</td></tr>
                     <tr><th>F9</th><td>自動連続キャプチャ ON/OFF (シーン変化)</td></tr>
                     <tr><th>X</th><td>TVT Clip Studio を開く (設定秒数 / 初期5分)</td></tr>

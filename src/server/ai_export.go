@@ -90,6 +90,132 @@ func runFFmpeg(args ...string) error {
 	return runCmdArgs("ffmpeg", full...)
 }
 
+func findSystemJapaneseFont(preferred string) string {
+	low := strings.ToLower(strings.TrimSpace(preferred))
+	var pref []string
+	switch {
+	case strings.Contains(low, "meiryo") || strings.Contains(low, "メイリオ"):
+		pref = []string{`C:\Windows\Fonts\meiryob.ttc`, `C:\Windows\Fonts\meiryo.ttc`}
+	case strings.Contains(low, "yu") || strings.Contains(low, "游"):
+		pref = []string{`C:\Windows\Fonts\YuGothB.ttc`, `C:\Windows\Fonts\YuGothM.ttc`}
+	case strings.Contains(low, "biz"):
+		pref = []string{`C:\Windows\Fonts\BIZ-UDGothicB.ttc`, `C:\Windows\Fonts\BIZ-UDGothicR.ttc`}
+	case strings.Contains(low, "mincho") || strings.Contains(low, "明朝"):
+		pref = []string{`C:\Windows\Fonts\msmincho.ttc`}
+	case strings.Contains(low, "gothic") || strings.Contains(low, "ゴシック"):
+		pref = []string{`C:\Windows\Fonts\msgothic.ttc`}
+	}
+	defaults := []string{
+		`C:\Windows\Fonts\YuGothB.ttc`,
+		`C:\Windows\Fonts\meiryob.ttc`,
+		`C:\Windows\Fonts\meiryo.ttc`,
+		`C:\Windows\Fonts\YuGothM.ttc`,
+		`C:\Windows\Fonts\msgothic.ttc`,
+		`C:\Windows\Fonts\msmincho.ttc`,
+		`/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc`,
+		`/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`,
+	}
+	for _, c := range append(pref, defaults...) {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func imagesVisiblyDiffer(a, b image.Image) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ab, bb := a.Bounds(), b.Bounds()
+	if ab.Dx() != bb.Dx() || ab.Dy() != bb.Dy() {
+		return true
+	}
+	w, h := ab.Dx(), ab.Dy()
+	diffCnt := 0
+	step := maxInt(1, minInt(w, h)/120)
+	for y := 0; y < h; y += step {
+		for x := 0; x < w; x += step {
+			r1, g1, b1, _ := a.At(ab.Min.X+x, ab.Min.Y+y).RGBA()
+			r2, g2, b2, _ := b.At(bb.Min.X+x, bb.Min.Y+y).RGBA()
+			dr := int(r1>>8) - int(r2>>8)
+			dg := int(g1>>8) - int(g2>>8)
+			db := int(b1>>8) - int(b2>>8)
+			if dr < 0 {
+				dr = -dr
+			}
+			if dg < 0 {
+				dg = -dg
+			}
+			if db < 0 {
+				db = -db
+			}
+			if dr+dg+db > 24 {
+				diffCnt++
+				if diffCnt >= 15 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func burnSubtitleTextWithDrawtext(tmpDir, inPNG, outPNG, text string, dispH int, cfg StudioConfig) error {
+	clean := strings.TrimSpace(strings.ReplaceAll(text, " / ", "\n"))
+	if clean == "" {
+		return errors.New("empty subtitle text")
+	}
+	fontSrc := findSystemJapaneseFont(cfg.SubtitleFontName)
+	fontOpt := ""
+	if fontSrc != "" {
+		if fb, err := os.ReadFile(fontSrc); err == nil && len(fb) > 0 {
+			fn := "subfont" + filepath.Ext(fontSrc)
+			if os.WriteFile(filepath.Join(tmpDir, fn), fb, 0644) == nil {
+				fontOpt = "fontfile=" + fn + ":"
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "arib_txt.txt"), []byte(clean), 0644); err != nil {
+		return err
+	}
+	baseFS := cfg.SubtitleFontSize
+	if baseFS < 20 || baseFS > 140 {
+		baseFS = 64
+	}
+	fs := maxInt(20, int(math.Round(float64(baseFS)*float64(dispH)/1080.0)))
+	marginBottom := maxInt(28, int(math.Round(float64(dispH)*0.055)))
+	colHex := strings.TrimPrefix(strings.TrimSpace(cfg.SubtitleFontColor), "#")
+	if len(colHex) != 6 {
+		colHex = "FFFFFF"
+	}
+	boxOpt := ""
+	if cfg.SubtitleBgOpacity > 0.01 {
+		boxOpt = fmt.Sprintf(":box=1:boxcolor=black@%.2f:boxborderw=14", cfg.SubtitleBgOpacity)
+	}
+	vf := fmt.Sprintf("drawtext=%stextfile=arib_txt.txt:fontsize=%d:fontcolor=0x%s:borderw=3:bordercolor=black%s:x=(w-text_w)/2:y=h-text_h-%d:line_spacing=10", fontOpt, fs, colHex, boxOpt, marginBottom)
+	return runFFmpegInDir(tmpDir, "-i", inPNG, "-vf", vf, "-frames:v", "1", "-update", "1", "-c:v", "png", "-compression_level", "1", outPNG)
+}
+
+func runFFmpegInDir(dir string, args ...string) error {
+	full := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, args...)
+	cmd := exec.Command("ffmpeg", full...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	hideCmdWindow(cmd)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 350 {
+			msg = msg[:350]
+		}
+		return fmt.Errorf("ffmpeg failed (%w): %s", err, msg)
+	}
+	return nil
+}
+
 func vulkanExecutable(baseDir string) (string, string) {
 	dir := filepath.Join(baseDir, "Tools", "realesrgan-ncnn-vulkan")
 	exe := filepath.Join(dir, "realesrgan-ncnn-vulkan.exe")
@@ -100,10 +226,93 @@ func vulkanExecutable(baseDir string) (string, string) {
 	return "", ""
 }
 
-func runVulkanESRGAN(baseDir, inPNG, outPNG, preset string, dispW, dispH int) bool {
+func encodePNGFast(img image.Image) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func cropImageInMemory(img image.Image, cb *CropBox) *image.NRGBA {
+	if img == nil {
+		return nil
+	}
+	src := toNRGBA(img)
+	if cb == nil {
+		return src
+	}
+	b := src.Bounds()
+	x0 := maxInt(b.Min.X, b.Min.X+cb.X)
+	y0 := maxInt(b.Min.Y, b.Min.Y+cb.Y)
+	x1 := minInt(b.Max.X, x0+cb.W)
+	y1 := minInt(b.Max.Y, y0+cb.H)
+	if x1 <= x0 || y1 <= y0 {
+		return src
+	}
+	out := image.NewNRGBA(image.Rect(0, 0, x1-x0, y1-y0))
+	for y := y0; y < y1; y++ {
+		sOff := src.PixOffset(x0, y)
+		dOff := out.PixOffset(0, y-y0)
+		copy(out.Pix[dOff:dOff+(x1-x0)*4], src.Pix[sOff:sOff+(x1-x0)*4])
+	}
+	return out
+}
+
+// resizeNRGBABilinear fast-resizes an NRGBA image in Pure Go (avoids spawning a second FFmpeg process after ESRGAN).
+func resizeNRGBABilinear(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	if sw == dstW && sh == dstH {
+		return src
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	xRatio := float64(sw) / float64(dstW)
+	yRatio := float64(sh) / float64(dstH)
+	for y := 0; y < dstH; y++ {
+		sy := (float64(y)+0.5)*yRatio - 0.5
+		if sy < 0 {
+			sy = 0
+		}
+		y0 := int(sy)
+		y1 := minInt(sh-1, y0+1)
+		fy := sy - float64(y0)
+		ify := 1.0 - fy
+		row0 := y0 * src.Stride
+		row1 := y1 * src.Stride
+		dRow := y * dst.Stride
+		for x := 0; x < dstW; x++ {
+			sx := (float64(x)+0.5)*xRatio - 0.5
+			if sx < 0 {
+				sx = 0
+			}
+			x0 := int(sx)
+			x1 := minInt(sw-1, x0+1)
+			fx := sx - float64(x0)
+			ifx := 1.0 - fx
+			w00 := ifx * ify
+			w10 := fx * ify
+			w01 := ifx * fy
+			w11 := fx * fy
+			p00 := row0 + x0*4
+			p10 := row0 + x1*4
+			p01 := row1 + x0*4
+			p11 := row1 + x1*4
+			dp := dRow + x*4
+			dst.Pix[dp] = uint8(float64(src.Pix[p00])*w00 + float64(src.Pix[p10])*w10 + float64(src.Pix[p01])*w01 + float64(src.Pix[p11])*w11 + 0.5)
+			dst.Pix[dp+1] = uint8(float64(src.Pix[p00+1])*w00 + float64(src.Pix[p10+1])*w10 + float64(src.Pix[p01+1])*w01 + float64(src.Pix[p11+1])*w11 + 0.5)
+			dst.Pix[dp+2] = uint8(float64(src.Pix[p00+2])*w00 + float64(src.Pix[p10+2])*w10 + float64(src.Pix[p01+2])*w01 + float64(src.Pix[p11+2])*w11 + 0.5)
+			dst.Pix[dp+3] = 255
+		}
+	}
+	return dst
+}
+
+func runVulkanESRGANImage(baseDir, inPNG, preset string, dispW, dispH int) (*image.NRGBA, bool) {
 	exe, modelsDir := vulkanExecutable(baseDir)
 	if exe == "" {
-		return false
+		return nil, false
 	}
 	modelName := "realesr-animevideov3-x2"
 	scale := "2"
@@ -111,7 +320,7 @@ func runVulkanESRGAN(baseDir, inPNG, outPNG, preset string, dispW, dispH int) bo
 		modelName = "realesrgan-x4plus"
 		scale = "4"
 	}
-	tmpUp := strings.TrimSuffix(outPNG, ".png") + "_up.png"
+	tmpUp := strings.TrimSuffix(inPNG, ".png") + "_up.png"
 	defer os.Remove(tmpUp)
 
 	args := []string{"-i", inPNG, "-o", tmpUp, "-n", modelName, "-s", scale, "-m", modelsDir, "-f", "png"}
@@ -120,15 +329,29 @@ func runVulkanESRGAN(baseDir, inPNG, outPNG, preset string, dispW, dispH int) bo
 	}
 	if err := runCmdArgs(exe, args...); err != nil {
 		logMsg("Vulkan ESRGAN skipped: %v", err)
+		return nil, false
+	}
+	rawUp, err := os.ReadFile(tmpUp)
+	if err != nil {
+		return nil, false
+	}
+	imUp, _, err := image.Decode(bytes.NewReader(rawUp))
+	if err != nil {
+		return nil, false
+	}
+	return resizeNRGBABilinear(toNRGBA(imUp), dispW, dispH), true
+}
+
+func runVulkanESRGAN(baseDir, inPNG, outPNG, preset string, dispW, dispH int) bool {
+	resized, ok := runVulkanESRGANImage(baseDir, inPNG, preset, dispW, dispH)
+	if !ok || resized == nil {
 		return false
 	}
-	// Resize cleanly back to exact dispW x dispH so crop coordinates match preview display coords
-	if err := runFFmpeg("-i", tmpUp, "-vf", fmt.Sprintf("scale=%d:%d:flags=lanczos", dispW, dispH), "-c:v", "png", "-compression_level", "1", outPNG); err != nil {
-		logMsg("Vulkan resize failed: %v", err)
+	pngBytes, err := encodePNGFast(resized)
+	if err != nil {
 		return false
 	}
-	_, stErr := os.Stat(outPNG)
-	return stErr == nil
+	return os.WriteFile(outPNG, pngBytes, 0644) == nil
 }
 
 func buildStillFilterChain(preset, deintMode string, dispW, dispH int, forAI bool) string {
@@ -281,6 +504,28 @@ func CaptureFromTSBytes(
 	organizePtr *bool,
 	folderStructure string,
 ) (map[string]any, error) {
+	return CaptureFromTSBytesWithOptions(
+		baseDir, tsBytes, cfg, channel, event, 0, videoPID, 0,
+		preset, deintMode, fmtName, crop,
+		false, cfg.SuppressLogos, copyClipboard, isAuto,
+		autoMode, outDirOverride, organizePtr, folderStructure, nil,
+	)
+}
+
+func CaptureFromTSBytesWithOptions(
+	baseDir string,
+	tsBytes []byte,
+	cfg StudioConfig,
+	channel, event string,
+	serviceID, videoPID, subtitlePID int,
+	preset, deintMode, fmtName string,
+	crop map[string]any,
+	burnSubtitles, suppressLogos, copyClipboard, isAuto bool,
+	autoMode, outDirOverride string,
+	organizePtr *bool,
+	folderStructure string,
+	nicoComments []NicoComment,
+) (map[string]any, error) {
 	t0 := time.Now()
 	if preset == "" {
 		preset = "anime_ai"
@@ -305,7 +550,7 @@ func CaptureFromTSBytes(
 		return nil, wErr
 	}
 
-	probe, err := ProbeMedia(tmpTS, 0, videoPID)
+	probe, err := ProbeMedia(tmpTS, serviceID, videoPID)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +628,17 @@ func CaptureFromTSBytes(
 		}
 	}
 
-	useAI := preset == "anime_ai" || preset == "live_ai"
+	if subtitlePID > 0 && (!probe.HasSubtitles || probe.SubtitlePID == 0) {
+		probe.HasSubtitles = true
+		probe.SubtitlePID = subtitlePID
+		probe.SubtitleStreamIndex = nil
+	}
+	sSpec := ""
+	if probe.HasSubtitles || probe.SubtitleStreamIndex != nil || probe.SubtitlePID > 0 {
+		sSpec = ffmpegStreamSpec(probe, "subtitle")
+	}
+	hasNico := len(nicoComments) > 0
+	useAI := (preset == "anime_ai" || preset == "live_ai") && !burnSubtitles && !hasNico
 	cropBox := NormalizeCrop(crop, dispW, dispH)
 	ext, encArgs := formatStillExtAndArgs(fmtName)
 
@@ -395,23 +650,71 @@ func CaptureFromTSBytes(
 
 	basePNG := filepath.Join(tmpWorkDir, "base.png")
 	workPNG := basePNG
-	if useAI {
-		// Decode at native src resolution for ESRGAN, then resize cleanly to dispW x dispH
-		chainAI := buildStillFilterChain(preset, deintMode, probe.SrcWidth, probe.SrcHeight, true)
-		if err := extractFrameToPNG(probe, targetT, 1.5, chainAI, basePNG); err != nil {
+	if burnSubtitles && sSpec != "" {
+		chainCPU := buildStillFilterChain(preset, deintMode, dispW, dispH, false)
+		if err := extractFrameToPNG(probe, targetT, 0.75, chainCPU, workPNG); err != nil {
 			return nil, err
 		}
-		aiPNG := filepath.Join(tmpWorkDir, "ai.png")
-		if runVulkanESRGAN(baseDir, basePNG, aiPNG, preset, dispW, dispH) {
-			workPNG = aiPNG
-		} else {
-			useAI = false
+		if aribASS := BuildShiftedARIBASS(probe, cfg, targetT, targetT, dispW, dispH); aribASS != "" {
+			assPath := filepath.Join(tmpWorkDir, "arib.ass")
+			subPNG := filepath.Join(tmpWorkDir, "arib_sub.png")
+			if os.WriteFile(assPath, []byte(aribASS), 0644) == nil {
+				if fErr := runFFmpegInDir(tmpWorkDir, "-i", workPNG, "-vf", "ass=arib.ass", "-frames:v", "1", "-update", "1", "-c:v", "png", "-compression_level", "1", subPNG); fErr == nil {
+					workPNG = subPNG
+				} else {
+					logMsg("[arib-burn] live capture ass burn failed: %v", fErr)
+				}
+			}
+		}
+	} else {
+		if useAI {
+			// Decode at native src resolution for ESRGAN, then resize cleanly to dispW x dispH
+			chainAI := buildStillFilterChain(preset, deintMode, probe.SrcWidth, probe.SrcHeight, true)
+			if err := extractFrameToPNG(probe, targetT, 1.5, chainAI, basePNG); err != nil {
+				return nil, err
+			}
+			aiPNG := filepath.Join(tmpWorkDir, "ai.png")
+			if runVulkanESRGAN(baseDir, basePNG, aiPNG, preset, dispW, dispH) {
+				workPNG = aiPNG
+			} else {
+				useAI = false
+			}
+		}
+		if !useAI {
+			chainCPU := buildStillFilterChain(preset, deintMode, dispW, dispH, false)
+			if err := extractFrameToPNG(probe, targetT, 1.5, chainCPU, workPNG); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if !useAI {
-		chainCPU := buildStillFilterChain(preset, deintMode, dispW, dispH, false)
-		if err := extractFrameToPNG(probe, targetT, 1.5, chainCPU, workPNG); err != nil {
-			return nil, err
+
+	if suppressLogos {
+		if regs, ok := GetCachedLogoRegions(channel, dispW, dispH); ok && len(regs) > 0 {
+			if preBytes, rErr := os.ReadFile(workPNG); rErr == nil {
+				if preImg, _, dErr := image.Decode(bytes.NewReader(preBytes)); dErr == nil {
+					if cleaned, nRemoved := RemoveLogoRegions(preImg, regs); nRemoved > 0 && cleaned != nil {
+						if encBytes, eErr := encodePNGFast(cleaned); eErr == nil {
+							delogoPNG := filepath.Join(tmpWorkDir, "delogo.png")
+							if os.WriteFile(delogoPNG, encBytes, 0644) == nil {
+								workPNG = delogoPNG
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if hasNico {
+		assTxt := GenerateNicoASS(nicoComments, dispW, dispH, targetT, targetT+1.0, 0.85)
+		if assTxt != "" {
+			assPath := filepath.Join(tmpWorkDir, "nico.ass")
+			if os.WriteFile(assPath, []byte(assTxt), 0644) == nil {
+				nicoPNG := filepath.Join(tmpWorkDir, "nico.png")
+				if runFFmpegInDir(tmpWorkDir, "-i", workPNG, "-vf", "ass=nico.ass", "-frames:v", "1", "-update", "1", "-c:v", "png", "-compression_level", "1", nicoPNG) == nil {
+					workPNG = nicoPNG
+				}
+			}
 		}
 	}
 
@@ -435,7 +738,7 @@ func CaptureFromTSBytes(
 	outW, outH := decImg.Bounds().Dx(), decImg.Bounds().Dy()
 
 	useEmbed := cfg.EmbedSearchMetadata
-	sceneInfo := AnalyzeStillScene(decImg, cropBox != nil, preset, false, event, "通常カット")
+	sceneInfo := AnalyzeStillScene(decImg, cropBox != nil, preset, burnSubtitles, event, "通常カット")
 	var metaVal *StillMetadata
 	if useEmbed {
 		m := BuildStillMetadata(channel, event, time.Now().In(time.Local), outW, outH, &sceneInfo, "", nil, nil, true, "")
@@ -564,6 +867,29 @@ func ExportStill(
 	sceneTagsList []string,
 	embedMetadataPtr, includeScenePtr *bool,
 ) (map[string]any, error) {
+	return ExportStillWithOptions(
+		baseDir, probe, cfg, channel, event, t, deint, fmtName, crop,
+		burnSubtitles, cfg.SuppressLogos, copyClipboard, burstCount,
+		outDirOverride, enhancePreset, folderStructure, capturedAt, sceneNote, sceneTagsRaw,
+		sceneTagsList, embedMetadataPtr, includeScenePtr, nil,
+	)
+}
+
+func ExportStillWithOptions(
+	baseDir string,
+	probe MediaProbe,
+	cfg StudioConfig,
+	channel, event string,
+	t float64,
+	deint, fmtName string,
+	crop map[string]any,
+	burnSubtitles, suppressLogos, copyClipboard bool,
+	burstCount int,
+	outDirOverride, enhancePreset, folderStructure, capturedAt, sceneNote, sceneTagsRaw string,
+	sceneTagsList []string,
+	embedMetadataPtr, includeScenePtr *bool,
+	nicoComments []NicoComment,
+) (map[string]any, error) {
 	t0 := time.Now()
 	preset := enhancePreset
 	if preset == "" {
@@ -616,13 +942,14 @@ func ExportStill(
 		outDir = cfg.StillOutputDir
 	}
 	ext, encArgs := formatStillExtAndArgs(fmtName)
-	useAI := (preset == "anime_ai" || preset == "live_ai") && burstCount <= 1 && !burnSubtitles
+	useAI := (preset == "anime_ai" || preset == "live_ai") && burstCount <= 1
 
 	var savedPaths []string
 	var primaryPath string
 	var outW, outH int
 
-	if burstCount <= 1 && !burnSubtitles {
+	hasNico := len(nicoComments) > 0
+	if burstCount <= 1 {
 		tmpWorkDir, err := os.MkdirTemp(cfg.TempDir, "tvtstill_")
 		if err != nil {
 			return nil, err
@@ -630,45 +957,119 @@ func ExportStill(
 		defer os.RemoveAll(tmpWorkDir)
 
 		basePNG := filepath.Join(tmpWorkDir, "base.png")
-		workPNG := basePNG
+		var workImg *image.NRGBA
+		var rawPNG []byte
 
 		if useAI {
 			chainAI := buildStillFilterChain(preset, deint, probe.SrcWidth, probe.SrcHeight, true)
-			if err := extractFrameToPNG(probe, t, 2.0, chainAI, basePNG); err != nil {
+			if err := extractFrameToPNG(probe, t, 0.75, chainAI, basePNG); err != nil {
 				return nil, err
 			}
-			aiPNG := filepath.Join(tmpWorkDir, "ai.png")
-			if runVulkanESRGAN(baseDir, basePNG, aiPNG, preset, dispW, dispH) {
-				workPNG = aiPNG
+			if aiImg, ok := runVulkanESRGANImage(baseDir, basePNG, preset, dispW, dispH); ok && aiImg != nil {
+				workImg = aiImg
 			} else {
 				useAI = false
 			}
 		}
 		if !useAI {
 			chainCPU := buildStillFilterChain(preset, deint, dispW, dispH, false)
-			if err := extractFrameToPNG(probe, t, 2.0, chainCPU, workPNG); err != nil {
+			if err := extractFrameToPNG(probe, t, 0.75, chainCPU, basePNG); err != nil {
 				return nil, err
 			}
-		}
-		if cropBox != nil {
-			croppedPNG := filepath.Join(tmpWorkDir, "cropped.png")
-			if err := runFFmpeg("-i", workPNG, "-vf", fmt.Sprintf("crop=%d:%d:%d:%d", cropBox.W, cropBox.H, cropBox.X, cropBox.Y), "-c:v", "png", "-compression_level", "1", croppedPNG); err != nil {
-				return nil, err
+			rb, rErr := os.ReadFile(basePNG)
+			if rErr != nil {
+				return nil, rErr
 			}
-			workPNG = croppedPNG
+			im, _, dErr := image.Decode(bytes.NewReader(rb))
+			if dErr != nil {
+				return nil, dErr
+			}
+			workImg = toNRGBA(im)
+			rawPNG = rb
 		}
 
-		rawPNG, err := os.ReadFile(workPNG)
-		if err != nil {
-			return nil, err
+		modified := workImg != nil && len(rawPNG) == 0
+		if suppressLogos && workImg != nil {
+			if regs, ok := GetCachedLogoRegions(channel, dispW, dispH); ok && len(regs) > 0 {
+				if cleaned, nRemoved := RemoveLogoRegions(workImg, regs); nRemoved > 0 && cleaned != nil {
+					workImg = cleaned
+					modified = true
+				}
+			}
 		}
-		decImg, _, err := image.Decode(bytes.NewReader(rawPNG))
-		if err != nil {
-			return nil, err
+		if burnSubtitles && workImg != nil {
+			subIn := filepath.Join(tmpWorkDir, "arib_in.png")
+			subOut := filepath.Join(tmpWorkDir, "arib_out.png")
+			burned := false
+			if pb, eErr := encodePNGFast(workImg); eErr == nil && os.WriteFile(subIn, pb, 0644) == nil {
+				if aribASS := BuildShiftedARIBASS(probe, cfg, t, t, dispW, dispH); aribASS != "" {
+					assPath := filepath.Join(tmpWorkDir, "arib.ass")
+					if os.WriteFile(assPath, []byte(aribASS), 0644) == nil {
+						if fErr := runFFmpegInDir(tmpWorkDir, "-i", subIn, "-vf", "ass=arib.ass", "-frames:v", "1", "-update", "1", "-c:v", "png", "-compression_level", "1", subOut); fErr == nil {
+							if sb, rErr := os.ReadFile(subOut); rErr == nil {
+								if sim, _, dErr := image.Decode(bytes.NewReader(sb)); dErr == nil && imagesVisiblyDiffer(workImg, sim) {
+									workImg = toNRGBA(sim)
+									rawPNG = sb
+									modified = false
+									burned = true
+								}
+							}
+						} else {
+							logMsg("[arib-burn] still ass burn failed (trying drawtext): %v", fErr)
+						}
+					}
+				}
+				// Fallback: drawtext with Windows system Japanese font (immune to libass/fontconfig issues!)
+				if !burned {
+					subTxt := ResolveSubtitleTextAt(probe, cfg, t, sceneNote)
+					if subTxt != "" {
+						dtOut := filepath.Join(tmpWorkDir, "arib_dt.png")
+						if dtErr := burnSubtitleTextWithDrawtext(tmpWorkDir, subIn, dtOut, subTxt, dispH, cfg); dtErr == nil {
+							if sb, rErr := os.ReadFile(dtOut); rErr == nil {
+								if sim, _, dErr := image.Decode(bytes.NewReader(sb)); dErr == nil {
+									workImg = toNRGBA(sim)
+									rawPNG = sb
+									modified = false
+									burned = true
+								}
+							}
+						} else {
+							logMsg("[arib-burn] drawtext fallback failed: %v", dtErr)
+						}
+					}
+				}
+			}
 		}
+		if hasNico && workImg != nil {
+			assTxt := GenerateNicoASS(nicoComments, dispW, dispH, t, t+1.0, 0.85)
+			if assTxt != "" {
+				assPath := filepath.Join(tmpWorkDir, "nico.ass")
+				nicoIn := filepath.Join(tmpWorkDir, "nico_in.png")
+				nicoOut := filepath.Join(tmpWorkDir, "nico_out.png")
+				if pb, eErr := encodePNGFast(workImg); eErr == nil && os.WriteFile(nicoIn, pb, 0644) == nil && os.WriteFile(assPath, []byte(assTxt), 0644) == nil {
+					if fErr := runFFmpegInDir(tmpWorkDir, "-i", nicoIn, "-vf", "ass=nico.ass", "-frames:v", "1", "-update", "1", "-c:v", "png", "-compression_level", "1", nicoOut); fErr != nil {
+						logMsg("[nico-burn] still ass burn failed: %v", fErr)
+					} else {
+						if nb, rErr := os.ReadFile(nicoOut); rErr == nil {
+							if nim, _, dErr := image.Decode(bytes.NewReader(nb)); dErr == nil {
+								workImg = toNRGBA(nim)
+								rawPNG = nb
+								modified = false
+							}
+						}
+					}
+				}
+			}
+		}
+		if cropBox != nil && workImg != nil {
+			workImg = cropImageInMemory(workImg, cropBox)
+			modified = true
+		}
+
+		decImg := image.Image(workImg)
 		outW, outH = decImg.Bounds().Dx(), decImg.Bounds().Dy()
 		dt := ResolveCaptureDateTime(capturedAt, &t, dur)
-		sceneInfo := AnalyzeStillScene(decImg, cropBox != nil, preset, false, event, "通常カット")
+		sceneInfo := AnalyzeStillScene(decImg, cropBox != nil, preset, burnSubtitles, event, "通常カット")
 		var metaVal *StillMetadata
 		if useEmbed {
 			m := BuildStillMetadata(channel, event, dt, outW, outH, &sceneInfo, sceneNote, userTags, &t, false, "")
@@ -684,6 +1085,12 @@ func ExportStill(
 			return nil, err
 		}
 		if ext == "png" {
+			if modified || len(rawPNG) == 0 {
+				rawPNG, err = encodePNGFast(workImg)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if metaVal != nil {
 				rawPNG = EmbedPNGMetadata(rawPNG, *metaVal)
 			}
@@ -691,7 +1098,17 @@ func ExportStill(
 				return nil, err
 			}
 		} else {
-			convArgs := append([]string{"-i", workPNG}, encArgs...)
+			finalSrc := filepath.Join(tmpWorkDir, "final_src.png")
+			if modified || len(rawPNG) == 0 {
+				rawPNG, err = encodePNGFast(workImg)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := os.WriteFile(finalSrc, rawPNG, 0644); err != nil {
+				return nil, err
+			}
+			convArgs := append([]string{"-i", finalSrc}, encArgs...)
 			convArgs = append(convArgs, outPath)
 			if err := runFFmpeg(convArgs...); err != nil {
 				return nil, err
@@ -776,16 +1193,37 @@ func ExportStill(
 		relSS = math.Max(0, targetStart-preSS)
 	}
 	chain := buildStillFilterChain(preset, deint, dispW, dispH, false)
+	if suppressLogos {
+		if boxes := DetectCornerLogoBoxesFromMedia(probe, t, deint); len(boxes) > 0 {
+			if dChain := BuildFFmpegDelogoChain(boxes, dispW, dispH); dChain != "" {
+				chain += "," + dChain
+			}
+		}
+	}
+	nicoAssFilter := ""
+	if hasNico {
+		_ = os.MkdirAll(cfg.TempDir, 0755)
+		if tmpNicoDir, tErr := os.MkdirTemp(cfg.TempDir, "tvtnico_"); tErr == nil {
+			defer os.RemoveAll(tmpNicoDir)
+			assTxt := GenerateNicoASS(nicoComments, dispW, dispH, preSS+relSS, preSS+relSS+3.0, 0.85)
+			if assTxt != "" {
+				assPath := filepath.Join(tmpNicoDir, "nico.ass")
+				if os.WriteFile(assPath, []byte(assTxt), 0644) == nil {
+					nicoAssFilter = fmt.Sprintf(",ass='%s'", EscapeFFmpegFilterPath(assPath))
+				}
+			}
+		}
+	}
 	var filterArgs []string
 	if burnSubtitles && sSpec != "" {
-		fc := fmt.Sprintf("[%s]%s[v];[%s]scale=%d:%d[s];[v][s]overlay=shortest=0:eof_action=pass", vSpec, chain, sSpec, dispW, dispH)
+		fc := fmt.Sprintf("[%s]%s[v];[%s]scale=%d:%d[s];[v][s]overlay=shortest=0:eof_action=pass%s", vSpec, chain, sSpec, dispW, dispH, nicoAssFilter)
 		if cropBox != nil {
 			fc += fmt.Sprintf(",crop=%d:%d:%d:%d", cropBox.W, cropBox.H, cropBox.X, cropBox.Y)
 		}
 		fc += ",format=rgb24[out]"
 		filterArgs = []string{"-filter_complex", fc, "-map", "[out]"}
 	} else {
-		vf := chain
+		vf := chain + nicoAssFilter
 		if cropBox != nil {
 			vf += fmt.Sprintf(",crop=%d:%d:%d:%d", cropBox.W, cropBox.H, cropBox.X, cropBox.Y)
 		}
@@ -980,7 +1418,7 @@ func enforceXGIFLimits(frames []string, fps, targetW, targetH int, boomerang boo
 		return frames, fps, targetW, targetH, calcOutFrames(len(frames)), maxSizeMB
 	}
 
-	// Standard GIF89a compatibility guardrails:
+	// Standard animated GIF compatibility rules:
 	// - Max dimensions: 1280x1080 (keep aspect ratio & even pixels)
 	// - Max frames: 350 total output frames
 	// - Max pixels: 300M total pixels (use 290M for safety margin)
@@ -1275,6 +1713,35 @@ func ExportGIF(
 	capturedAt string,
 	xCompatible bool,
 ) (map[string]any, error) {
+	return ExportGIFWithOptions(
+		baseDir, probe, cfg, channel, event, start, end,
+		encoder, deint, fps, width, quality, speed, boomerang,
+		crop, burnSubtitles, cfg.SuppressLogos,
+		outDirOverride, folderStructure, segments, compressLevel, maxSizeMB,
+		capturedAt, xCompatible, nil,
+	)
+}
+
+func ExportGIFWithOptions(
+	baseDir string,
+	probe MediaProbe,
+	cfg StudioConfig,
+	channel, event string,
+	start, end float64,
+	encoder, deint string,
+	fps, width, quality int,
+	speed float64,
+	boomerang bool,
+	crop map[string]any,
+	burnSubtitles, suppressLogos bool,
+	outDirOverride, folderStructure string,
+	segments []GifSegment,
+	compressLevel string,
+	maxSizeMB float64,
+	capturedAt string,
+	xCompatible bool,
+	nicoComments []NicoComment,
+) (map[string]any, error) {
 	t0 := time.Now()
 	if encoder == "" {
 		encoder = "gifski"
@@ -1329,12 +1796,15 @@ func ExportGIF(
 	targetH = maxInt(2, targetH)
 
 	vSpec := ffmpegStreamSpec(probe, "video")
-	sSpec := ""
-	if probe.SubtitleStreamIndex != nil {
-		sSpec = ffmpegStreamSpec(probe, "subtitle")
-	}
 	deintFlt := BuildFFmpegDeintFilter(deint)
 	chain := fmt.Sprintf("%s,zscale=w=%d:h=%d:f=lanczos:matrixin=709:primariesin=709:transferin=709:matrix=709:primaries=709:transfer=709", deintFlt, dispW, dispH)
+	if suppressLogos {
+		if boxes := DetectCornerLogoBoxesFromMedia(probe, start, deint); len(boxes) > 0 {
+			if dChain := BuildFFmpegDelogoChain(boxes, dispW, dispH); dChain != "" {
+				chain += "," + dChain
+			}
+		}
+	}
 	sampleFps := float64(fps) / speed
 	var tailOps []string
 	if cropBox != nil {
@@ -1343,23 +1813,37 @@ func ExportGIF(
 	tailOps = append(tailOps, fmt.Sprintf("fps=%.6f", sampleFps), fmt.Sprintf("zscale=w=%d:h=%d:f=lanczos", targetW, targetH))
 	tailStr := "," + strings.Join(tailOps, ",")
 
-	baseFC := fmt.Sprintf("[%s]%s%s", vSpec, chain, tailStr)
-	if burnSubtitles && sSpec != "" {
-		baseFC = fmt.Sprintf("[%s]%s[v];[%s]scale=%d:%d[s];[v][s]overlay=shortest=0:eof_action=pass%s", vSpec, chain, sSpec, dispW, dispH, tailStr)
-	}
-
 	extractSegmentsPNGs := func(tmpDir string) ([]string, error) {
 		var all []string
 		for si, seg := range normSegs {
 			segDur := seg[1] - seg[0]
 			pSS := math.Max(0, seg[0]-2.0)
 			rSS := math.Max(0, seg[0]-pSS)
+			nicoFlt := ""
+			if len(nicoComments) > 0 {
+				if assTxt := GenerateNicoASS(nicoComments, dispW, dispH, pSS, seg[1], 0.85); assTxt != "" {
+					fn := fmt.Sprintf("nico_%02d.ass", si)
+					if os.WriteFile(filepath.Join(tmpDir, fn), []byte(assTxt), 0644) == nil {
+						nicoFlt = ",ass=" + fn
+					}
+				}
+			}
+			aribFlt := ""
+			if burnSubtitles {
+				if aribASS := BuildShiftedARIBASS(probe, cfg, pSS, seg[1], dispW, dispH); aribASS != "" {
+					fn := fmt.Sprintf("arib_%02d.ass", si)
+					if os.WriteFile(filepath.Join(tmpDir, fn), []byte(aribASS), 0644) == nil {
+						aribFlt = ",ass=" + fn
+					}
+				}
+			}
+			segFC := fmt.Sprintf("[%s]%s%s%s%s", vSpec, chain, aribFlt, nicoFlt, tailStr)
 			pat := filepath.Join(tmpDir, fmt.Sprintf("seg_%02d_%%05d.png", si))
-			if err := runFFmpeg(
+			if err := runFFmpegInDir(tmpDir,
 				"-analyzeduration", "8000000", "-probesize", "10000000",
 				"-ss", fmt.Sprintf("%.3f", pSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", rSS),
 				"-t", fmt.Sprintf("%.3f", segDur),
-				"-filter_complex", baseFC+",format=rgb24[out]",
+				"-filter_complex", segFC+",format=rgb24[out]",
 				"-map", "[out]", "-an", "-sn", "-c:v", "png", "-compression_level", "1", pat,
 			); err != nil {
 				return nil, err
@@ -1719,6 +2203,26 @@ func ExportClipWithMeta(
 	outDirOverride, folderStructure, capturedAt, dialogue, sceneNote string,
 	sceneTagsList []string,
 ) (map[string]any, error) {
+	return ExportClipWithFullOptions(
+		probe, cfg, channel, event, start, end, preset, crop,
+		burnSubtitles, cfg.SuppressLogos, cq, outDirOverride, folderStructure,
+		capturedAt, dialogue, sceneNote, sceneTagsList, nil,
+	)
+}
+
+func ExportClipWithFullOptions(
+	probe MediaProbe,
+	cfg StudioConfig,
+	channel, event string,
+	start, end float64,
+	preset string,
+	crop map[string]any,
+	burnSubtitles, suppressLogos bool,
+	cq int,
+	outDirOverride, folderStructure, capturedAt, dialogue, sceneNote string,
+	sceneTagsList []string,
+	nicoComments []NicoComment,
+) (map[string]any, error) {
 	t0 := time.Now()
 	if preset == "" {
 		preset = "nvenc_h264_60"
@@ -1815,8 +2319,9 @@ func ExportClipWithMeta(
 	}
 	preSS := math.Max(0, start-2.0)
 	relSS := math.Max(0, start-preSS)
+	hasNico := len(nicoComments) > 0
 	canCudaFull := (preset == "nvenc_h264_60" || preset == "nvenc_hevc_60") &&
-		probe.Codec == "mpeg2video" && cropBox == nil && !(burnSubtitles && sSpec != "")
+		probe.Codec == "mpeg2video" && cropBox == nil && !(burnSubtitles && sSpec != "") && !suppressLogos && !hasNico
 	colorTags := []string{"-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"}
 	audioArgs := []string{"-an"}
 	if aSpec != "" {
@@ -1868,10 +2373,38 @@ func ExportClipWithMeta(
 			}
 		}
 		chain := fmt.Sprintf("%s,zscale=w=%d:h=%d:f=lanczos:matrixin=709:primariesin=709:transferin=709:matrix=709:primaries=709:transfer=709", deintFlt, dispW, dispH)
-		fc := fmt.Sprintf("[%s]%s", vSpec, chain)
-		if burnSubtitles && sSpec != "" {
-			fc = fmt.Sprintf("[%s]%s[v];[%s]scale=%d:%d[s];[v][s]overlay=shortest=0:eof_action=pass", vSpec, chain, sSpec, dispW, dispH)
+		if suppressLogos {
+			if boxes := DetectCornerLogoBoxesFromMedia(probe, start, "bwdif30"); len(boxes) > 0 {
+				if dChain := BuildFFmpegDelogoChain(boxes, dispW, dispH); dChain != "" {
+					chain += "," + dChain
+				}
+			}
 		}
+		clipSubDir := ""
+		if hasNico || burnSubtitles {
+			_ = os.MkdirAll(cfg.TempDir, 0755)
+			if d, tErr := os.MkdirTemp(cfg.TempDir, "tvtclipsub_"); tErr == nil {
+				clipSubDir = d
+				defer os.RemoveAll(clipSubDir)
+			}
+		}
+		nicoFlt := ""
+		if hasNico && clipSubDir != "" {
+			if assTxt := GenerateNicoASS(nicoComments, dispW, dispH, preSS, end, 0.85); assTxt != "" {
+				if os.WriteFile(filepath.Join(clipSubDir, "nico.ass"), []byte(assTxt), 0644) == nil {
+					nicoFlt = ",ass=nico.ass"
+				}
+			}
+		}
+		aribFlt := ""
+		if burnSubtitles && clipSubDir != "" {
+			if aribASS := BuildShiftedARIBASS(probe, cfg, preSS, end, dispW, dispH); aribASS != "" {
+				if os.WriteFile(filepath.Join(clipSubDir, "arib.ass"), []byte(aribASS), 0644) == nil {
+					aribFlt = ",ass=arib.ass"
+				}
+			}
+		}
+		fc := fmt.Sprintf("[%s]%s%s%s", vSpec, chain, aribFlt, nicoFlt)
 		if cropBox != nil {
 			fc += fmt.Sprintf(",crop=%d:%d:%d:%d", cropBox.W, cropBox.H, cropBox.X, cropBox.Y)
 			if preset == "sns_mp4" {
@@ -1898,7 +2431,7 @@ func ExportClipWithMeta(
 		args = append(args, colorTags...)
 		args = append(args, mp4MetaArgs...)
 		args = append(args, "-movflags", "+faststart", outPath)
-		if err := runFFmpeg(args...); err != nil {
+		if err := runFFmpegInDir(clipSubDir, args...); err != nil {
 			return nil, err
 		}
 	}

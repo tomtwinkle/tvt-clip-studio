@@ -258,7 +258,9 @@ func ProbeMedia(path string, serviceID int, videoPID int) (MediaProbe, error) {
 			subStreams = append(subStreams, s)
 		}
 	}
-	if len(subStreams) == 0 {
+	// Only fall back to all streams when no specific program/service was matched;
+	// in multi-program BS/CS TS streams, falling back to data.Streams would steal another channel's subtitles.
+	if len(subStreams) == 0 && chosenProg == nil {
 		for _, s := range data.Streams {
 			if s.CodecType == "subtitle" {
 				subStreams = append(subStreams, s)

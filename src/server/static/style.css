@@ -536,3 +536,72 @@ select, input[type="text"], input[type="number"] {
   opacity: 0; pointer-events: none; transition: opacity 0.2s ease; z-index: 50;
 }
 .toast.show { opacity: 1; }
+.preview-sub-overlay {
+  position: absolute;
+  left: 50%;
+  bottom: 34px;
+  transform: translateX(-50%);
+  max-width: 96%;
+  width: max-content;
+  padding: 8px 16px;
+  background: rgba(0, 0, 0, 0.68);
+  color: #ffffff;
+  font-family: "Meiryo", "Yu Gothic UI", sans-serif;
+  font-size: clamp(16px, 2.5vw, 34px);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1.45;
+  text-align: left;
+  text-shadow: -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000;
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 6;
+  white-space: pre-line;
+}
+.preview-sub-overlay.pos-layer {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
+  transform: none;
+  overflow: hidden;
+}
+.preview-sub-overlay .sub-cue-item {
+  position: absolute;
+  width: max-content;
+  max-width: 94%;
+  padding: 3px 10px;
+  border-radius: 3px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  white-space: pre;
+  text-shadow: -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000;
+  pointer-events: none;
+}
+.preview-sub-overlay .sub-cue-item.is-ruby {
+  padding: 1px 5px;
+  letter-spacing: 0.04em;
+  line-height: 1.05;
+  text-shadow: -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000;
+}
+
+.preview-nico-overlay {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 7;
+}
+.nico-line {
+  position: absolute;
+  white-space: nowrap;
+  font-family: "Meiryo", "Yu Gothic UI", sans-serif;
+  font-weight: 700;
+  line-height: 1.15;
+  opacity: 0.92;
+  text-shadow: -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000;
+}

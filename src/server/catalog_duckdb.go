@@ -85,6 +85,8 @@ type CatalogEditPatch struct {
 	SceneNote string `json:"sceneNote"`
 	OCRText   string `json:"ocrText"`
 	Tags      string `json:"tags"`
+	// MarkAIEnriched flags the row as AI-analyzed (set by AI analysis paths only).
+	MarkAIEnriched bool `json:"-"`
 }
 
 type catalogOpKind int
@@ -1056,9 +1058,86 @@ FROM media_items WHERE id = %s LIMIT 1`, sqlText(id)))
 	return &rec, nil
 }
 
+func (m *CatalogManager) isStopped() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopped
+}
+
+// IsScanning reports whether a folder rescan is currently running.
+func (m *CatalogManager) IsScanning() bool {
+	return m.scanning.Load()
+}
+
+// ListAIPending returns up to limit catalog rows that have not been AI-analyzed yet,
+// newest first, skipping excludeIDs (e.g. items that recently failed).
+func (m *CatalogManager) ListAIPending(limit int, excludeIDs []string) ([]CatalogRecord, error) {
+	if m.isStopped() {
+		return nil, errors.New("catalog stopped")
+	}
+	limit = maxInt(1, minInt(200, limit))
+	excludeSQL := ""
+	if len(excludeIDs) > 0 {
+		quoted := make([]string, 0, len(excludeIDs))
+		for i, id := range excludeIDs {
+			if i >= 500 {
+				break
+			}
+			quoted = append(quoted, sqlText(id))
+		}
+		excludeSQL = " AND id NOT IN (" + strings.Join(quoted, ", ") + ")"
+	}
+	rows, err := m.worker.execQueryJSON(fmt.Sprintf(`
+SELECT
+    id, file_path, file_name, media_type, ext,
+    strftime(captured_at, '%%Y-%%m-%%d %%H:%%M:%%S') AS captured_at,
+    CAST(capture_date AS VARCHAR) AS capture_date,
+    program, episode, channel, event_raw,
+    dialogue, dialogue_source, scene_cut, scene_note, ocr_text, tags, metadata_text,
+    width, height, duration_sec, frame_count, file_size, mtime_unix,
+    source_path, source_time_sec, ai_enriched,
+    strftime(updated_at, '%%Y-%%m-%%d %%H:%%M:%%S') AS updated_at
+FROM media_items
+WHERE NOT coalesce(ai_enriched, FALSE)%s
+ORDER BY captured_at DESC
+LIMIT %d`, excludeSQL, limit))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]CatalogRecord, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, rowToCatalogRecord(r))
+	}
+	return out, nil
+}
+
+// CountAIPending returns how many catalog rows still lack AI metadata.
+func (m *CatalogManager) CountAIPending() (int, error) {
+	if m.isStopped() {
+		return 0, errors.New("catalog stopped")
+	}
+	rows, err := m.worker.execQueryJSON("SELECT COUNT(*) AS cnt FROM media_items WHERE NOT coalesce(ai_enriched, FALSE)")
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) > 0 {
+		if f, ok := rows[0]["cnt"].(float64); ok {
+			return int(f), nil
+		}
+	}
+	return 0, nil
+}
+
 func (m *CatalogManager) UpdateEditable(patch CatalogEditPatch) (*CatalogRecord, error) {
 	if strings.TrimSpace(patch.ID) == "" {
 		return nil, errors.New("missing id")
+	}
+	if m.isStopped() {
+		return nil, errors.New("catalog stopped")
+	}
+	aiSql := "ai_enriched"
+	if patch.MarkAIEnriched {
+		aiSql = "TRUE"
 	}
 	sqlStmt := fmt.Sprintf(`
 UPDATE media_items SET
@@ -1070,6 +1149,7 @@ UPDATE media_items SET
     scene_note = %s,
     ocr_text = %s,
     tags = %s,
+    ai_enriched = %s,
     search_blob = lower(trim(
         coalesce(%s,'') || ' ' || coalesce(%s,'') || ' ' || coalesce(%s,'') || ' ' ||
         coalesce(event_raw,'') || ' ' || CAST(capture_date AS VARCHAR) || ' ' || coalesce(%s,'') || ' ' ||
@@ -1087,6 +1167,7 @@ CHECKPOINT;`,
 		sqlText(strings.TrimSpace(patch.SceneNote)),
 		sqlText(strings.TrimSpace(patch.OCRText)),
 		sqlText(strings.TrimSpace(patch.Tags)),
+		aiSql,
 		sqlText(strings.TrimSpace(patch.Program)),
 		sqlText(strings.TrimSpace(patch.Episode)),
 		sqlText(strings.TrimSpace(patch.Channel)),

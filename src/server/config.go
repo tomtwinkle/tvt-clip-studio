@@ -15,37 +15,47 @@ import (
 )
 
 type StudioConfig struct {
-	ServerPort                  int     `json:"serverPort"`
-	RingBufferMB                int     `json:"ringBufferMB"`
-	MaxRewindMinutes            int     `json:"maxRewindMinutes"`
-	DefaultDumpSeconds          int     `json:"defaultDumpSeconds"`
-	QuickClipSeconds            int     `json:"quickClipSeconds"`
-	StillOutputDir              string  `json:"stillOutputDir"`
-	GifOutputDir                string  `json:"gifOutputDir"`
-	ClipOutputDir               string  `json:"clipOutputDir"`
-	StillCopyClipboard          bool    `json:"stillCopyClipboard"`
-	TempDir                     string  `json:"tempDir"`
-	CapturePreset               string  `json:"capturePreset"`
-	AutoCapturePreset           string  `json:"autoCapturePreset"`
-	AutoCaptureIntervalMs       int     `json:"autoCaptureIntervalMs"`
-	AutoCaptureMode             string  `json:"autoCaptureMode"`
-	AutoCaptureSkipDuplicate    bool    `json:"autoCaptureSkipDuplicate"`
-	AutoCaptureSkipBlack        bool    `json:"autoCaptureSkipBlack"`
-	AutoCaptureDuplicateThresh  float64 `json:"autoCaptureDuplicateThreshold"`
-	AutoCaptureSceneThresh      float64 `json:"autoCaptureSceneThreshold"`
-	CaptureDelayMs              int     `json:"captureDelayMs"`
-	OrganizeByProgram           bool    `json:"organizeByProgram"`
-	FolderStructure             string  `json:"folderStructure"`
-	CustomSubdirTemplate        string  `json:"customSubdirTemplate"`
-	CustomFilenameTemplate      string  `json:"customFilenameTemplate"`
-	EmbedSearchMetadata         bool    `json:"embedSearchMetadata"`
-	IncludeSceneInFilename      bool    `json:"includeSceneInFilename"`
-	AutoLocalAIMetadata         bool    `json:"autoLocalAIMetadata"`
-	LocalAIMode                 string  `json:"localAIMode"`
-	LocalAIEndpoint             string  `json:"localAIEndpoint"`
-	LocalAIModel                string  `json:"localAIModel"`
-	LocalAIIdleSec              int     `json:"localAIIdleSec"`
-	CatalogDBPath               string  `json:"catalogDbPath"`
+	ServerPort                 int     `json:"serverPort"`
+	RingBufferMB               int     `json:"ringBufferMB"`
+	MaxRewindMinutes           int     `json:"maxRewindMinutes"`
+	DefaultDumpSeconds         int     `json:"defaultDumpSeconds"`
+	QuickClipSeconds           int     `json:"quickClipSeconds"`
+	StillOutputDir             string  `json:"stillOutputDir"`
+	GifOutputDir               string  `json:"gifOutputDir"`
+	ClipOutputDir              string  `json:"clipOutputDir"`
+	StillCopyClipboard         bool    `json:"stillCopyClipboard"`
+	TempDir                    string  `json:"tempDir"`
+	CapturePreset              string  `json:"capturePreset"`
+	AutoCapturePreset          string  `json:"autoCapturePreset"`
+	AutoCaptureIntervalMs      int     `json:"autoCaptureIntervalMs"`
+	AutoCaptureMode            string  `json:"autoCaptureMode"`
+	AutoCaptureSkipDuplicate   bool    `json:"autoCaptureSkipDuplicate"`
+	AutoCaptureSkipBlack       bool    `json:"autoCaptureSkipBlack"`
+	AutoCaptureDuplicateThresh float64 `json:"autoCaptureDuplicateThreshold"`
+	AutoCaptureSceneThresh     float64 `json:"autoCaptureSceneThreshold"`
+	CaptureDelayMs             int     `json:"captureDelayMs"`
+	OrganizeByProgram          bool    `json:"organizeByProgram"`
+	FolderStructure            string  `json:"folderStructure"`
+	CustomSubdirTemplate       string  `json:"customSubdirTemplate"`
+	CustomFilenameTemplate     string  `json:"customFilenameTemplate"`
+	EmbedSearchMetadata        bool    `json:"embedSearchMetadata"`
+	IncludeSceneInFilename     bool    `json:"includeSceneInFilename"`
+	AutoLocalAIMetadata        bool    `json:"autoLocalAIMetadata"`
+	LocalAIMode                string  `json:"localAIMode"`
+	LocalAIEndpoint            string  `json:"localAIEndpoint"`
+	LocalAIModel               string  `json:"localAIModel"`
+	LocalAIIdleSec             int     `json:"localAIIdleSec"`
+	CatalogDBPath              string  `json:"catalogDbPath"`
+	SuppressLogos              bool    `json:"suppressLogos"`
+	EnableWebCharacterSearch   bool    `json:"enableWebCharacterSearch"`
+	NicoCommentsDir            string  `json:"nicoCommentsDir"`
+	NicoJKLogDir               string  `json:"nicoJKLogDir"`
+	AutoFetchNicoComments      bool    `json:"autoFetchNicoComments"`
+	SubtitlesDir               string  `json:"subtitlesDir"`
+	SubtitleFontName           string  `json:"subtitleFontName"`
+	SubtitleFontSize           int     `json:"subtitleFontSize"`
+	SubtitleFontColor          string  `json:"subtitleFontColor"`
+	SubtitleBgOpacity          float64 `json:"subtitleBgOpacity"`
 }
 
 var validFolderStructures = map[string]bool{
@@ -89,7 +99,7 @@ func defaultConfig(baseDir string) StudioConfig {
 		StillOutputDir:             filepath.Join(baseDir, "Output", "Capture"),
 		GifOutputDir:               filepath.Join(baseDir, "Output", "GIF"),
 		ClipOutputDir:              filepath.Join(baseDir, "Output", "Clips"),
-		StillCopyClipboard:         true,
+		StillCopyClipboard:         false,
 		TempDir:                    filepath.Join(baseDir, "Temp"),
 		CapturePreset:              "anime_ai",
 		AutoCapturePreset:          "anime_ai",
@@ -112,6 +122,16 @@ func defaultConfig(baseDir string) StudioConfig {
 		LocalAIModel:               "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
 		LocalAIIdleSec:             180,
 		CatalogDBPath:              filepath.Join(baseDir, "Data", "catalog.duckdb"),
+		SuppressLogos:              true,
+		EnableWebCharacterSearch:   true,
+		NicoCommentsDir:            filepath.Join(baseDir, "Data", "NicoComments"),
+		NicoJKLogDir:               "",
+		AutoFetchNicoComments:      true,
+		SubtitlesDir:               filepath.Join(baseDir, "Data", "Subtitles"),
+		SubtitleFontName:           "Yu Gothic UI",
+		SubtitleFontSize:           64,
+		SubtitleFontColor:          "#FFFFFF",
+		SubtitleBgOpacity:          0.68,
 	}
 }
 
@@ -281,6 +301,57 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 			cfg.CatalogDBPath = filepath.Clean(filepath.Join(filepath.Dir(iniPath), rawCat))
 		}
 	}
+	if v, ok := kv["SuppressLogos"]; ok {
+		cfg.SuppressLogos = parseIniBool(v, true)
+	}
+	if v, ok := kv["EnableWebCharacterSearch"]; ok {
+		cfg.EnableWebCharacterSearch = parseIniBool(v, true)
+	}
+	if rawNico := strings.TrimSpace(kv["NicoCommentsDir"]); rawNico != "" {
+		if filepath.IsAbs(rawNico) {
+			cfg.NicoCommentsDir = filepath.Clean(rawNico)
+		} else {
+			cfg.NicoCommentsDir = filepath.Clean(filepath.Join(filepath.Dir(iniPath), rawNico))
+		}
+	}
+	if rawJK := strings.TrimSpace(kv["NicoJKLogDir"]); rawJK != "" {
+		if filepath.IsAbs(rawJK) {
+			cfg.NicoJKLogDir = filepath.Clean(rawJK)
+		} else {
+			cfg.NicoJKLogDir = filepath.Clean(filepath.Join(filepath.Dir(iniPath), rawJK))
+		}
+	}
+	if v, ok := kv["AutoFetchNicoComments"]; ok {
+		cfg.AutoFetchNicoComments = parseIniBool(v, true)
+	}
+	if rawSub := strings.TrimSpace(kv["SubtitlesDir"]); rawSub != "" {
+		if filepath.IsAbs(rawSub) {
+			cfg.SubtitlesDir = filepath.Clean(rawSub)
+		} else {
+			cfg.SubtitlesDir = filepath.Clean(filepath.Join(filepath.Dir(iniPath), rawSub))
+		}
+	}
+	if v := strings.TrimSpace(kv["SubtitleFontName"]); v != "" {
+		cfg.SubtitleFontName = v
+	}
+	if v, ok := kv["SubtitleFontSize"]; ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			cfg.SubtitleFontSize = maxInt(20, minInt(140, n))
+		}
+	}
+	if v := strings.TrimSpace(kv["SubtitleFontColor"]); v != "" {
+		cfg.SubtitleFontColor = v
+	}
+	if v, ok := kv["SubtitleBgOpacity"]; ok {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+			if f < 0 {
+				f = 0
+			} else if f > 1 {
+				f = 1
+			}
+			cfg.SubtitleBgOpacity = f
+		}
+	}
 	return cfg
 }
 
@@ -323,6 +394,8 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"CustomSubdirTemplate", "CustomFilenameTemplate",
 		"EmbedSearchMetadata", "IncludeSceneInFilename",
 		"AutoLocalAIMetadata", "LocalAIMode", "LocalAIEndpoint", "LocalAIModel", "LocalAIIdleSec",
+		"SuppressLogos", "EnableWebCharacterSearch", "NicoCommentsDir", "NicoJKLogDir", "AutoFetchNicoComments", "SubtitlesDir",
+		"SubtitleFontName", "SubtitleFontSize", "SubtitleFontColor", "SubtitleBgOpacity",
 		"CatalogDBPath",
 	}
 	updates := map[string]string{
@@ -353,6 +426,16 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"LocalAIEndpoint":          cfg.LocalAIEndpoint,
 		"LocalAIModel":             cfg.LocalAIModel,
 		"LocalAIIdleSec":           strconv.Itoa(maxInt(30, minInt(1800, cfg.LocalAIIdleSec))),
+		"SuppressLogos":            bool01(cfg.SuppressLogos),
+		"EnableWebCharacterSearch": bool01(cfg.EnableWebCharacterSearch),
+		"NicoCommentsDir":          cfg.NicoCommentsDir,
+		"NicoJKLogDir":             cfg.NicoJKLogDir,
+		"AutoFetchNicoComments":    bool01(cfg.AutoFetchNicoComments),
+		"SubtitlesDir":             cfg.SubtitlesDir,
+		"SubtitleFontName":         cfg.SubtitleFontName,
+		"SubtitleFontSize":         strconv.Itoa(maxInt(20, minInt(140, cfg.SubtitleFontSize))),
+		"SubtitleFontColor":        cfg.SubtitleFontColor,
+		"SubtitleBgOpacity":        fmt.Sprintf("%.2f", cfg.SubtitleBgOpacity),
 	}
 
 	seen := make(map[string]bool)
@@ -380,22 +463,22 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 }
 
 var (
-	reInvalidChars   = regexp.MustCompile(`[\\/:*?"<>|\x00-\x1f]`)
-	reMultiSpace     = regexp.MustCompile(`\s+`)
+	reInvalidChars    = regexp.MustCompile(`[\\/:*?"<>|\x00-\x1f]`)
+	reMultiSpace      = regexp.MustCompile(`\s+`)
 	reMultiUnderscore = regexp.MustCompile(`_{2,}`)
-	reEpgStrip       = regexp.MustCompile(`(?i)(?:\[(?:字|新|終|再|解|二|デ|S|SS|多|無|無料|生|初|HV|映|手|双|N|B|MV|5\.1|22\.2)\]|【(?:新|終|再|字|二|解|無|無料|生|初|映|HV)】|[\x{1F100}-\x{1F2FF}])`)
-	reCanonStrip     = regexp.MustCompile(`[\s\-_・･:：!！?？「」『』()（）\[\]/\\~～〜]+`)
-	reEpRangeCanon   = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?:[-~～〜・、,/&]+\s*(?:\d+(?:\.\d+)?\s*[-~～〜・、,/&]+\s*)*)(?P<n2>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])(?:\s*[_\s]\s*(?P<sub>.+))?$`)
-	reEpLegacyMulti  = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])\s*(?:[_\s]*(?:[-~～〜・、,/&]+\s*)?(?:#|第)\s*)(?P<n2>\d+(?:\.\d+)?)\s*(?:[話回夜幕章編講戦])?(?:\s*[_\s]\s*(?P<sub>.+))?$`)
-	reEpSingle       = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])(?:\s*[_\s]\s*(?P<sub>.+))?$`)
-	reRangeA         = regexp.MustCompile(`^(?P<prog>.+?)\s*[#＃]\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)(?:\s*[-－~～〜・、,/&＆]\s*[#＃]?\s*[0-9０-９]+(?:\.[0-9０-９]+)?)*\s*[-－~～〜・、,/&＆]\s*(?:[#＃]\s*)?(?P<num2>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
-	reRangeB         = regexp.MustCompile(`^(?P<prog>.+?)\s*第\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[話回夜幕章編講戦]\s*)?(?:[-－~～〜・、,/&＆]\s*(?:第\s*)?[0-9０-９]+(?:\.[0-9０-９]+)?\s*(?:[話回夜幕章編講戦]\s*)?)*[-－~～〜・、,/&＆]\s*(?:第\s*)?(?P<num2>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?P<unit>[話回夜幕章編講戦])\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
-	rePat1           = regexp.MustCompile(`^(?P<prog>.+?)\s*[#＃]\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
-	rePat2           = regexp.MustCompile(`^(?P<prog>.+?)\s*第\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?P<unit>[話回夜幕章編講戦])\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
-	rePat3           = regexp.MustCompile(`(?i)^(?P<prog>.+?)\s*(?:Episode|EP\.?|Ep\.?|STAGE|Story|Phase|Act|Case|Mission|Turn)\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[「『](?P<sub>[^」』]+)[」』]|[:：\-\s]+(?P<sub2>.+))?$`)
-	rePat4           = regexp.MustCompile(`^(?P<prog>.+?)\s*[（(]\s*(?P<num>[0-9０-９]{1,3})\s*[）)]\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
-	reHighlightSplit = regexp.MustCompile(`[▽▼]`)
-	reTemplateToken  = regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
+	reEpgStrip        = regexp.MustCompile(`(?i)(?:\[(?:字|新|終|再|解|二|デ|S|SS|多|無|無料|生|初|HV|映|手|双|N|B|MV|5\.1|22\.2)\]|【(?:新|終|再|字|二|解|無|無料|生|初|映|HV)】|[\x{1F100}-\x{1F2FF}])`)
+	reCanonStrip      = regexp.MustCompile(`[\s\-_・･:：!！?？「」『』()（）\[\]/\\~～〜]+`)
+	reEpRangeCanon    = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?:[-~～〜・、,/&]+\s*(?:\d+(?:\.\d+)?\s*[-~～〜・、,/&]+\s*)*)(?P<n2>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])(?:\s*[_\s]\s*(?P<sub>.+))?$`)
+	reEpLegacyMulti   = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])\s*(?:[_\s]*(?:[-~～〜・、,/&]+\s*)?(?:#|第)\s*)(?P<n2>\d+(?:\.\d+)?)\s*(?:[話回夜幕章編講戦])?(?:\s*[_\s]\s*(?P<sub>.+))?$`)
+	reEpSingle        = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])(?:\s*[_\s]\s*(?P<sub>.+))?$`)
+	reRangeA          = regexp.MustCompile(`^(?P<prog>.+?)\s*[#＃]\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)(?:\s*[-－~～〜・、,/&＆]\s*[#＃]?\s*[0-9０-９]+(?:\.[0-9０-９]+)?)*\s*[-－~～〜・、,/&＆]\s*(?:[#＃]\s*)?(?P<num2>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
+	reRangeB          = regexp.MustCompile(`^(?P<prog>.+?)\s*第\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[話回夜幕章編講戦]\s*)?(?:[-－~～〜・、,/&＆]\s*(?:第\s*)?[0-9０-９]+(?:\.[0-9０-９]+)?\s*(?:[話回夜幕章編講戦]\s*)?)*[-－~～〜・、,/&＆]\s*(?:第\s*)?(?P<num2>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?P<unit>[話回夜幕章編講戦])\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
+	rePat1            = regexp.MustCompile(`^(?P<prog>.+?)\s*[#＃]\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
+	rePat2            = regexp.MustCompile(`^(?P<prog>.+?)\s*第\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?P<unit>[話回夜幕章編講戦])\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
+	rePat3            = regexp.MustCompile(`(?i)^(?P<prog>.+?)\s*(?:Episode|EP\.?|Ep\.?|STAGE|Story|Phase|Act|Case|Mission|Turn)\s*(?P<num>[0-9０-９]+(?:\.[0-9０-９]+)?)\s*(?:[「『](?P<sub>[^」』]+)[」』]|[:：\-\s]+(?P<sub2>.+))?$`)
+	rePat4            = regexp.MustCompile(`^(?P<prog>.+?)\s*[（(]\s*(?P<num>[0-9０-９]{1,3})\s*[）)]\s*(?:[「『](?P<sub>[^」』]+)[」』]|(?P<sub2>.+))?$`)
+	reHighlightSplit  = regexp.MustCompile(`[▽▼]`)
+	reTemplateToken   = regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
 )
 
 func toHalfWidthASCII(s string) string {

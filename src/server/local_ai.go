@@ -26,6 +26,8 @@ type LocalAIAnalysis struct {
 	Caption      string   `json:"caption"`
 	CutType      string   `json:"cutType"`
 	Tags         []string `json:"tags"`
+	Characters   []string `json:"characters,omitempty"`
+	WebSources   []string `json:"webSources,omitempty"`
 	OCR          string   `json:"ocr"`
 	Model        string   `json:"model"`
 	ElapsedSec   float64  `json:"elapsedSec"`
@@ -95,7 +97,15 @@ type LocalAIManager struct {
 	wg         sync.WaitGroup
 	stopped    bool
 	onComplete func(AIEnrichJob, LocalAIAnalysis)
+	// inflight / recentDone track save-time enrichment jobs (keyed by CanonicalFileID)
+	// so the library backfill never analyzes the same file twice in parallel.
+	inflight   map[string]bool
+	recentDone map[string]time.Time
 }
+
+// recentDoneTTL is how long a file analyzed by a save-time job is hidden from the
+// library backfill (covers the gap until the async catalog writer flags ai_enriched).
+const recentDoneTTL = 10 * time.Minute
 
 func NewLocalAIManager(baseDir string, cfg StudioConfig, onComplete func(AIEnrichJob, LocalAIAnalysis)) *LocalAIManager {
 	m := &LocalAIManager{
@@ -104,6 +114,8 @@ func NewLocalAIManager(baseDir string, cfg StudioConfig, onComplete func(AIEnric
 		queue:      make(chan AIEnrichJob, 64),
 		stopCh:     make(chan struct{}),
 		onComplete: onComplete,
+		inflight:   make(map[string]bool),
+		recentDone: make(map[string]time.Time),
 	}
 	m.wg.Add(2)
 	go m.workerLoop()
@@ -192,13 +204,86 @@ func (m *LocalAIManager) EnqueueEnrich(job AIEnrichJob) bool {
 	if strings.TrimSpace(job.FilePath) == "" {
 		return false
 	}
+	id := CanonicalFileID(job.FilePath)
+	m.mu.Lock()
+	m.inflight[id] = true
+	m.mu.Unlock()
 	select {
 	case m.queue <- job:
 		return true
 	default:
+		m.mu.Lock()
+		delete(m.inflight, id)
+		m.mu.Unlock()
 		logMsg("[local-ai] Enrichment queue full; skipped %s", filepath.Base(job.FilePath))
 		return false
 	}
+}
+
+func (m *LocalAIManager) finishJob(filePath string) {
+	id := CanonicalFileID(filePath)
+	now := time.Now()
+	m.mu.Lock()
+	delete(m.inflight, id)
+	m.recentDone[id] = now
+	for k, t := range m.recentDone {
+		if now.Sub(t) > recentDoneTTL {
+			delete(m.recentDone, k)
+		}
+	}
+	m.mu.Unlock()
+}
+
+// backendAvailable reports whether the configured backend can be used without
+// trying (and failing) to spawn llama-server.
+func (m *LocalAIManager) backendAvailable(cfg StudioConfig) bool {
+	switch strings.TrimSpace(cfg.LocalAIMode) {
+	case "off":
+		return false
+	case "openai_api":
+		return strings.TrimSpace(cfg.LocalAIEndpoint) != ""
+	default:
+		if resolveLlamaServerExe(m.baseDir) == "" {
+			return false
+		}
+		modPath, mmPath := resolveVLMModels(m.baseDir, cfg.LocalAIModel)
+		return modPath != "" && mmPath != ""
+	}
+}
+
+// AutoAnalyzeEnabled is true when automatic AI metadata is switched on and the
+// LLM backend is actually usable.
+func (m *LocalAIManager) AutoAnalyzeEnabled() bool {
+	m.mu.Lock()
+	stopped := m.stopped
+	cfg := m.cfg
+	m.mu.Unlock()
+	if stopped || !cfg.AutoLocalAIMetadata {
+		return false
+	}
+	return m.backendAvailable(cfg)
+}
+
+// HasPendingJobs reports whether save-time enrichment jobs are queued or running;
+// those always take priority over the library backfill.
+func (m *LocalAIManager) HasPendingJobs() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.queue) > 0 || len(m.inflight) > 0
+}
+
+// IsTrackedBySaveJob reports whether a save-time job is handling (or just handled)
+// the file with the given catalog id.
+func (m *LocalAIManager) IsTrackedBySaveJob(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inflight[id] {
+		return true
+	}
+	if t, ok := m.recentDone[id]; ok && time.Since(t) <= recentDoneTTL {
+		return true
+	}
+	return false
 }
 
 func resolveLlamaServerExe(baseDir string) string {
@@ -517,16 +602,20 @@ func parseAIAnalysisJSON(raw string) LocalAIAnalysis {
 	}
 
 	var parsed struct {
-		Caption string   `json:"caption"`
-		CutType string   `json:"cutType"`
-		Tags    []string `json:"tags"`
-		OCR     string   `json:"ocr"`
+		Caption    string   `json:"caption"`
+		CutType    string   `json:"cutType"`
+		Tags       []string `json:"tags"`
+		Characters []string `json:"characters"`
+		OCR        string   `json:"ocr"`
 	}
 	if err := json.Unmarshal([]byte(clean), &parsed); err == nil {
 		out.Caption = strings.TrimSpace(parsed.Caption)
 		out.CutType = strings.TrimSpace(parsed.CutType)
 		out.OCR = strings.TrimSpace(parsed.OCR)
-		out.Tags = cleanAITags(parsed.Tags)
+		out.Characters = cleanAITags(parsed.Characters)
+		merged := append([]string{}, out.Characters...)
+		merged = append(merged, parsed.Tags...)
+		out.Tags = cleanAITags(merged)
 		return out
 	}
 	// Fallback if model returned plain text
@@ -556,6 +645,10 @@ func cleanAITags(in []string) []string {
 }
 
 func (m *LocalAIManager) AnalyzeImage(img image.Image, channel, event string) (LocalAIAnalysis, error) {
+	return m.AnalyzeImageWithDialogue(img, channel, event, "")
+}
+
+func (m *LocalAIManager) AnalyzeImageWithDialogue(img image.Image, channel, event, dialogue string) (LocalAIAnalysis, error) {
 	if img == nil {
 		return LocalAIAnalysis{}, errors.New("画像が空です")
 	}
@@ -579,10 +672,24 @@ func (m *LocalAIManager) AnalyzeImage(img image.Image, channel, event string) (L
 	if event != "" || channel != "" {
 		ctxHint = fmt.Sprintf("\n番組情報ヒント: 放送局=%s / 番組名=%s", channel, event)
 	}
+	m.mu.Lock()
+	useWebCast := m.cfg.EnableWebCharacterSearch
+	m.mu.Unlock()
+	var webSources []string
+	var castCtx ProgramCastContext
+	if useWebCast && (strings.TrimSpace(event) != "" || strings.TrimSpace(channel) != "") {
+		prog, _ := ParseProgramAndEpisode(event, channel)
+		castCtx = SearchProgramCastContext(prog, event)
+		MergeLearnedCharacters(&castCtx, prog)
+		if len(castCtx.Candidates) > 0 {
+			ctxHint += FormatRankedCastPromptHint(castCtx.Candidates, 12)
+			webSources = castCtx.Sources
+		}
+	}
 	prompt := "このテレビ・アニメキャプチャ画像を検索用メタデータのために分析し、必ず有効なJSONオブジェクトのみを返してください。思考過程やMarkdown記法は不要です。" +
 		ctxHint +
 		"\n出力JSONスキーマ:\n" +
-		`{"caption":"場面・人物・服装・表情・背景・行動を具体的に説明する40〜110文字の日本語","cutType":"表情・アップ|全身|アクション|背景・風景|テロップ・字幕|タイトル・ロゴ|パノラマ結合|通常カット のうち最も近い1つ","tags":["検索用日本語キーワード4〜10個"],"ocr":"画面内に読めるセリフ字幕・テロップ・看板の文字があればそのまま記載(無ければ空文字)"}`
+		`{"caption":"場面・人物・服装・表情・背景・行動を具体的に説明する40〜110文字の日本語","cutType":"表情・アップ|全身|アクション|背景・風景|テロップ・字幕|タイトル・ロゴ|パノラマ結合|通常カット のうち最も近い1つ","characters":["画像の特徴と番組候補から特定できた人物名・キャラクター名(一致する候補が無ければ空配列)"],"tags":["人物・キャラ名を含む検索用日本語キーワード4〜12個"],"ocr":"画面内に読めるセリフ字幕・テロップ・看板の文字があればそのまま記載(無ければ空文字)"}`
 
 	reqBody := map[string]any{
 		"model": modelName,
@@ -634,6 +741,16 @@ func (m *LocalAIManager) AnalyzeImage(img image.Image, channel, event string) (L
 	m.mu.Unlock()
 
 	res := parseAIAnalysisJSON(chatResp.Choices[0].Message.Content)
+	// Stage 2: Dedicated visual character verification against full ranked cast list
+	if useWebCast && len(castCtx.Candidates) > 0 && res.CutType != "背景・風景" && res.CutType != "タイトル・ロゴ" {
+		ranked := RankCastCandidatesForScene(castCtx, res.Caption, res.OCR, dialogue, 20)
+		if verified := identifyCharactersWithVLM(ep, modelName, dataURI, castCtx.Program, res.Caption, res.OCR, ranked); len(verified) > 0 {
+			mergedChars := cleanAITags(append(verified, res.Characters...))
+			res.Characters = mergedChars
+			res.Tags = cleanAITags(append(append([]string{}, mergedChars...), res.Tags...))
+		}
+	}
+	res.WebSources = webSources
 	res.Model = modelName
 	if chatResp.Model != "" {
 		res.Model = filepath.Base(chatResp.Model)
@@ -642,7 +759,182 @@ func (m *LocalAIManager) AnalyzeImage(img image.Image, channel, event string) (L
 	return res, nil
 }
 
+// identifyCharactersWithVLM runs a focused Stage-2 VLM pass to match the capture image against
+// a numbered official-portrait reference sheet (2-image visual-to-visual comparison when portraits
+// are cached) or ranked text traits fallback.
+func identifyCharactersWithVLM(ep, modelName, dataURI, program, sceneCaption, ocrText string, ranked []CastCandidate) []string {
+	if ep == "" || dataURI == "" || len(ranked) == 0 {
+		return nil
+	}
+	withPortraits := EnsureCandidatePortraits(ranked, 16)
+	sheetBytes, indexed, sheetErr := BuildCharacterReferenceSheet(withPortraits, 16)
+	useVisualSheet := sheetErr == nil && len(sheetBytes) > 500 && len(indexed) >= 2
+
+	allowed := make(map[string]string, len(ranked)*2)
+	for _, c := range ranked {
+		allowed[c.Name] = c.Name
+		if c.Reading != "" {
+			allowed[c.Reading] = c.Name
+		}
+	}
+
+	var b strings.Builder
+	userContent := []map[string]any{}
+	if useVisualSheet {
+		b.WriteString(fmt.Sprintf("1枚目は番組『%s』のキャプチャ画像、2枚目は登場人物の番号付き参照ポートレート一覧です。", program))
+		b.WriteString("\n1枚目に写っている主要人物・キャラクターと、2枚目のポートレート（顔立ち・髪色・髪型・眼鏡・頭巾/帽子・服装）が視覚的に一致する候補だけを特定してください。")
+		if sceneCaption != "" {
+			b.WriteString("\n画像の視覚メモ: " + sceneCaption)
+		}
+		if ocrText != "" {
+			b.WriteString("\n画面内文字: " + ocrText)
+		}
+		b.WriteString("\n参照ポートレート番号一覧:")
+		for idx, c := range indexed {
+			label := c.Name
+			if c.Reading != "" {
+				label += "（" + c.Reading + "）"
+			}
+			if c.Traits != "" {
+				tr := c.Traits
+				if r := []rune(tr); len(r) > 90 {
+					tr = string(r[:90]) + "…"
+				}
+				b.WriteString(fmt.Sprintf("\n%d: %s — %s", idx+1, label, tr))
+			} else {
+				b.WriteString(fmt.Sprintf("\n%d: %s", idx+1, label))
+			}
+		}
+		b.WriteString("\n\n判定ルール:\n" +
+			"1. 1枚目と2枚目のポートレートを直接見比べ、視覚的に明確に一致する番号と名前のみ返してください。\n" +
+			"2. 確信度が0.60未満、または2枚目に一致する人物がいない場合は空配列を返してください。\n" +
+			`出力JSONのみ: {"characters":[{"index":1,"name":"候補の正確な名前","confidence":0.90,"reason":"一致した視覚特徴"}]}`)
+		sheetDataURI := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(sheetBytes)
+		userContent = []map[string]any{
+			{"type": "text", "text": b.String()},
+			{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
+			{"type": "image_url", "image_url": map[string]any{"url": sheetDataURI}},
+		}
+	} else {
+		b.WriteString(fmt.Sprintf("番組『%s』のキャプチャ画像に写っている主要キャラクター・人物を、以下の候補リストから特定してください。", program))
+		if sceneCaption != "" {
+			b.WriteString("\n画像の視覚メモ: " + sceneCaption)
+		}
+		if ocrText != "" {
+			b.WriteString("\n画面内文字: " + ocrText)
+		}
+		b.WriteString("\n候補リスト:")
+		for _, c := range ranked {
+			label := c.Name
+			if c.Reading != "" {
+				label += "（" + c.Reading + "）"
+			}
+			if c.Traits != "" {
+				tr := c.Traits
+				if r := []rune(tr); len(r) > 150 {
+					tr = string(r[:150]) + "…"
+				}
+				b.WriteString(fmt.Sprintf("\n- %s: %s", label, tr))
+			} else {
+				b.WriteString(fmt.Sprintf("\n- %s", label))
+			}
+		}
+		b.WriteString("\n\n判定ルール:\n" +
+			"1. 髪色・髪型・眼鏡・頭巾/帽子・服装・性別・年齢など外見的特徴が画像と明確に一致する候補のみ選んでください。\n" +
+			"2. 確信度が0.60未満、または一致する候補が無い場合は空配列を返してください。\n" +
+			"3. 必ず候補リストの正確な名前をそのまま返してください。\n" +
+			`出力JSONのみ: {"characters":[{"name":"候補の正確な名前","confidence":0.85,"reason":"一致した外見特徴"}]}`)
+		userContent = []map[string]any{
+			{"type": "text", "text": b.String()},
+			{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
+		}
+	}
+
+	reqBody := map[string]any{
+		"model": modelName,
+		"messages": []map[string]any{
+			{
+				"role":    "system",
+				"content": "You are a precise anime and TV character visual matcher. Output strict valid JSON only.",
+			},
+			{
+				"role":    "user",
+				"content": userContent,
+			},
+		},
+		"temperature": 0.1,
+		"max_tokens":  256,
+		"chat_template_kwargs": map[string]any{
+			"enable_thinking": false,
+		},
+	}
+	reqBytes, _ := json.Marshal(reqBody)
+	client := &http.Client{Timeout: 45 * time.Second}
+	resp, err := client.Post(ep+"/chat/completions", "application/json", bytes.NewReader(reqBytes))
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil
+	}
+	var chatResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
+		return nil
+	}
+	clean := strings.TrimSpace(reThinkTag.ReplaceAllString(chatResp.Choices[0].Message.Content, ""))
+	if mm := reCodeFence.FindStringSubmatch(clean); len(mm) == 2 {
+		clean = strings.TrimSpace(mm[1])
+	}
+	if i0, i1 := strings.IndexByte(clean, '{'), strings.LastIndexByte(clean, '}'); i0 >= 0 && i1 > i0 {
+		clean = clean[i0 : i1+1]
+	}
+	var parsed struct {
+		Characters []struct {
+			Index      int     `json:"index"`
+			Name       string  `json:"name"`
+			Confidence float64 `json:"confidence"`
+			Reason     string  `json:"reason"`
+		} `json:"characters"`
+	}
+	if err := json.Unmarshal([]byte(clean), &parsed); err != nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, ch := range parsed.Characters {
+		if ch.Confidence < 0.60 {
+			continue
+		}
+		var canon string
+		if useVisualSheet && ch.Index >= 1 && ch.Index <= len(indexed) {
+			canon = indexed[ch.Index-1].Name
+		} else {
+			name := strings.TrimSpace(ch.Name)
+			if idx := strings.IndexAny(name, "（("); idx > 0 {
+				name = strings.TrimSpace(name[:idx])
+			}
+			if cName, ok := allowed[name]; ok {
+				canon = cName
+			}
+		}
+		if canon != "" && !seen[canon] {
+			seen[canon] = true
+			out = append(out, canon)
+		}
+	}
+	return out
+}
+
 func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
+	defer m.finishJob(job.FilePath)
 	if _, err := os.Stat(job.FilePath); err != nil {
 		return
 	}
@@ -689,6 +981,7 @@ func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
 	}
 
 	mergedTags := append([]string{}, job.UserTags...)
+	mergedTags = append(mergedTags, aiRes.Characters...)
 	mergedTags = append(mergedTags, aiRes.Tags...)
 	cutType := job.CutType
 	if (cutType == "" || cutType == "通常カット") && aiRes.CutType != "" {
@@ -737,4 +1030,141 @@ func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
 	if m.onComplete != nil {
 		m.onComplete(job, aiRes)
 	}
+}
+
+// DetectStationLogoWithVLM asks the configured VLM (Qwen3-VL / OpenAI-compatible) to locate ONLY
+// semi-transparent broadcast station watermarks in the top 20% strip of the frame, strictly
+// excluding program title banners, news telops, subtitles, and clocks.
+func (m *LocalAIManager) DetectStationLogoWithVLM(img image.Image, channel string) ([]LogoRegion, error) {
+	if img == nil {
+		return nil, errors.New("画像が空です")
+	}
+	b := img.Bounds()
+	fullW, fullH := b.Dx(), b.Dy()
+	if fullW < 320 || fullH < 180 {
+		return nil, nil
+	}
+	stripH := maxInt(40, int(math.Round(float64(fullH)*0.20)))
+	strip := image.NewNRGBA(image.Rect(0, 0, fullW, stripH))
+	for y := 0; y < stripH; y++ {
+		for x := 0; x < fullW; x++ {
+			strip.Set(x, y, img.At(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	scaled := resizeForVision(strip, 960)
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, scaled, &jpeg.Options{Quality: 88}); err != nil {
+		return nil, err
+	}
+	dataURI := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpgBuf.Bytes())
+
+	m.inferMu.Lock()
+	defer m.inferMu.Unlock()
+	ep, modelName, err := m.ensureBackend()
+	if err != nil {
+		return nil, err
+	}
+
+	chHint := ""
+	if strings.TrimSpace(channel) != "" {
+		chHint = fmt.Sprintf("（放送局: %s）", strings.TrimSpace(channel))
+	}
+	prompt := "この画像はテレビ画面の上部20%を切り出した帯画像です" + chHint + "。" +
+		"この中から『放送局の半透明ウォーターマーク（画面隅の半透明局ロゴ）』のみを検出してください。" +
+		"重要: 番組タイトルロゴ・コーナー見出し・ニューステロップ・不透明な黒帯/白帯バナー・字幕・時刻表示は絶対にロゴに含めないでください。" +
+		"放送局の透かしロゴが見当たらない場合は空配列を返してください。" +
+		"\n必ず有効なJSONのみを返してください。box_2dは渡された帯画像に対する0〜1000の正規化座標[ymin,xmin,ymax,xmax]です:" +
+		`{"logos":[{"label":"局ロゴ名","box_2d":[ymin,xmin,ymax,xmax],"confidence":0.9}]}`
+
+	reqBody := map[string]any{
+		"model": modelName,
+		"messages": []map[string]any{
+			{
+				"role":    "system",
+				"content": "You are a precise broadcast watermark detector. Never label program titles or news telops as station logos. Output strict JSON only.",
+			},
+			{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "text", "text": prompt},
+					{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
+				},
+			},
+		},
+		"temperature": 0.1,
+		"max_tokens":  256,
+		"chat_template_kwargs": map[string]any{
+			"enable_thinking": false,
+		},
+	}
+	reqBytes, _ := json.Marshal(reqBody)
+	client := &http.Client{Timeout: 45 * time.Second}
+	resp, err := client.Post(ep+"/chat/completions", "application/json", bytes.NewReader(reqBytes))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("VLM logo detect HTTP %d", resp.StatusCode)
+	}
+	var chatResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
+		return nil, errors.New("VLM logo response parse error")
+	}
+	m.mu.Lock()
+	m.lastUsed = time.Now()
+	m.mu.Unlock()
+
+	clean := strings.TrimSpace(reThinkTag.ReplaceAllString(chatResp.Choices[0].Message.Content, ""))
+	if mm := reCodeFence.FindStringSubmatch(clean); len(mm) == 2 {
+		clean = strings.TrimSpace(mm[1])
+	}
+	if i0, i1 := strings.IndexByte(clean, '{'), strings.LastIndexByte(clean, '}'); i0 >= 0 && i1 > i0 {
+		clean = clean[i0 : i1+1]
+	}
+	var parsed struct {
+		Logos []struct {
+			Label      string    `json:"label"`
+			Box2D      []float64 `json:"box_2d"`
+			Confidence float64   `json:"confidence"`
+		} `json:"logos"`
+	}
+	if err := json.Unmarshal([]byte(clean), &parsed); err != nil {
+		return nil, err
+	}
+	var out []LogoRegion
+	for _, lg := range parsed.Logos {
+		if len(lg.Box2D) != 4 || lg.Confidence < 0.65 {
+			continue
+		}
+		y0 := int(math.Round(lg.Box2D[0] / 1000.0 * float64(stripH)))
+		x0 := int(math.Round(lg.Box2D[1] / 1000.0 * float64(fullW)))
+		y1 := int(math.Round(lg.Box2D[2] / 1000.0 * float64(stripH)))
+		x1 := int(math.Round(lg.Box2D[3] / 1000.0 * float64(fullW)))
+		x0 = maxInt(2, minInt(fullW-2, x0))
+		y0 = maxInt(2, minInt(stripH-2, y0))
+		x1 = maxInt(x0+1, minInt(fullW-2, x1))
+		y1 = maxInt(y0+1, minInt(stripH-2, y1))
+		rw, rh := x1-x0, y1-y0
+		// Sanity bounds: station watermark must be compact (not a wide title banner!)
+		if rw < 10 || rh < 8 || rw > int(float64(fullW)*0.13) || rh > int(float64(fullH)*0.09) {
+			continue
+		}
+		out = append(out, LogoRegion{
+			X:          x0,
+			Y:          y0,
+			W:          rw,
+			H:          rh,
+			Confidence: lg.Confidence,
+			Source:     "vlm",
+		})
+	}
+	return out, nil
 }

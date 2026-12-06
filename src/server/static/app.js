@@ -53,6 +53,8 @@
     timelineZoom: "all",
     zoomAnchorT: 0,
     aiAnalyzedKey: "",
+    nicoComments: [],
+    subtitleCues: [],
     activeView: "studio",
     activeOptSec: "paths",
   };
@@ -158,7 +160,7 @@
     const stitchEl = el("stitchSummaryText");
     if (stitchEl) {
       const sfps = el("stitchSampleFps")?.value || "12";
-      const logoOn = el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true;
+      const logoOn = (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true));
       const cropOn = el("stitchAutoCrop") ? el("stitchAutoCrop").checked : true;
       const fKey = el("stillFormat")?.value || "png";
       stitchEl.textContent = `${sfps}fps解析 / ロゴ軽減${logoOn ? "ON" : "OFF"} / 自動トリム${cropOn ? "ON" : "OFF"} / ${stillFmtMap[fKey] || fKey}`;
@@ -398,6 +400,8 @@
     }
     const showT = state.displayedTime !== null ? state.displayedTime : state.t;
     el("hudTime").textContent = `${fmtTime(showT)} / ${fmtTime(dur)}`;
+    updatePreviewSubtitleOverlay(showT);
+    updatePreviewNicoOverlay(showT);
   }
 
   function updatePlayheadAndHud() {
@@ -414,6 +418,8 @@
     el("timelinePlayhead").style.left = `${ratio * 100}%`;
     const showT = state.displayedTime !== null ? state.displayedTime : state.t;
     el("hudTime").textContent = `${fmtTime(showT)} / ${fmtTime(dur)}`;
+    updatePreviewSubtitleOverlay(showT);
+    updatePreviewNicoOverlay(showT);
   }
 
   function drawCanvas() {
@@ -481,6 +487,8 @@
         state.displayedTime = actHdr;
         const dur = state.probe ? Math.max(0.01, state.probe.duration) : 1.0;
         el("hudTime").textContent = `${fmtTime(actHdr)} / ${fmtTime(dur)}`;
+        updatePreviewSubtitleOverlay(actHdr);
+        updatePreviewNicoOverlay(actHdr);
       }
       drawCanvas();
     } finally {
@@ -740,6 +748,12 @@
     state.timelineZoom = "all";
     state.zoomAnchorT = state.t;
     state.aiAnalyzedKey = "";
+    state.nicoComments = [];
+    state.subtitleCues = [];
+    setTimeout(() => {
+      if (typeof refreshNicoComments === "function") refreshNicoComments();
+      if (typeof refreshSubtitleCues === "function") refreshSubtitleCues();
+    }, 100);
     document.querySelectorAll(".zoom-btn").forEach((b) => b.classList.toggle("active", b.dataset.zoom === "all"));
     if (el("filmstripBg")) el("filmstripBg").style.display = "flex";
     const durLong = st.probe ? Number(st.probe.duration) : 0;
@@ -881,10 +895,20 @@
     }
   }
 
-  function exportStill(burstCount = 1) {
+  function exportStill(burstCount = 1, opts = {}) {
     const exactT = state.displayedTime !== null ? state.displayedTime : state.t;
+    const mode = opts.mode || (opts.forceBurnSubtitles ? "arib" : "clean");
+    const burnSub = mode === "arib" || mode === "nico_arib";
+    const burnNico = mode === "nico_arib";
+    const suppressLogos = (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true));
+    const btnId = burstCount > 1
+      ? "btnBurstSave"
+      : (mode === "nico_arib" ? "btnSaveStillNicoSub" : (mode === "arib" ? "btnSaveStillSub" : "btnSaveStill"));
+    const label = burstCount > 1
+      ? "連写PNG保存"
+      : (mode === "nico_arib" ? "ニコニコ+字幕付き静止画保存" : (mode === "arib" ? "字幕付き静止画保存" : "静止画保存"));
     return runExport(
-      burstCount > 1 ? "btnBurstSave" : "btnSaveStill",
+      btnId,
       "/api/export/still",
       {
         instanceId: INSTANCE_ID,
@@ -894,8 +918,10 @@
         format: el("stillFormat").value,
         enhancePreset: el("cfgCapturePreset")?.value || state.settings?.capturePreset || "anime_ai",
         crop: state.crop,
-        burnSubtitles: el("stillBurnSub").checked,
-        copyClipboard: el("stillClipboard").checked,
+        burnSubtitles: burnSub,
+        suppressLogos,
+        burnNicoComments: burnNico,
+        copyClipboard: false,
         burstCount,
         sceneNote: (el("stillSceneNote")?.value || "").trim(),
         dialogue: (el("stillDialogue")?.value || "").trim(),
@@ -904,7 +930,7 @@
         includeSceneInFilename: el("cfgIncludeSceneInFilename") ? el("cfgIncludeSceneInFilename").checked : false,
         skipAutoAI: state.aiAnalyzedKey === `${state.path}|${exactT.toFixed(3)}`,
       },
-      burstCount > 1 ? "連写PNG保存" : "静止画保存"
+      label
     );
   }
 
@@ -933,6 +959,8 @@
         dialogue: (el("stillDialogue")?.value || "").trim(),
         crop: state.crop,
         burnSubtitles: el("gifBurnSub").checked,
+        suppressLogos: (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true)),
+        burnNicoComments: !!el("burnNicoComments")?.checked,
       },
       state.segments.length > 1 ? `連結GIF書き出し(${state.segments.length}区間)` : "GIF/アニメ書き出し"
     );
@@ -952,6 +980,8 @@
         preset: el("clipPreset").value,
         crop: state.crop,
         burnSubtitles: el("clipBurnSub").checked,
+        suppressLogos: (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true)),
+        burnNicoComments: !!el("burnNicoComments")?.checked,
         cq: Number(el("clipCq").value),
         dialogue: (el("stillDialogue")?.value || "").trim(),
         sceneNote: (el("stillSceneNote")?.value || "").trim(),
@@ -977,9 +1007,9 @@
         enhancePreset: el("cfgCapturePreset")?.value || state.settings?.capturePreset || "anime_ai",
         crop: state.crop,
         burnSubtitles: !!el("stillBurnSub")?.checked,
-        suppressLogos: el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true,
+        suppressLogos: (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true)),
         autoCrop: el("stitchAutoCrop") ? el("stitchAutoCrop").checked : true,
-        copyClipboard: el("stillClipboard") ? el("stillClipboard").checked : true,
+        copyClipboard: false,
         sceneNote: (el("stillSceneNote")?.value || "").trim(),
         dialogue: (el("stillDialogue")?.value || "").trim(),
         sceneTags: collectSceneTags(),
@@ -999,7 +1029,7 @@
     btn.textContent = "解析中...";
     if (listEl) listEl.innerHTML = '<div class="stitch-empty">動画全体のスクロールカットを解析しています...</div>';
     try {
-      const suppressLogos = el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true;
+      const suppressLogos = (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true));
       const payload = { instanceId: INSTANCE_ID, path: state.path, suppressLogos };
       if (state.probe && state.probe.duration > 120) {
         ensureActiveSegments();
@@ -1526,6 +1556,65 @@
     showToast("シーンタグ・メモをクリアしました");
   });
 
+  function escSakugaHtml(s) {
+    return String(s || "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+  }
+  el("btnAnalyzeSakuga")?.addEventListener("click", async () => {
+    if (!state.loaded) return;
+    const btn = el("btnAnalyzeSakuga");
+    const box = el("sakugaResultBox");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "作画分析中...";
+    try {
+      const startSec = (typeof state.inSec === "number" && typeof state.outSec === "number" && state.outSec > state.inSec) ? state.inSec : -1;
+      const endSec = (typeof state.inSec === "number" && typeof state.outSec === "number" && state.outSec > state.inSec) ? state.outSec : -1;
+      const res = await fetch("/api/ai/analyze_sakuga", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          instanceId: INSTANCE_ID,
+          path: state.path,
+          t: state.t,
+          start: startSec,
+          end: endSec,
+          deint: el("stillDeint")?.value || "bwdif60",
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok || !d.ok) throw new Error(d.error || "作画分析に失敗しました");
+      const sk = d.sakuga || {};
+      const parts = [];
+      if (Array.isArray(sk.animators) && sk.animators.length > 0) {
+        const list = sk.animators.map((a) => `${a.name} (${Math.round((a.confidence || 0) * 100)}%)`).join(" / ");
+        parts.push(`<strong>推定原画:</strong> ${escSakugaHtml(list)}`);
+      } else {
+        parts.push(`<strong>推定原画:</strong> 特定候補なし${sk.copyrightTag ? ` (Sakugabooru: ${escSakugaHtml(sk.copyrightTag)})` : ""}`);
+      }
+      if (sk.styleSummary) {
+        parts.push(`<strong>作画特徴:</strong> ${escSakugaHtml(sk.styleSummary)}`);
+      }
+      if (Array.isArray(sk.matches) && sk.matches.length > 0) {
+        const links = sk.matches.map((m) => `<a href="${escSakugaHtml(m.postUrl)}" target="_blank" rel="noopener" style="color:#7dd3fc;">#${m.postId} (${m.similarity}%)</a>`).join(" ");
+        parts.push(`<strong>Sakugabooru一致:</strong> ${links}`);
+      }
+      if (box) {
+        box.innerHTML = parts.join("<br>");
+        box.style.display = "block";
+      }
+      if (Array.isArray(sk.tags) && sk.tags.length > 0 && el("stillSceneTags")) {
+        const cur = String(el("stillSceneTags").value || "").split(/[,、\s]+/).map((s) => s.trim()).filter(Boolean);
+        const merged = [...new Set([...cur, ...sk.tags])];
+        el("stillSceneTags").value = merged.join(", ");
+      }
+      showToast(`🎨 作画分析完了 (${sk.elapsedSec || "?"}s / ${sk.frameCount || 0}フレーム)`);
+    } catch (e) {
+      showToast("作画分析エラー: " + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
   el("btnOcrFrame").addEventListener("click", async () => {
     if (!state.loaded) return showToast("先に動画を読み込んでください");
     const btn = el("btnOcrFrame");
@@ -1587,18 +1676,23 @@
         });
         renderSceneChips();
       }
-      if (Array.isArray(d.tags) && d.tags.length && el("stillSceneTags")) {
+      const combinedTags = [
+        ...(Array.isArray(d.characters) ? d.characters : []),
+        ...(Array.isArray(d.tags) ? d.tags : []),
+      ];
+      if (combinedTags.length && el("stillSceneTags")) {
         const curRaw = (el("stillSceneTags").value || "").trim();
         const existing = curRaw ? curRaw.split(/[,、;\s　]+/).filter(Boolean) : [];
         const merged = [...existing];
-        for (const tg of d.tags) {
+        for (const tg of combinedTags) {
           const clean = String(tg || "").trim().replace(/^#+/, "");
           if (clean && !merged.includes(clean)) merged.push(clean);
         }
         el("stillSceneTags").value = merged.join(" ");
       }
       state.aiAnalyzedKey = `${state.path}|${exactT.toFixed(3)}`;
-      showToast(`🤖 AI分析完了 (${d.elapsedSec || "?"}s): ${(d.caption || d.cutType || "").slice(0, 40)}`);
+      const charNote = Array.isArray(d.characters) && d.characters.length ? ` [人物: ${d.characters.slice(0, 3).join(", ")}]` : "";
+      showToast(`🤖 AI分析完了 (${d.elapsedSec || "?"}s)${charNote}: ${(d.caption || d.cutType || "").slice(0, 36)}`);
     } catch (e) {
       showToast("AI分析エラー: " + e.message);
     } finally {
@@ -1628,6 +1722,8 @@
         showToast(`この時刻付近に字幕はありませんでした (全${d.cueCount || 0}件)`);
       } else {
         el("stillDialogue").value = String(d.dialogue).replace(/\n+/g, " / ");
+        if (state.subtitleCues.length === 0) refreshSubtitleCues();
+        else updatePreviewSubtitleOverlay(exactT);
         showToast(`💬 字幕取得: ${el("stillDialogue").value.slice(0, 40)}`);
       }
     } catch (e) {
@@ -1772,7 +1868,10 @@
       const stateLabel = d.running ? "GPU起動中 (推論スタンバイ)" : (d.available ? "待機中 (VRAM 0MB・保存/分析時に自動起動)" : "モデルまたは llama-server.exe 未配置");
       const mod = d.model || "未検出";
       const qStr = d.queueLen > 0 ? ` / 解析キュー ${d.queueLen}件` : "";
-      stEl.textContent = `ローカルAI状態: ${stateLabel} | モデル: ${mod} | VRAM自動解放: ${d.idleSec || 180}秒${qStr}`;
+      const pendStr = typeof d.pendingCount === "number"
+        ? ` / ライブラリ未解析 ${d.pendingCount}件${d.backfillActive ? " (自動補完中)" : ""}`
+        : "";
+      stEl.textContent = `ローカルAI状態: ${stateLabel} | モデル: ${mod} | VRAM自動解放: ${d.idleSec || 180}秒${qStr}${pendStr}`;
     } catch (_) {
       stEl.textContent = "ローカルAI状態の確認に失敗しました";
     }
@@ -1784,6 +1883,7 @@
     if (el("cfgGifDir")) el("cfgGifDir").value = settings.gifOutputDir || "";
     if (el("cfgClipDir")) el("cfgClipDir").value = settings.clipOutputDir || "";
     if (el("cfgTempDir")) el("cfgTempDir").value = settings.tempDir || "";
+    if (el("cfgNicoJKLogDir")) el("cfgNicoJKLogDir").value = settings.nicoJKLogDir || "";
     if (el("cfgFolderStructure")) el("cfgFolderStructure").value = settings.folderStructure || "program_episode";
     if (el("cfgCustomSubdirTemplate")) el("cfgCustomSubdirTemplate").value = settings.customSubdirTemplate ?? "{program}\\{episode}";
     if (el("cfgCustomFilenameTemplate")) el("cfgCustomFilenameTemplate").value = settings.customFilenameTemplate || "{date}_{time}_{ms}";
@@ -1799,6 +1899,15 @@
     if (el("cfgDefaultDumpSec")) el("cfgDefaultDumpSec").value = String(settings.defaultDumpSeconds ?? 300);
     if (el("cfgRingBufferMB")) el("cfgRingBufferMB").value = String(settings.ringBufferMB ?? 6144);
     if (el("cfgAutoLocalAIMetadata")) el("cfgAutoLocalAIMetadata").checked = settings.autoLocalAIMetadata !== false;
+    if (el("cfgEnableWebCharacterSearch")) el("cfgEnableWebCharacterSearch").checked = settings.enableWebCharacterSearch !== false;
+    const logoOn = settings.suppressLogos !== false;
+    if (el("cfgSuppressLogos")) el("cfgSuppressLogos").checked = logoOn;
+    if (el("stitchSuppressLogos")) el("stitchSuppressLogos").checked = logoOn;
+    if (el("cfgSubtitleFontName")) el("cfgSubtitleFontName").value = settings.subtitleFontName || "Yu Gothic UI";
+    if (el("cfgSubtitleFontSize")) el("cfgSubtitleFontSize").value = String(settings.subtitleFontSize ?? 64);
+    if (el("cfgSubtitleFontColor")) el("cfgSubtitleFontColor").value = (settings.subtitleFontColor || "#ffffff").toLowerCase();
+    if (el("cfgSubtitleBgOpacity")) el("cfgSubtitleBgOpacity").value = String(Math.round((settings.subtitleBgOpacity ?? 0.68) * 100));
+    applySubtitleOverlayStyle();
     if (el("cfgLocalAIMode")) el("cfgLocalAIMode").value = settings.localAIMode || "llama_server";
     if (el("cfgLocalAIEndpoint")) el("cfgLocalAIEndpoint").value = settings.localAIEndpoint || "";
     if (el("cfgLocalAIModel")) el("cfgLocalAIModel").value = settings.localAIModel || "Qwen3VL-4B-Instruct-Q4_K_M.gguf";
@@ -2017,6 +2126,18 @@
     });
   });
 
+  el("stillBurnSub")?.addEventListener("change", () => {
+    if (el("stillBurnSub").checked && state.subtitleCues.length === 0) refreshSubtitleCues();
+    updatePreviewSubtitleOverlay(state.displayedTime !== null ? state.displayedTime : state.t);
+  });
+  el("burnNicoComments")?.addEventListener("change", () => {
+    if (el("burnNicoComments").checked && state.nicoComments.length === 0) refreshNicoComments();
+    updatePreviewNicoOverlay(state.displayedTime !== null ? state.displayedTime : state.t);
+  });
+  ["cfgSubtitleFontName", "cfgSubtitleFontSize", "cfgSubtitleFontColor", "cfgSubtitleBgOpacity"].forEach((id) => {
+    el(id)?.addEventListener("input", () => updatePreviewSubtitleOverlay());
+    el(id)?.addEventListener("change", () => updatePreviewSubtitleOverlay());
+  });
   ["stillFormat", "stillBurnSub", "stitchSampleFps", "stitchSuppressLogos", "stitchAutoCrop", "gifEncoder", "gifFps", "gifWidth", "gifSpeed", "gifBoomerang", "gifMaxSizeMB", "gifCompressLevel", "gifBurnSub", "gifXCompat", "clipPreset", "clipBurnSub"].forEach((id) => {
     el(id)?.addEventListener("change", () => {
       saveUiPrefs();
@@ -2024,16 +2145,286 @@
       refreshPathPreview();
     });
   });
-  ["cfgCapturePreset", "stillClipboard", "cfgEmbedSearchMetadata", "cfgIncludeSceneInFilename", "cfgAutoLocalAIMetadata"].forEach((id) => {
+  ["cfgCapturePreset", "stillClipboard", "cfgEmbedSearchMetadata", "cfgIncludeSceneInFilename", "cfgAutoLocalAIMetadata", "cfgSuppressLogos"].forEach((id) => {
     el(id)?.addEventListener("change", () => updateOptionSummaries());
+  });
+  el("cfgSuppressLogos")?.addEventListener("change", () => {
+    if (el("stitchSuppressLogos")) el("stitchSuppressLogos").checked = el("cfgSuppressLogos").checked;
+    saveUiPrefs();
+  });
+  el("stitchSuppressLogos")?.addEventListener("change", () => {
+    if (el("cfgSuppressLogos")) el("cfgSuppressLogos").checked = el("stitchSuppressLogos").checked;
   });
   el("cfgLocalAIMode")?.addEventListener("change", () => {
     updateLocalAiEndpointVisibility();
     refreshLocalAiStatus();
   });
 
-  el("btnSaveStill").addEventListener("click", () => exportStill(1));
-  el("btnBurstSave").addEventListener("click", () => exportStill(9));
+  el("btnSaveStill").addEventListener("click", () => exportStill(1, { mode: "clean" }));
+  el("btnSaveStillSub")?.addEventListener("click", () => exportStill(1, { mode: "arib" }));
+  el("btnSaveStillNicoSub")?.addEventListener("click", () => exportStill(1, { mode: "nico_arib" }));
+  el("btnBurstSave").addEventListener("click", () => exportStill(9, { mode: "clean" }));
+
+  function applySubtitleOverlayStyle() {
+    const ov = el("previewSubOverlay");
+    if (!ov) return;
+    const fontName = el("cfgSubtitleFontName")?.value || state.settings?.subtitleFontName || "Yu Gothic UI";
+    const fontSize = Number(el("cfgSubtitleFontSize")?.value ?? state.settings?.subtitleFontSize ?? 64);
+    const bgPct = el("cfgSubtitleBgOpacity") ? Number(el("cfgSubtitleBgOpacity").value) : Math.round((state.settings?.subtitleBgOpacity ?? 0.68) * 100);
+    const bgAlpha = Math.max(0, Math.min(1, bgPct / 100));
+    ov.style.fontFamily = `"${fontName}", "Meiryo", "Yu Gothic UI", sans-serif`;
+    ov.style.background = bgAlpha <= 0.01 ? "transparent" : `rgba(0, 0, 0, ${bgAlpha.toFixed(2)})`;
+    ov.style.fontSize = `clamp(14px, ${(fontSize / 26).toFixed(2)}vw, ${Math.round(fontSize * 0.55)}px)`;
+    if (el("cfgSubtitleFontSizeVal")) el("cfgSubtitleFontSizeVal").textContent = String(fontSize);
+    if (el("cfgSubtitleBgOpacityVal")) el("cfgSubtitleBgOpacityVal").textContent = String(bgPct);
+  }
+
+  function assAlignTransform(an) {
+    switch (Number(an || 7)) {
+      case 1: return "translate(0, -100%)";
+      case 2: return "translate(-50%, -100%)";
+      case 3: return "translate(-100%, -100%)";
+      case 4: return "translate(0, -50%)";
+      case 5: return "translate(-50%, -50%)";
+      case 6: return "translate(-100%, -50%)";
+      case 8: return "translate(-50%, 0)";
+      case 9: return "translate(-100%, 0)";
+      case 7:
+      default: return "translate(0, 0)";
+    }
+  }
+
+  function updatePreviewSubtitleOverlay(tSec) {
+    const ov = el("previewSubOverlay");
+    if (!ov) return;
+    applySubtitleOverlayStyle();
+    const enabled = !!el("stillBurnSub")?.checked;
+    if (!enabled || !state.loaded) {
+      ov.style.display = "none";
+      return;
+    }
+    const cues = Array.isArray(state.subtitleCues) ? state.subtitleCues : [];
+    const t = typeof tSec === "number" ? tSec : (state.displayedTime !== null ? state.displayedTime : state.t);
+    const active = cues.filter((c) => c.start <= t + 0.05 && t < c.end - 0.02);
+    const maxStart = active.reduce((mx, c) => (c.start > mx ? c.start : mx), -1);
+    const items = [];
+    const seenKey = new Set();
+    for (const c of active) {
+      if (c.start < maxStart - 0.25) continue;
+      const txt = String(c.text || "").replace(/\s*\/\s*/g, "\n").trim();
+      const px = Number(c.posX || 0);
+      const py = Number(c.posY || 0);
+      const fs = Number(c.fontScale || 1.0);
+      const an = Number(c.align || 0);
+      const key = `${txt}|${px.toFixed(1)}|${py.toFixed(1)}`;
+      if (txt && !seenKey.has(key)) {
+        seenKey.add(key);
+        items.push({ text: txt, color: c.color || "#FFFFFF", posX: px, posY: py, fontScale: fs > 0 ? fs : 1.0, align: an });
+      }
+    }
+    if (items.length === 0) {
+      ov.style.display = "none";
+      return;
+    }
+
+    const fontName = el("cfgSubtitleFontName")?.value || state.settings?.subtitleFontName || "Yu Gothic UI";
+    const fontSize = Number(el("cfgSubtitleFontSize")?.value ?? state.settings?.subtitleFontSize ?? 64);
+    const bgPct = el("cfgSubtitleBgOpacity") ? Number(el("cfgSubtitleBgOpacity").value) : Math.round((state.settings?.subtitleBgOpacity ?? 0.68) * 100);
+    const bgAlpha = Math.max(0, Math.min(1, bgPct / 100));
+    const bgCss = bgAlpha <= 0.01 ? "transparent" : `rgba(0, 0, 0, ${bgAlpha.toFixed(2)})`;
+    const hasNativePos = items.some((it) => it.posX > 0 && it.posY > 0);
+
+    ov.innerHTML = "";
+    if (hasNativePos) {
+      ov.classList.add("pos-layer");
+      ov.style.top = "0";
+      ov.style.left = "0";
+      ov.style.right = "0";
+      ov.style.bottom = "0";
+      ov.style.transform = "none";
+      ov.style.background = "transparent";
+      ov.style.padding = "0";
+
+      const stageH = ov.parentElement ? ov.parentElement.clientHeight : 540;
+      const basePx = Math.max(12, Math.round((stageH > 100 ? stageH : 540) * (fontSize / 1080)));
+      for (const it of items) {
+        const div = document.createElement("div");
+        div.className = "sub-cue-item" + (it.fontScale <= 0.65 ? " is-ruby" : "");
+        div.textContent = it.text;
+        div.style.color = it.color;
+        div.style.background = bgCss;
+        div.style.fontFamily = `"${fontName}", "Meiryo", "Yu Gothic UI", sans-serif`;
+        const pxSize = Math.max(9, Math.round(basePx * it.fontScale));
+        div.style.fontSize = `${pxSize}px`;
+        div.style.left = `${Math.max(1, Math.min(98, it.posX || 14)).toFixed(2)}%`;
+        div.style.top = `${Math.max(1, Math.min(98, it.posY || 82)).toFixed(2)}%`;
+        div.style.transform = assAlignTransform(it.align || 7);
+        ov.appendChild(div);
+      }
+    } else {
+      ov.classList.remove("pos-layer");
+      ov.style.right = "auto";
+      ov.style.top = "auto";
+      ov.style.bottom = "34px";
+      ov.style.left = "50%";
+      ov.style.transform = "translateX(-50%)";
+      ov.style.textAlign = "left";
+      ov.style.background = bgCss;
+      ov.style.padding = "";
+      for (const it of items) {
+        const div = document.createElement("div");
+        div.textContent = it.text;
+        div.style.color = it.color;
+        if (it.fontScale && it.fontScale !== 1.0) {
+          div.style.fontSize = `${Math.round(it.fontScale * 100)}%`;
+        }
+        ov.appendChild(div);
+      }
+    }
+    ov.style.display = "block";
+  }
+
+  function updatePreviewNicoOverlay(tSec) {
+    const ov = el("previewNicoOverlay");
+    if (!ov) return;
+    const enabled = !!el("burnNicoComments")?.checked;
+    const list = Array.isArray(state.nicoComments) ? state.nicoComments : [];
+    if (!enabled || !state.loaded || list.length === 0) {
+      ov.style.display = "none";
+      ov.innerHTML = "";
+      return;
+    }
+    const t = typeof tSec === "number" ? tSec : (state.displayedTime !== null ? state.displayedTime : state.t);
+    const scrollDur = 4.2;
+    const fixedDur = 3.0;
+    const lanes = 11;
+    const nakaFree = new Array(lanes).fill(-999);
+    const ueFree = new Array(lanes).fill(-999);
+    const shitaFree = new Array(lanes).fill(-999);
+    const frag = document.createDocumentFragment();
+    let count = 0;
+
+    for (const c of list) {
+      const ct = Number(c.timeSec || 0);
+      if (ct < t - scrollDur - 1.0) continue;
+      if (ct > t) break;
+      const pos = c.pos || "naka";
+      const dur = (pos === "ue" || pos === "shita") ? fixedDur : scrollDur;
+      if (t > ct + dur) continue;
+
+      const elLine = document.createElement("div");
+      elLine.className = "nico-line";
+      elLine.textContent = String(c.text || "");
+      elLine.style.color = c.color || "#FFFFFF";
+      const szScale = c.size === "big" ? 1.28 : (c.size === "small" ? 0.76 : 1.0);
+      elLine.style.fontSize = `clamp(13px, ${(2.1 * szScale).toFixed(2)}vw, ${Math.round(28 * szScale)}px)`;
+
+      if (pos === "ue") {
+        let lane = 0;
+        for (let i = 0; i < lanes; i++) {
+          if (ueFree[i] <= ct) { lane = i; break; }
+          if (ueFree[i] < ueFree[lane]) lane = i;
+        }
+        ueFree[lane] = ct + dur;
+        elLine.style.left = "50%";
+        elLine.style.transform = "translateX(-50%)";
+        elLine.style.top = `${(2 + lane * 8.2).toFixed(1)}%`;
+      } else if (pos === "shita") {
+        let lane = 0;
+        for (let i = 0; i < lanes; i++) {
+          if (shitaFree[i] <= ct) { lane = i; break; }
+          if (shitaFree[i] < shitaFree[lane]) lane = i;
+        }
+        shitaFree[lane] = ct + dur;
+        elLine.style.left = "50%";
+        elLine.style.transform = "translateX(-50%)";
+        elLine.style.bottom = `${(4 + lane * 8.2).toFixed(1)}%`;
+      } else {
+        let lane = 0;
+        for (let i = 0; i < lanes; i++) {
+          if (nakaFree[i] <= ct) { lane = i; break; }
+          if (nakaFree[i] < nakaFree[lane]) lane = i;
+        }
+        nakaFree[lane] = ct + scrollDur * 0.42;
+        const frac = (t - ct) / dur;
+        const leftPct = 100 - frac * 135;
+        elLine.style.left = `${leftPct.toFixed(1)}%`;
+        elLine.style.top = `${(2 + lane * 8.2).toFixed(1)}%`;
+      }
+      frag.appendChild(elLine);
+      count++;
+      if (count >= 60) break;
+    }
+    ov.innerHTML = "";
+    if (count === 0) {
+      ov.style.display = "none";
+      return;
+    }
+    ov.appendChild(frag);
+    ov.style.display = "block";
+  }
+
+  async function refreshSubtitleCues() {
+    if (!state.path) return;
+    try {
+      const res = await fetch("/api/subtitle_cues", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instanceId: INSTANCE_ID, path: state.path }),
+      });
+      const d = await res.json();
+      if (res.ok && d.ok && Array.isArray(d.cues)) {
+        state.subtitleCues = d.cues;
+        updatePreviewSubtitleOverlay(state.displayedTime !== null ? state.displayedTime : state.t);
+      }
+    } catch (_) {}
+  }
+
+  async function refreshNicoComments() {
+    if (!state.path) return;
+    try {
+      const res = await fetch("/api/nico_comments/get", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instanceId: INSTANCE_ID, path: state.path }),
+      });
+      const d = await res.json();
+      if (res.ok && d.ok) {
+        state.nicoComments = Array.isArray(d.comments) ? d.comments : [];
+        if (el("nicoStatusText")) {
+          el("nicoStatusText").textContent = d.count > 0 ? `(${d.count}件保存済)` : (d.hint ? `(${d.hint})` : "");
+        }
+        updatePreviewNicoOverlay();
+      }
+    } catch (_) {}
+  }
+
+  el("btnLoadNicoFile")?.addEventListener("click", () => {
+    if (!state.loaded) return showToast("先に動画を読み込んでください");
+    el("nicoFileInput")?.click();
+  });
+  el("nicoFileInput")?.addEventListener("change", async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file || !state.path) return;
+    try {
+      const content = await file.text();
+      const res = await fetch("/api/nico_comments/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instanceId: INSTANCE_ID, path: state.path, content }),
+      });
+      const d = await res.json();
+      if (!res.ok || !d.ok) throw new Error(d.error || "ニコニコ字幕の保存に失敗しました");
+      state.nicoComments = Array.isArray(d.comments) ? d.comments : [];
+      if (el("nicoStatusText")) el("nicoStatusText").textContent = `(${d.count}件保存済)`;
+      if (el("burnNicoComments")) el("burnNicoComments").checked = true;
+      showToast(`💬 ニコニコ字幕を保存しました (${d.count}件) — Overlay有効`);
+    } catch (e) {
+      showToast("ニコニコ字幕エラー: " + e.message);
+    } finally {
+      ev.target.value = "";
+    }
+  });
   el("btnDetectScroll")?.addEventListener("click", detectScrollScenes);
   el("btnExportStitch")?.addEventListener("click", () => exportStitch());
   el("btnCopyFrame").addEventListener("click", () => {
@@ -2043,7 +2434,10 @@
       path: state.path, t: exactT, deint: state.deint, format: "png",
       enhancePreset: el("cfgCapturePreset")?.value || state.settings?.capturePreset || "anime_ai",
       crop: state.crop,
-      burnSubtitles: el("stillBurnSub").checked, copyClipboard: true, burstCount: 1,
+      burnSubtitles: el("stillBurnSub").checked,
+      suppressLogos: (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true)),
+      burnNicoComments: !!el("burnNicoComments")?.checked,
+      copyClipboard: true, burstCount: 1,
       sceneNote: (el("stillSceneNote")?.value || "").trim(),
       dialogue: (el("stillDialogue")?.value || "").trim(),
       sceneTags: collectSceneTags(),
@@ -2410,20 +2804,50 @@
       const dur = it.durationSec > 0 ? ` / ${Number(it.durationSec).toFixed(2)}s` : "";
       el("catDetailMeta").textContent = `${it.capturedAt || ""} | ${it.width || 0}×${it.height || 0}${dur} | ${sz}\n${it.filePath || ""}`;
     }
-    if (el("catEditProgram")) el("catEditProgram").value = it.program || "";
-    if (el("catEditEpisode")) el("catEditEpisode").value = it.episode || "";
-    if (el("catEditChannel")) el("catEditChannel").value = it.channel || "";
-    if (el("catEditDialogue")) el("catEditDialogue").value = it.dialogue || "";
-    if (el("catEditSceneCut")) el("catEditSceneCut").value = it.sceneCut || "";
-    if (el("catEditTags")) el("catEditTags").value = it.tags || "";
-    if (el("catEditSceneNote")) el("catEditSceneNote").value = it.sceneNote || "";
-    if (el("catEditOcrText")) el("catEditOcrText").value = it.ocrText || "";
+    fillCatalogEditFields(it, true);
 
     const openStBtn = el("btnCatOpenInStudio");
     if (openStBtn) {
       const canOpenStudio = !!(it.sourcePath || it.mediaType === "video");
       openStBtn.style.display = canOpenStudio ? "inline-block" : "none";
     }
+  }
+
+  // force=false skips fields the user is currently editing (live AI backfill updates)
+  function fillCatalogEditFields(it, force) {
+    const map = {
+      catEditProgram: it.program,
+      catEditEpisode: it.episode,
+      catEditChannel: it.channel,
+      catEditDialogue: it.dialogue,
+      catEditSceneCut: it.sceneCut,
+      catEditTags: it.tags,
+      catEditSceneNote: it.sceneNote,
+      catEditOcrText: it.ocrText,
+    };
+    for (const [id, val] of Object.entries(map)) {
+      const f = el(id);
+      if (!f) continue;
+      if (!force && document.activeElement === f) continue;
+      f.value = val || "";
+    }
+  }
+
+  let catAiRenderTimer = null;
+  function applyCatalogAiEnriched(item) {
+    if (!item || !item.id) return;
+    const idx = catState.items.findIndex((x) => x.id === item.id);
+    if (idx < 0) return;
+    catState.items[idx] = item;
+    if (catState.selectedId === item.id) {
+      catState.selectedItem = item;
+      fillCatalogEditFields(item, false);
+    }
+    if (catAiRenderTimer) return;
+    catAiRenderTimer = setTimeout(() => {
+      catAiRenderTimer = null;
+      if (state.activeView === "catalog") renderCatalogGrid();
+    }, 1500);
   }
 
   async function runCatalogSearch(append = false) {
@@ -2611,6 +3035,70 @@
       btn.textContent = orig;
     }
   });
+  el("btnCatLearnChar")?.addEventListener("click", async () => {
+    if (!catState.selectedItem) return;
+    const curTags = String(el("catEditTags")?.value || "").split(/[,、\s]+/).map((s) => s.trim()).filter(Boolean);
+    const defaultName = curTags.length > 0 ? curTags[0] : "";
+    const charName = window.prompt("この画像から学習させるキャラクター・人物名を入力してください（例: キャラA）:", defaultName);
+    if (!charName || !charName.trim()) return;
+    const btn = el("btnCatLearnChar");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "学習中...";
+    try {
+      const res = await fetch("/api/ai/learn_character", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: catState.selectedItem.id, name: charName.trim() }),
+      });
+      const d = await res.json();
+      if (!res.ok || !d.ok) throw new Error(d.error || "キャラ学習に失敗しました");
+      if (d.item) {
+        const idx = catState.items.findIndex((x) => x.id === d.item.id);
+        if (idx >= 0) catState.items[idx] = d.item;
+        renderCatalogGrid();
+        openCatalogDetail(d.item);
+      }
+      showToast(`👤 「${charName.trim()}」を参照ギャラリーへ学習しました`);
+    } catch (e) {
+      showToast("キャラ学習エラー: " + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+  el("btnCatSakugaAnalyze")?.addEventListener("click", async () => {
+    if (!catState.selectedItem) return;
+    const btn = el("btnCatSakugaAnalyze");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "作画分析中...";
+    try {
+      const res = await fetch("/api/ai/analyze_sakuga", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: catState.selectedItem.id }),
+      });
+      const d = await res.json();
+      if (!res.ok || !d.ok) throw new Error(d.error || "作画分析に失敗しました");
+      const sk = d.sakuga || {};
+      if (d.item) {
+        const idx = catState.items.findIndex((x) => x.id === d.item.id);
+        if (idx >= 0) catState.items[idx] = d.item;
+        renderCatalogGrid();
+        openCatalogDetail(d.item);
+      }
+      const anims = Array.isArray(sk.animators) && sk.animators.length > 0
+        ? sk.animators.map((a) => `${a.name}(${Math.round((a.confidence || 0) * 100)}%)`).join(", ")
+        : "候補なし";
+      showToast(`🎨 作画分析完了: ${anims}${sk.styleSummary ? " — " + sk.styleSummary.slice(0, 36) : ""}`);
+    } catch (e) {
+      showToast("作画分析エラー: " + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
   el("btnCatOpenFolder")?.addEventListener("click", async () => {
     if (!catState.selectedItem) return;
     await fetch("/api/open_folder", {
@@ -2728,6 +3216,7 @@
       gifOutputDir: el("cfgGifDir").value,
       clipOutputDir: el("cfgClipDir").value,
       tempDir: el("cfgTempDir").value,
+      nicoJKLogDir: (el("cfgNicoJKLogDir")?.value || "").trim(),
       stillCopyClipboard: el("stillClipboard").checked,
       folderStructure: el("cfgFolderStructure").value,
       customSubdirTemplate: el("cfgCustomSubdirTemplate").value,
@@ -2744,6 +3233,12 @@
       defaultDumpSeconds: Number(el("cfgDefaultDumpSec")?.value || 300),
       ringBufferMB: Number(el("cfgRingBufferMB")?.value || 6144),
       autoLocalAIMetadata: el("cfgAutoLocalAIMetadata") ? el("cfgAutoLocalAIMetadata").checked : true,
+      enableWebCharacterSearch: el("cfgEnableWebCharacterSearch") ? el("cfgEnableWebCharacterSearch").checked : true,
+      suppressLogos: (el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : (el("stitchSuppressLogos") ? el("stitchSuppressLogos").checked : true)),
+      subtitleFontName: el("cfgSubtitleFontName")?.value || "Yu Gothic UI",
+      subtitleFontSize: Number(el("cfgSubtitleFontSize")?.value || 64),
+      subtitleFontColor: el("cfgSubtitleFontColor")?.value || "#ffffff",
+      subtitleBgOpacity: Number(el("cfgSubtitleBgOpacity")?.value ?? 68) / 100,
       localAIMode: el("cfgLocalAIMode")?.value || "llama_server",
       localAIEndpoint: (el("cfgLocalAIEndpoint")?.value || "").trim(),
       localAIModel: (el("cfgLocalAIModel")?.value || "Qwen3VL-4B-Instruct-Q4_K_M.gguf").trim(),
@@ -2798,8 +3293,9 @@
       removeSegment(state.activeSegIdx);
     }
     else if (k === "m" && !evt.ctrlKey) { el("btnAudioMute").click(); }
-    else if (k === "s" && !evt.ctrlKey) { exportStill(1); }
-    else if (k === "c" && evt.ctrlKey) { el("btnCopyFrame").click(); }
+    else if ((k === "s" || k === "v" || evt.code === "KeyS" || evt.code === "KeyV") && !evt.ctrlKey && !evt.altKey && !evt.metaKey) { evt.preventDefault(); exportStill(1, { mode: "clean" }); }
+    else if ((k === "c" || evt.code === "KeyC") && !evt.ctrlKey && !evt.altKey && !evt.metaKey) { evt.preventDefault(); exportStill(1, { mode: "arib" }); }
+    else if ((k === "c" || evt.code === "KeyC") && evt.ctrlKey) { evt.preventDefault(); el("btnCopyFrame").click(); }
     else if (k === "g") { exportGif(); }
     else if (k === "e") { exportClip(); }
   });
@@ -2819,6 +3315,12 @@
           showToast("新しいTSスナップショットを読み込みました");
         } else if (msg.type === "audio_ready" && msg.path === state.path) {
           applyAudioReadyData(msg);
+        } else if (msg.type === "nico_comments_ready" && msg.path === state.path) {
+          refreshNicoComments();
+          showToast(`💬 ニコニコ字幕を自動保存しました (${msg.count || 0}件)`);
+        } else if (msg.type === "subtitles_ready" && msg.path === state.path) {
+          refreshSubtitleCues();
+          showToast(`💬 ARIB字幕を自動保存しました (${msg.count || 0}件)`);
         } else if (msg.type === "toast") {
           if (msg.result && (!state.loaded || (msg.source !== "instant" && msg.source !== "auto"))) {
             showResult(msg.result);
@@ -2828,13 +3330,27 @@
           updateStatusBadge(msg.autoStatus, true);
           if (msg.result && !state.loaded) showResult(msg.result);
         } else if (msg.type === "ai_metadata_ready") {
-          showToast(`🤖 AIメタデータ追記完了: ${msg.filename}${msg.caption ? " — " + String(msg.caption).slice(0, 36) : ""}`);
+          const charLabel = Array.isArray(msg.characters) && msg.characters.length > 0 ? ` [${msg.characters.join("・")}]` : "";
+          showToast(`🤖 AIメタデータ追記完了${charLabel}: ${msg.filename}${msg.caption ? " — " + String(msg.caption).slice(0, 36) : ""}`);
           if (state.lastResult && state.lastResult.path === msg.path && el("resultStats") && !el("resultStats").textContent.includes("AIタグ済")) {
-            el("resultStats").textContent += " · AIタグ済";
+            el("resultStats").textContent += charLabel ? ` · AIタグ済${charLabel}` : " · AIタグ済";
           }
           if (state.activeView === "catalog") {
             runCatalogSearch(false);
           }
+          if (catState.selectedItem && msg.id && catState.selectedItem.id === msg.id) {
+            if (Array.isArray(msg.tags) && msg.tags.length > 0 && el("catEditTags")) {
+              el("catEditTags").value = msg.tags.join(", ");
+            }
+            if (msg.caption && el("catEditSceneNote")) {
+              el("catEditSceneNote").value = msg.caption;
+            }
+            if (msg.ocr && el("catEditOcrText")) {
+              el("catEditOcrText").value = msg.ocr;
+            }
+          }
+        } else if (msg.type === "catalog_ai_enriched") {
+          applyCatalogAiEnriched(msg.item);
         } else if (msg.type === "catalog_scan_done") {
           if (msg.error) {
             showToast("カタログスキャンエラー: " + msg.error);
@@ -2880,7 +3396,10 @@
       }
       syncAudioControls();
       updateStatusBadge(data.autoStatus, true);
-      if (data.state && data.state.loaded) applyLoadedState(data.state, data.snapshots);
+      if (data.state && data.state.loaded) {
+        applyLoadedState(data.state, data.snapshots);
+        refreshSubtitleCues();
+      }
       else await refreshPathPreview();
       if (location.hash === "#options") {
         openOptionsView("paths");

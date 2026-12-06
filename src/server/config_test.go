@@ -110,11 +110,11 @@ func TestResolveOutputPathParts_AllModesAndSecurity(t *testing.T) {
 	fixedNow := time.Date(2026, 12, 2, 13, 45, 9, 123000000, time.Local)
 
 	cases := []struct {
-		mode      string
-		wantSub   string
-		wantStem  string
-		subTmpl   string
-		fileTmpl  string
+		mode     string
+		wantSub  string
+		wantStem string
+		subTmpl  string
+		fileTmpl string
 	}{
 		{mode: "program_episode", wantSub: filepath.Join("サンプルドラマ", "第01話_はじまり"), wantStem: "20261202_134509_123"},
 		{mode: "program", wantSub: "サンプルドラマ", wantStem: "20261202_134509_123_第01話_はじまり"},

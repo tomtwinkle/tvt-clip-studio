@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -156,6 +157,9 @@ type StudioServer struct {
 	catalog      *CatalogManager
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
+	// Automatic AI metadata backfill for library items (see ai_backfill.go)
+	aiBackfillKick   chan struct{}
+	aiBackfillActive atomic.Bool
 }
 
 func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string) *StudioServer {
@@ -167,17 +171,18 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 	sessDir := filepath.Join(cfg.TempDir, "Sessions")
 	_ = os.MkdirAll(sessDir, 0755)
 	s := &StudioServer{
-		cfg:          cfg,
-		port:         port,
-		standalone:   standalone,
-		sessionsDir:  sessDir,
-		frameCache:   NewFrameCache(180),
-		subCache:     NewSubtitleCache(16),
-		sessions:     make(map[int]*InstanceSession),
-		outputTokens: make(map[string]string),
-		audioJobs:    make(map[string]chan struct{}),
-		clients:      make(map[uint32]ClientInfo),
-		shutdownCh:   make(chan struct{}),
+		cfg:            cfg,
+		port:           port,
+		standalone:     standalone,
+		sessionsDir:    sessDir,
+		frameCache:     NewFrameCache(180),
+		subCache:       NewSubtitleCache(16),
+		sessions:       make(map[int]*InstanceSession),
+		outputTokens:   make(map[string]string),
+		audioJobs:      make(map[string]chan struct{}),
+		clients:        make(map[uint32]ClientInfo),
+		shutdownCh:     make(chan struct{}),
+		aiBackfillKick: make(chan struct{}, 1),
 	}
 	s.catalog = NewCatalogManager(baseDir, cfg, catalogDBOverride, func(count int, elapsedSec float64, err error) {
 		payload := map[string]any{
@@ -189,6 +194,9 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 			payload["error"] = err.Error()
 		}
 		s.broadcast(1, payload)
+		if err == nil {
+			s.kickAIBackfill()
+		}
 	})
 	s.localAI = NewLocalAIManager(baseDir, cfg, func(job AIEnrichJob, aiRes LocalAIAnalysis) {
 		instID := maxInt(1, job.InstanceID)
@@ -202,13 +210,17 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 			"filename":   filepath.Base(job.FilePath),
 			"caption":    aiRes.Caption,
 			"cutType":    aiRes.CutType,
+			"characters": aiRes.Characters,
 			"tags":       aiRes.Tags,
 			"ocr":        aiRes.OCR,
 			"model":      aiRes.Model,
 			"elapsedSec": aiRes.ElapsedSec,
 		})
 	})
+	LoadLogoProfiles(baseDir)
+	SetCastCacheDir(baseDir)
 	go s.catalog.InitialScanIfNeeded(cfg)
+	go s.runAIBackfillLoop()
 	// Restore saved active_state_<N>.json files up to instance 16
 	for id := 1; id <= 16; id++ {
 		if _, err := os.Stat(s.activeStatePath(id)); err == nil {
@@ -216,6 +228,17 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 		}
 	}
 	return s
+}
+
+func (s *StudioServer) resolveNicoCommentsForSession(cfg StudioConfig, st *SessionState) (string, []NicoComment) {
+	if st == nil || strings.TrimSpace(st.Path) == "" {
+		return "", nil
+	}
+	if p, c := LoadNicoCommentsForMedia(cfg, st.Path); len(c) > 0 {
+		return p, c
+	}
+	sp, _, c := AutoSaveNicoCommentsForSession(baseDir, cfg, st.Path, st.ChannelName, st.EventName, st.CapturedAt, st.Probe.Duration)
+	return sp, c
 }
 
 func (s *StudioServer) resolveDialogueAt(probe MediaProbe, t float64, explicit string) (string, string) {
@@ -378,6 +401,7 @@ func (s *StudioServer) enqueueCatalogFromResult(res map[string]any, mediaType, c
 		}
 		s.catalog.EnqueueUpsert(rec)
 	}
+	s.kickAIBackfill()
 }
 
 func (s *StudioServer) maybeEnqueueAI(res map[string]any, instID int, skip bool) {
@@ -926,9 +950,75 @@ func (s *StudioServer) loadMedia(instanceID int, path, channel, event string, se
 	s.writeSidecar(instanceID, st)
 	s.pruneSessions(30)
 	s.ensureAudioTask(instanceID, st)
+	s.mu.RLock()
+	cfgSnap := s.cfg
+	s.mu.RUnlock()
 	if probe.HasSubtitles && s.subCache != nil {
-		go s.subCache.Prefetch(probe)
+		go func(inst int, cfgCopy StudioConfig, pr MediaProbe, ch, ev string) {
+			if savedPath, cachedCues := LoadSavedARIBSubtitles(cfgCopy, pr.Path); len(cachedCues) > 0 {
+				s.subCache.SetCues(pr, cachedCues)
+				s.broadcast(inst, map[string]any{
+					"type":    "subtitles_ready",
+					"path":    pr.Path,
+					"count":   len(cachedCues),
+					"srtPath": savedPath,
+					"source":  "cached",
+				})
+				return
+			}
+			if cues, err := s.subCache.GetCues(pr); err == nil && len(cues) > 0 {
+				srtPath, _, sErr := SaveARIBSubtitlesForMedia(cfgCopy, pr.Path, ch, ev, cues)
+				if sErr == nil {
+					logMsg("[arib-sub] Auto-saved %d subtitle cues for %s -> %s", len(cues), filepath.Base(pr.Path), filepath.Base(srtPath))
+					s.broadcast(inst, map[string]any{
+						"type":    "subtitles_ready",
+						"path":    pr.Path,
+						"count":   len(cues),
+						"srtPath": srtPath,
+						"source":  "arib",
+					})
+				}
+			}
+		}(instanceID, cfgSnap, probe, st.ChannelName, st.EventName)
 	}
+	if cfgSnap.SuppressLogos && st.ChannelName != "" && st.Probe.DisplayWidth > 0 && st.Probe.DisplayHeight > 0 {
+		if _, hasProf := GetCachedLogoRegions(st.ChannelName, st.Probe.DisplayWidth, st.Probe.DisplayHeight); !hasProf {
+			go func(pr MediaProbe, ch string) {
+				// 1. Multi-frame temporal semi-transparent watermark detection (rejects opaque telops)
+				var regions []LogoRegion
+				for _, m := range DetectStaticLogoMasksFromMedia(pr, "bwdif30") {
+					regions = append(regions, LogoRegion{
+						X: m.Bounds.Min.X, Y: m.Bounds.Min.Y,
+						W: m.Bounds.Dx(), H: m.Bounds.Dy(),
+						Confidence: 0.9, Source: "temporal",
+					})
+				}
+				// 2. If temporal detection found none and Local VLM is enabled, verify top strip via VLM
+				if len(regions) == 0 && s.localAI != nil {
+					if im, _, err := s.frameCache.GetFrameImage(pr, pr.Duration*0.5, "bwdif30"); err == nil && im != nil {
+						if vRegs, vErr := s.localAI.DetectStationLogoWithVLM(im, ch); vErr == nil && len(vRegs) > 0 {
+							regions = vRegs
+						}
+					}
+				}
+				if len(regions) > 0 {
+					SaveLogoProfile(baseDir, ch, pr.DisplayWidth, pr.DisplayHeight, regions)
+					logMsg("[logo] Verified %d station watermark region(s) for %s (%dx%d, source=%s)", len(regions), ch, pr.DisplayWidth, pr.DisplayHeight, regions[0].Source)
+				}
+			}(st.Probe, st.ChannelName)
+		}
+	}
+	go func(inst int, cfgCopy StudioConfig, mediaPath, ch, ev, capAt string, dur float64) {
+		if sp, src, comments := AutoSaveNicoCommentsForSession(baseDir, cfgCopy, mediaPath, ch, ev, capAt, dur); len(comments) > 0 {
+			logMsg("[nico] Auto-saved %d comments for %s (source=%s -> %s)", len(comments), filepath.Base(mediaPath), src, filepath.Base(sp))
+			s.broadcast(inst, map[string]any{
+				"type":   "nico_comments_ready",
+				"path":   mediaPath,
+				"count":  len(comments),
+				"source": src,
+			})
+		}
+	}(instanceID, cfgSnap, st.Path, st.ChannelName, st.EventName, st.CapturedAt, st.Probe.Duration)
 	s.broadcast(instanceID, map[string]any{
 		"type":      "loaded",
 		"state":     st,
@@ -1075,11 +1165,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	subStaticFS, subErr := fs.Sub(embeddedStaticFS, "static")
-	if subErr != nil {
-		logMsg("embedded static fs error: %v", subErr)
-		os.Exit(1)
-	}
+	subStaticFS, _ := fs.Sub(embeddedStaticFS, "static")
 	staticFS := http.FileServer(http.FS(subStaticFS))
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -1109,11 +1195,11 @@ func main() {
 		clientCount := len(srv.clients)
 		srv.mu.RUnlock()
 		writeJSON(w, 200, map[string]any{
-			"ok":          true,
-			"version":     "2.0-go",
-			"port":        srv.port,
-			"clients":     clientCount,
-			"instance":    parseInstanceID(r, nil),
+			"ok":       true,
+			"version":  "2.0-go",
+			"port":     srv.port,
+			"clients":  clientCount,
+			"instance": parseInstanceID(r, nil),
 		})
 	})
 
@@ -1159,6 +1245,26 @@ func main() {
 		if st != nil {
 			ch = st.ChannelName
 			ev = st.EventName
+			if st.Loaded && st.Path != "" {
+				if st.Probe.HasSubtitles && srv.subCache != nil {
+					if _, savedCues := LoadSavedARIBSubtitles(cfg, st.Path); len(savedCues) == 0 {
+						go func(inst int, c StudioConfig, pr MediaProbe, chName, evName string) {
+							if cs, err := srv.subCache.GetCues(pr); err == nil && len(cs) > 0 {
+								if sp, _, sErr := SaveARIBSubtitlesForMedia(c, pr.Path, chName, evName, cs); sErr == nil {
+									srv.broadcast(inst, map[string]any{"type": "subtitles_ready", "path": pr.Path, "count": len(cs), "srtPath": sp, "source": "arib"})
+								}
+							}
+						}(instID, cfg, st.Probe, st.ChannelName, st.EventName)
+					}
+				}
+				if _, savedNico := LoadNicoCommentsForMedia(cfg, st.Path); len(savedNico) == 0 {
+					go func(inst int, c StudioConfig, mediaPath, chName, evName, capAt string, dur float64) {
+						if _, src, comments := AutoSaveNicoCommentsForSession(baseDir, c, mediaPath, chName, evName, capAt, dur); len(comments) > 0 {
+							srv.broadcast(inst, map[string]any{"type": "nico_comments_ready", "path": mediaPath, "count": len(comments), "source": src})
+						}
+					}(instID, cfg, st.Path, st.ChannelName, st.EventName, st.CapturedAt, st.Probe.Duration)
+				}
+			}
 		} else {
 			ch = "TV"
 			ev = "サンプル番組 #01 [字]"
@@ -1315,12 +1421,24 @@ func main() {
 		}
 		chName := jsonStr(body, "channelName", "")
 		evName := jsonStr(body, "eventName", "")
-		res, err := CaptureFromTSBytes(
+		// Never write to clipboard unless explicitly triggered by a clipboard copy button/key
+		copyClip := jsonBool(body, "explicitClipboard", false)
+		burnSub := jsonBool(body, "burnSubtitles", false)
+		suppressLogos := jsonBool(body, "suppressLogos", cfg.SuppressLogos)
+		var nicoList []NicoComment
+		if jsonBool(body, "burnNicoComments", false) {
+			_, nicoList = LoadNicoCommentsForMedia(cfg, tsPath)
+		}
+		svcID := jsonInt(body, "serviceId", 0)
+		vidPID := jsonInt(body, "videoPid", 0)
+		subPID := jsonInt(body, "subtitlePid", 0)
+		res, err := CaptureFromTSBytesWithOptions(
 			baseDir, tsBytes, cfg,
 			chName, evName,
-			jsonInt(body, "videoPid", 0), preset, "bwdif", "png", nil,
-			cfg.StillCopyClipboard, false, "interval",
+			svcID, vidPID, subPID, preset, "bwdif", "png", nil,
+			burnSub, suppressLogos, copyClip, false, "interval",
 			jsonStr(body, "outputDir", ""), orgPtr, jsonStr(body, "folderStructure", ""),
+			nicoList,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -1328,11 +1446,12 @@ func main() {
 		}
 		srv.enqueueCatalogFromResult(res, "still", chName, evName, "", "", "", tsPath, nil)
 		if fp, _ := res["path"].(string); fp != "" && srv.catalog != nil {
-			go func(raw []byte, outFile, tmpD string) {
-				if dlg := ExtractARIBDialogueFromTSBytes(raw, tmpD, 0); dlg != "" {
+			delaySec := float64(cfg.CaptureDelayMs) / 1000.0
+			go func(raw []byte, outFile, tmpD string, sID, vPID, sPID int, dSec float64) {
+				if dlg := ExtractARIBDialogueFromTSBytesForService(raw, tmpD, sID, vPID, sPID, dSec); dlg != "" {
 					srv.catalog.EnqueueDialogueUpdate(outFile, dlg, "arib_auto")
 				}
-			}(tsBytes, fp, cfg.TempDir)
+			}(tsBytes, fp, cfg.TempDir, svcID, vidPID, subPID, delaySec)
 		}
 		srv.maybeEnqueueAI(res, instID, false)
 		res["previewUrl"] = srv.registerOutputToken(res["path"].(string))
@@ -1373,10 +1492,13 @@ func main() {
 				preset = cfg.CapturePreset
 			}
 		}
+		// Pressing V alone must NOT copy to clipboard; require explicitClipboard=true
 		copyClip := false
 		if !isAuto {
-			copyClip = jsonBool(meta, "copyClipboard", cfg.StillCopyClipboard)
+			copyClip = jsonBool(meta, "explicitClipboard", false)
 		}
+		burnSub := jsonBool(meta, "burnSubtitles", false)
+		suppressLogos := jsonBool(meta, "suppressLogos", cfg.SuppressLogos)
 		var orgPtr *bool
 		if v, ok := meta["organizeByProgram"]; ok && v != nil {
 			b := jsonBool(meta, "organizeByProgram", true)
@@ -1384,12 +1506,16 @@ func main() {
 		}
 		chName := jsonStr(meta, "channelName", "")
 		evName := jsonStr(meta, "eventName", "")
-		res, err := CaptureFromTSBytes(
+		svcID := jsonInt(meta, "serviceId", 0)
+		vidPID := jsonInt(meta, "videoPid", 0)
+		subPID := jsonInt(meta, "subtitlePid", 0)
+		res, err := CaptureFromTSBytesWithOptions(
 			baseDir, tsBytes, cfg,
 			chName, evName,
-			jsonInt(meta, "videoPid", 0), preset, "bwdif", "png", nil,
-			copyClip, isAuto, autoMode,
+			svcID, vidPID, subPID, preset, "bwdif", "png", nil,
+			burnSub, suppressLogos, copyClip, isAuto, autoMode,
 			jsonStr(meta, "outputDir", ""), orgPtr, jsonStr(meta, "folderStructure", ""),
+			nil,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -1398,12 +1524,12 @@ func main() {
 		srv.enqueueCatalogFromResult(res, "still", chName, evName, "", "", "", "", nil)
 		if fp, _ := res["path"].(string); fp != "" && srv.catalog != nil {
 			if sk, _ := res["skipped"].(bool); !sk {
-				subPID := jsonInt(meta, "subtitlePid", 0)
-				go func(raw []byte, outFile, tmpD string, spid int) {
-					if dlg := ExtractARIBDialogueFromTSBytes(raw, tmpD, spid); dlg != "" {
+				delaySec := float64(cfg.CaptureDelayMs) / 1000.0
+				go func(raw []byte, outFile, tmpD string, sID, vPID, sPID int, dSec float64) {
+					if dlg := ExtractARIBDialogueFromTSBytesForService(raw, tmpD, sID, vPID, sPID, dSec); dlg != "" {
 						srv.catalog.EnqueueDialogueUpdate(outFile, dlg, "arib_auto")
 					}
-				}(tsBytes, fp, cfg.TempDir, subPID)
+				}(tsBytes, fp, cfg.TempDir, svcID, vidPID, subPID, delaySec)
 			}
 		}
 		srv.maybeEnqueueAI(res, instID, false)
@@ -1439,6 +1565,68 @@ func main() {
 			"type":    "toast",
 			"source":  "instant",
 			"message": fmt.Sprintf("高画質キャプチャ (%vs): %s", res["elapsedSec"], res["path"]),
+			"result":  res,
+		})
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/capture_subtitle_bytes", func(w http.ResponseWriter, r *http.Request) {
+		// Dedicated endpoint for TVTest [C] key: captures with ARIB subtitles burned in, without touching clipboard.
+		meta := map[string]any{}
+		if hdr := r.Header.Get("X-TVT-Meta"); hdr != "" {
+			if raw, err := base64.StdEncoding.DecodeString(hdr); err == nil {
+				_ = json.Unmarshal(raw, &meta)
+			}
+		}
+		tsBytes, err := io.ReadAll(io.LimitReader(r.Body, 48*1024*1024))
+		if err != nil || len(tsBytes) < 188*10 {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "Empty or too-small TS payload"})
+			return
+		}
+		instID := parseInstanceID(r, meta)
+		srv.mu.RLock()
+		cfg := srv.cfg
+		srv.mu.RUnlock()
+		preset := jsonStr(meta, "preset", cfg.CapturePreset)
+		copyClip := jsonBool(meta, "explicitClipboard", false)
+		suppressLogos := jsonBool(meta, "suppressLogos", cfg.SuppressLogos)
+		var orgPtr *bool
+		if v, ok := meta["organizeByProgram"]; ok && v != nil {
+			b := jsonBool(meta, "organizeByProgram", true)
+			orgPtr = &b
+		}
+		chName := jsonStr(meta, "channelName", "")
+		evName := jsonStr(meta, "eventName", "")
+		svcID := jsonInt(meta, "serviceId", 0)
+		vidPID := jsonInt(meta, "videoPid", 0)
+		subPID := jsonInt(meta, "subtitlePid", 0)
+		res, err := CaptureFromTSBytesWithOptions(
+			baseDir, tsBytes, cfg,
+			chName, evName,
+			svcID, vidPID, subPID, preset, "bwdif", "png", nil,
+			true, suppressLogos, copyClip, false, "interval",
+			jsonStr(meta, "outputDir", ""), orgPtr, jsonStr(meta, "folderStructure", ""),
+			nil,
+		)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		srv.enqueueCatalogFromResult(res, "still", chName, evName, "", "", "", "", nil)
+		if fp, _ := res["path"].(string); fp != "" && srv.catalog != nil {
+			delaySec := float64(cfg.CaptureDelayMs) / 1000.0
+			go func(raw []byte, outFile, tmpD string, sID, vPID, sPID int, dSec float64) {
+				if dlg := ExtractARIBDialogueFromTSBytesForService(raw, tmpD, sID, vPID, sPID, dSec); dlg != "" {
+					srv.catalog.EnqueueDialogueUpdate(outFile, dlg, "arib_auto")
+				}
+			}(tsBytes, fp, cfg.TempDir, svcID, vidPID, subPID, delaySec)
+		}
+		srv.maybeEnqueueAI(res, instID, false)
+		res["previewUrl"] = srv.registerOutputToken(res["path"].(string))
+		srv.broadcast(instID, map[string]any{
+			"type":    "toast",
+			"source":  "instant",
+			"message": fmt.Sprintf("字幕付きキャプチャ (%vs): %s", res["elapsedSec"], res["path"]),
 			"result":  res,
 		})
 		writeJSON(w, 200, res)
@@ -1653,20 +1841,38 @@ func main() {
 		tVal := jsonFloat(body, "t", 0)
 		sceneNoteVal := jsonStr(body, "sceneNote", "")
 		explicitDlg := jsonStr(body, "dialogue", "")
-		res, err := ExportStill(
+		suppressLogos := jsonBool(body, "suppressLogos", cfg.SuppressLogos)
+		var nicoList []NicoComment
+		if jsonBool(body, "burnNicoComments", false) {
+			_, nicoList = srv.resolveNicoCommentsForSession(cfg, st)
+		}
+		res, err := ExportStillWithOptions(
 			baseDir, st.Probe, cfg, st.ChannelName, st.EventName,
 			tVal, jsonStr(body, "deint", "bwdif60"), jsonStr(body, "format", "png"),
-			cropMap, jsonBool(body, "burnSubtitles", false), jsonBool(body, "copyClipboard", true),
+			cropMap, jsonBool(body, "burnSubtitles", false), suppressLogos, jsonBool(body, "copyClipboard", false),
 			jsonInt(body, "burstCount", 1), jsonStr(body, "outputDir", ""), jsonStr(body, "enhancePreset", ""),
 			jsonStr(body, "folderStructure", ""), st.CapturedAt, sceneNoteVal,
-			jsonStr(body, "sceneTags", ""), tagsList, embedPtr, incScenePtr,
+			jsonStr(body, "sceneTags", ""), tagsList, embedPtr, incScenePtr, nicoList,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		dlg, dSrc := srv.resolveDialogueAt(st.Probe, tVal, explicitDlg)
+		dlg := strings.TrimSpace(explicitDlg)
+		dSrc := ""
+		if dlg != "" {
+			dSrc = "manual"
+		}
 		srv.enqueueCatalogFromResult(res, "still", st.ChannelName, st.EventName, dlg, dSrc, sceneNoteVal, st.Path, &tVal)
+		if st.Probe.HasSubtitles && srv.catalog != nil {
+			if fp, _ := res["path"].(string); fp != "" {
+				go func(pr MediaProbe, ts float64, ex, outFile string) {
+					if resolved, rSrc := srv.resolveDialogueAt(pr, ts, ex); resolved != "" && resolved != ex {
+						srv.catalog.EnqueueDialogueUpdate(outFile, resolved, rSrc)
+					}
+				}(st.Probe, tVal, dlg, fp)
+			}
+		}
 		srv.maybeEnqueueAI(res, instID, jsonBool(body, "skipAutoAI", false))
 		res["previewUrl"] = srv.registerOutputToken(res["path"].(string))
 		writeJSON(w, 200, res)
@@ -1677,7 +1883,14 @@ func main() {
 			writeJSON(w, 200, map[string]any{"ok": true, "available": false, "mode": "off"})
 			return
 		}
-		writeJSON(w, 200, srv.localAI.Status())
+		st := srv.localAI.Status()
+		st["backfillActive"] = srv.aiBackfillActive.Load()
+		if srv.catalog != nil {
+			if n, err := srv.catalog.CountAIPending(); err == nil {
+				st["pendingCount"] = n
+			}
+		}
+		writeJSON(w, 200, st)
 	})
 
 	mux.HandleFunc("/api/ai_analyze_frame", func(w http.ResponseWriter, r *http.Request) {
@@ -1718,10 +1931,131 @@ func main() {
 			"caption":    aiRes.Caption,
 			"cutType":    aiRes.CutType,
 			"tags":       aiRes.Tags,
+			"characters": aiRes.Characters,
+			"webSources": aiRes.WebSources,
 			"ocr":        aiRes.OCR,
 			"model":      aiRes.Model,
 			"elapsedSec": aiRes.ElapsedSec,
 		})
+	})
+
+	mux.HandleFunc("/api/ai/analyze_sakuga", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		catID := strings.TrimSpace(jsonStr(body, "id", ""))
+		if catID != "" {
+			if srv.catalog == nil {
+				writeJSON(w, 503, map[string]any{"ok": false, "error": "catalog unavailable"})
+				return
+			}
+			rec, err := srv.catalog.GetByID(catID)
+			if err != nil || rec == nil {
+				writeJSON(w, 404, map[string]any{"ok": false, "error": "対象ファイルが見つかりません"})
+				return
+			}
+			var frames []image.Image
+			if rec.MediaType == "video" || rec.MediaType == "gif" {
+				dur := rec.DurationSec
+				if dur <= 0.2 {
+					dur = 2.0
+				}
+				for i := 0; i < 6; i++ {
+					ts := dur * (float64(i) + 0.5) / 6.0
+					pngBytes, pErr := runFFmpegPipe("-ss", fmt.Sprintf("%.3f", ts), "-i", rec.FilePath, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-")
+					if pErr == nil {
+						if im, _, dErr := image.Decode(bytes.NewReader(pngBytes)); dErr == nil {
+							frames = append(frames, im)
+						}
+					}
+				}
+			}
+			if len(frames) == 0 {
+				if raw, rErr := os.ReadFile(rec.FilePath); rErr == nil {
+					if im, _, dErr := image.Decode(bytes.NewReader(raw)); dErr == nil {
+						frames = append(frames, im)
+					}
+				}
+			}
+			if len(frames) == 0 {
+				if pngBytes, pErr := runFFmpegPipe("-i", rec.FilePath, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"); pErr == nil {
+					if im, _, dErr := image.Decode(bytes.NewReader(pngBytes)); dErr == nil {
+						frames = append(frames, im)
+					}
+				}
+			}
+			evHint := rec.EventRaw
+			if evHint == "" {
+				evHint = strings.TrimSpace(rec.Program + " " + rec.Episode)
+			}
+			res, aErr := srv.localAI.AnalyzeSakugaCut(frames, rec.Channel, evHint, 0, rec.DurationSec)
+			if aErr != nil {
+				writeJSON(w, 500, map[string]any{"ok": false, "error": aErr.Error()})
+				return
+			}
+			var updated *CatalogRecord
+			if len(res.Tags) > 0 {
+				merged := splitSceneTags(rec.Tags)
+				seen := make(map[string]bool, len(merged))
+				for _, t := range merged {
+					seen[t] = true
+				}
+				for _, t := range res.Tags {
+					if !seen[t] {
+						seen[t] = true
+						merged = append(merged, t)
+					}
+				}
+				updated, _ = srv.catalog.UpdateEditable(CatalogEditPatch{
+					ID:        rec.ID,
+					Program:   rec.Program,
+					Episode:   rec.Episode,
+					Channel:   rec.Channel,
+					Dialogue:  rec.Dialogue,
+					SceneCut:  rec.SceneCut,
+					SceneNote: rec.SceneNote,
+					OCRText:   rec.OCRText,
+					Tags:      strings.Join(merged, ", "),
+				})
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "sakuga": res, "item": updated})
+			return
+		}
+
+		instID := parseInstanceID(r, body)
+		st, err := srv.resolveSessionState(instID, jsonStr(body, "path", ""))
+		if err != nil || st == nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "No media loaded"})
+			return
+		}
+		tCur := jsonFloat(body, "t", 0)
+		cStart := jsonFloat(body, "start", -1)
+		cEnd := jsonFloat(body, "end", -1)
+		if cStart < 0 || cEnd <= cStart || cEnd-cStart > 20.0 {
+			cStart = math.Max(0, tCur-1.25)
+			cEnd = math.Min(st.Probe.Duration, tCur+1.25)
+		}
+		if cEnd <= cStart {
+			cEnd = math.Min(st.Probe.Duration, cStart+0.5)
+		}
+		deint := jsonStr(body, "deint", "bwdif60")
+		const sampleCount = 6
+		var frames []image.Image
+		for i := 0; i < sampleCount; i++ {
+			frac := float64(i) / float64(sampleCount-1)
+			ts := cStart + (cEnd-cStart)*frac
+			if im, _, fErr := srv.frameCache.GetFrameImage(st.Probe, ts, deint); fErr == nil && im != nil {
+				frames = append(frames, im)
+			}
+		}
+		if len(frames) == 0 {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": "カットのフレーム抽出に失敗しました"})
+			return
+		}
+		res, aErr := srv.localAI.AnalyzeSakugaCut(frames, st.ChannelName, st.EventName, cStart, cEnd)
+		if aErr != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": aErr.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "sakuga": res})
 	})
 
 	mux.HandleFunc("/api/ocr_frame", func(w http.ResponseWriter, r *http.Request) {
@@ -1790,16 +2124,21 @@ func main() {
 		gStart := jsonFloat(body, "start", 0)
 		gEnd := jsonFloat(body, "end", 3)
 		explicitDlg := jsonStr(body, "dialogue", "")
-		res, err := ExportGIF(
+		suppressLogos := jsonBool(body, "suppressLogos", cfg.SuppressLogos)
+		var nicoList []NicoComment
+		if jsonBool(body, "burnNicoComments", false) {
+			_, nicoList = srv.resolveNicoCommentsForSession(cfg, st)
+		}
+		res, err := ExportGIFWithOptions(
 			baseDir, st.Probe, cfg, st.ChannelName, st.EventName,
 			gStart, gEnd,
 			jsonStr(body, "encoder", "gifski"), jsonStr(body, "deint", "ivtc24"),
 			jsonInt(body, "fps", 24), jsonInt(body, "width", 720), jsonInt(body, "quality", 95),
 			jsonFloat(body, "speed", 1.0), jsonBool(body, "boomerang", false),
-			cropMap, jsonBool(body, "burnSubtitles", false),
+			cropMap, jsonBool(body, "burnSubtitles", false), suppressLogos,
 			jsonStr(body, "outputDir", ""), jsonStr(body, "folderStructure", ""),
 			segs, jsonStr(body, "compressLevel", "balanced"), jsonFloat(body, "maxSizeMB", 0),
-			st.CapturedAt, jsonBool(body, "xCompatible", true),
+			st.CapturedAt, jsonBool(body, "xCompatible", true), nicoList,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -1868,13 +2207,18 @@ func main() {
 		srv.mu.RLock()
 		cfg := srv.cfg
 		srv.mu.RUnlock()
-		res, err := ExportClipWithMeta(
+		suppressLogos := jsonBool(body, "suppressLogos", cfg.SuppressLogos)
+		var nicoList []NicoComment
+		if jsonBool(body, "burnNicoComments", false) {
+			_, nicoList = srv.resolveNicoCommentsForSession(cfg, st)
+		}
+		res, err := ExportClipWithFullOptions(
 			st.Probe, cfg, st.ChannelName, st.EventName,
 			cStart, cEnd,
 			jsonStr(body, "preset", "nvenc_h264_60"), cropMap,
-			jsonBool(body, "burnSubtitles", false), jsonInt(body, "cq", 17),
+			jsonBool(body, "burnSubtitles", false), suppressLogos, jsonInt(body, "cq", 17),
 			jsonStr(body, "outputDir", ""), jsonStr(body, "folderStructure", ""),
-			st.CapturedAt, dlg, sceneNoteVal, nil,
+			st.CapturedAt, dlg, sceneNoteVal, nil, nicoList,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -1960,9 +2304,9 @@ func main() {
 			jsonFloat(body, "sampleFps", 12), jsonStr(body, "deint", "bwdif30"),
 			preset, fmtName, cropMap,
 			jsonBool(body, "burnSubtitles", false),
-			jsonBool(body, "suppressLogos", true),
+			jsonBool(body, "suppressLogos", cfg.SuppressLogos),
 			jsonBool(body, "autoCrop", true),
-			jsonBool(body, "copyClipboard", true),
+			jsonBool(body, "copyClipboard", false),
 			jsonStr(body, "outputDir", ""), jsonStr(body, "folderStructure", ""),
 			st.CapturedAt, sceneNoteVal, jsonStr(body, "sceneTags", ""),
 			tagsList, embedPtr, incScenePtr,
@@ -2128,6 +2472,131 @@ func main() {
 		})
 	})
 
+	mux.HandleFunc("/api/nico_comments/save", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		st, err := srv.resolveSessionState(instID, jsonStr(body, "path", ""))
+		if err != nil || st == nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "No media loaded"})
+			return
+		}
+		var raw []byte
+		if srcPath := strings.TrimSpace(jsonStr(body, "commentFilePath", "")); srcPath != "" {
+			b, rErr := os.ReadFile(srcPath)
+			if rErr != nil {
+				writeJSON(w, 400, map[string]any{"ok": false, "error": rErr.Error()})
+				return
+			}
+			raw = b
+		} else {
+			raw = []byte(jsonStr(body, "content", ""))
+		}
+		srv.mu.RLock()
+		cfg := srv.cfg
+		srv.mu.RUnlock()
+		savedPath, comments, sErr := SaveNicoCommentsForMedia(cfg, st.Path, st.ChannelName, st.EventName, raw)
+		if sErr != nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": sErr.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"ok":       true,
+			"path":     savedPath,
+			"count":    len(comments),
+			"comments": comments,
+		})
+	})
+
+	mux.HandleFunc("/api/nico_comments/get", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		st, err := srv.resolveSessionState(instID, jsonStr(body, "path", ""))
+		if err != nil || st == nil {
+			writeJSON(w, 200, map[string]any{"ok": true, "count": 0, "comments": []NicoComment{}})
+			return
+		}
+		srv.mu.RLock()
+		cfg := srv.cfg
+		srv.mu.RUnlock()
+		savedPath, comments := srv.resolveNicoCommentsForSession(cfg, st)
+		if comments == nil {
+			comments = []NicoComment{}
+		}
+		jkID := ResolveJikkyoChannelID(st.ChannelName)
+		if jkID == "" {
+			jkID = ResolveJikkyoChannelID(st.EventName)
+		}
+		hint := ""
+		if len(comments) == 0 {
+			if jkID == "" {
+				hint = "実況ID不明"
+			} else {
+				hint = jkID + " ログ未検出 (NicoJK.iniのlogfileMode=1 / フォルダ設定を確認)"
+			}
+		}
+		writeJSON(w, 200, map[string]any{
+			"ok":       true,
+			"path":     savedPath,
+			"count":    len(comments),
+			"jkId":     jkID,
+			"hint":     hint,
+			"comments": comments,
+		})
+	})
+
+	mux.HandleFunc("/api/subtitle_cues", func(w http.ResponseWriter, r *http.Request) {
+		body := readJSONBody(r)
+		instID := parseInstanceID(r, body)
+		st, err := srv.resolveSessionState(instID, jsonStr(body, "path", ""))
+		if err != nil || st == nil {
+			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": false, "cues": []SubtitleCue{}})
+			return
+		}
+		if !st.Probe.HasSubtitles {
+			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": false, "cues": []SubtitleCue{}})
+			return
+		}
+		srv.mu.RLock()
+		cfgSnap := srv.cfg
+		srv.mu.RUnlock()
+		// Prefer native libaribb24 ASS cues (preserves per-speaker ARIB colors like green/yellow/cyan/white)
+		subDir := strings.TrimSpace(cfgSnap.SubtitlesDir)
+		if subDir == "" {
+			subDir = filepath.Join(cfgSnap.TempDir, "Subtitles")
+		}
+		assCachePath := filepath.Join(subDir, subtitleMediaKey(st.Path)+".ass")
+		if rawASS, rErr := os.ReadFile(assCachePath); rErr == nil && len(rawASS) > 0 {
+			if colorCues := ExtractARIBCuesWithColors(string(rawASS)); len(colorCues) > 0 {
+				srv.subCache.SetCues(st.Probe, colorCues)
+				writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": colorCues, "count": len(colorCues)})
+				return
+			}
+		} else if exASS, aErr := ExtractARIBSubtitlesASS(st.Probe); aErr == nil && strings.Contains(exASS, "Dialogue:") {
+			_ = os.MkdirAll(subDir, 0755)
+			_ = os.WriteFile(assCachePath, []byte(exASS), 0644)
+			if colorCues := ExtractARIBCuesWithColors(exASS); len(colorCues) > 0 {
+				srv.subCache.SetCues(st.Probe, colorCues)
+				writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": colorCues, "count": len(colorCues)})
+				return
+			}
+		}
+		if _, saved := LoadSavedARIBSubtitles(cfgSnap, st.Path); len(saved) > 0 {
+			srv.subCache.SetCues(st.Probe, saved)
+			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": saved, "count": len(saved)})
+			return
+		}
+		cues, cErr := srv.subCache.GetCues(st.Probe)
+		if cErr != nil || cues == nil {
+			cues = []SubtitleCue{}
+		}
+		if len(cues) > 0 {
+			go func(c StudioConfig, p, ch, ev string, cs []SubtitleCue) {
+				_, _, _ = SaveARIBSubtitlesForMedia(c, p, ch, ev, cs)
+			}(cfgSnap, st.Path, st.ChannelName, st.EventName, cues)
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": cues, "count": len(cues)})
+	})
+
 	mux.HandleFunc("/api/subtitle_at", func(w http.ResponseWriter, r *http.Request) {
 		body := readJSONBody(r)
 		instID := parseInstanceID(r, body)
@@ -2144,6 +2613,16 @@ func main() {
 		if cErr != nil {
 			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "dialogue": "", "cueCount": 0, "error": cErr.Error()})
 			return
+		}
+		if len(cues) > 0 {
+			srv.mu.RLock()
+			cfgSnap := srv.cfg
+			srv.mu.RUnlock()
+			if _, existing := LoadSavedARIBSubtitles(cfgSnap, st.Path); len(existing) == 0 {
+				go func(c StudioConfig, p, ch, ev string, cs []SubtitleCue) {
+					_, _, _ = SaveARIBSubtitlesForMedia(c, p, ch, ev, cs)
+				}(cfgSnap, st.Path, st.ChannelName, st.EventName, cues)
+			}
 		}
 		var dlg string
 		if _, hasEnd := body["end"]; hasEnd {
@@ -2244,8 +2723,59 @@ func main() {
 			writeJSON(w, 400, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		go AutoLearnFromEditedTags(rec.Program, rec.FilePath, rec.SceneNote, splitSceneTags(rec.Tags))
 		srv.broadcast(1, map[string]any{"type": "catalog_updated", "id": rec.ID, "path": rec.FilePath})
 		writeJSON(w, 200, map[string]any{"ok": true, "item": rec})
+	})
+
+	mux.HandleFunc("/api/ai/learn_character", func(w http.ResponseWriter, r *http.Request) {
+		if srv.catalog == nil {
+			writeJSON(w, 503, map[string]any{"ok": false, "error": "catalog unavailable"})
+			return
+		}
+		body := readJSONBody(r)
+		id := jsonStr(body, "id", "")
+		charName := strings.TrimSpace(jsonStr(body, "name", ""))
+		if id == "" || charName == "" {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "id とキャラクター名が必要です"})
+			return
+		}
+		rec, err := srv.catalog.GetByID(id)
+		if err != nil || rec == nil {
+			writeJSON(w, 404, map[string]any{"ok": false, "error": "対象ファイルが見つかりません"})
+			return
+		}
+		prog := strings.TrimSpace(rec.Program)
+		if prog == "" {
+			prog, _ = ParseProgramAndEpisode(rec.EventRaw, rec.Channel)
+		}
+		cand, lErr := SaveLearnedCharacterFromFile(prog, charName, rec.FilePath, rec.SceneNote)
+		if lErr != nil {
+			writeJSON(w, 500, map[string]any{"ok": false, "error": lErr.Error()})
+			return
+		}
+		// Also prepend learned character name into the item's tags and re-embed into image metadata
+		var mergedTags []string
+		seenTag := map[string]bool{charName: true}
+		mergedTags = append(mergedTags, charName)
+		for _, ex := range splitSceneTags(rec.Tags) {
+			if ex != "" && !seenTag[ex] {
+				seenTag[ex] = true
+				mergedTags = append(mergedTags, ex)
+			}
+		}
+		updated, _ := srv.catalog.UpdateEditable(CatalogEditPatch{
+			ID:        rec.ID,
+			Program:   rec.Program,
+			Episode:   rec.Episode,
+			Channel:   rec.Channel,
+			Dialogue:  rec.Dialogue,
+			SceneCut:  rec.SceneCut,
+			SceneNote: rec.SceneNote,
+			OCRText:   rec.OCRText,
+			Tags:      strings.Join(mergedTags, ", "),
+		})
+		writeJSON(w, 200, map[string]any{"ok": true, "candidate": cand, "item": updated})
 	})
 
 	mux.HandleFunc("/api/catalog/delete", func(w http.ResponseWriter, r *http.Request) {
@@ -2295,75 +2825,9 @@ func main() {
 			writeJSON(w, 404, map[string]any{"ok": false, "error": "Item not found"})
 			return
 		}
-		var img image.Image
-		ext := strings.ToLower(rec.Ext)
-		if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" {
-			if raw, rErr := os.ReadFile(rec.FilePath); rErr == nil {
-				img, _, _ = image.Decode(bytes.NewReader(raw))
-			}
-		}
-		if img == nil {
-			args := []string{}
-			if ext == "mp4" || ext == "mkv" || ext == "ts" {
-				seek := 0.5
-				if rec.DurationSec > 2.0 {
-					seek = math.Min(2.0, rec.DurationSec*0.25)
-				}
-				args = append(args, "-ss", fmt.Sprintf("%.3f", seek))
-			}
-			args = append(args, "-i", rec.FilePath, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-")
-			pngBytes, pErr := runFFmpegPipe(args...)
-			if pErr == nil {
-				img, _, _ = image.Decode(bytes.NewReader(pngBytes))
-			}
-		}
-		if img == nil {
-			writeJSON(w, 500, map[string]any{"ok": false, "error": "画像をデコードできませんでした"})
-			return
-		}
-		evHint := rec.EventRaw
-		if evHint == "" {
-			evHint = strings.TrimSpace(rec.Program + " " + rec.Episode)
-		}
-		aiRes, aErr := srv.localAI.AnalyzeImage(img, rec.Channel, evHint)
+		updated, aiRes, aErr := srv.analyzeCatalogRecord(*rec, false)
 		if aErr != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": aErr.Error()})
-			return
-		}
-		mergedTags := splitSceneTags(rec.Tags)
-		for _, tg := range aiRes.Tags {
-			found := false
-			for _, ex := range mergedTags {
-				if ex == tg {
-					found = true
-					break
-				}
-			}
-			if !found {
-				mergedTags = append(mergedTags, tg)
-			}
-		}
-		cutType := rec.SceneCut
-		if cutType == "" || cutType == "通常カット" {
-			cutType = aiRes.CutType
-		}
-		patch := CatalogEditPatch{
-			ID:        rec.ID,
-			Program:   rec.Program,
-			Episode:   rec.Episode,
-			Channel:   rec.Channel,
-			Dialogue:  rec.Dialogue,
-			SceneCut:  cutType,
-			SceneNote: aiRes.Caption,
-			OCRText:   aiRes.OCR,
-			Tags:      strings.Join(mergedTags, ", "),
-		}
-		if patch.OCRText == "" {
-			patch.OCRText = rec.OCRText
-		}
-		updated, uErr := srv.catalog.UpdateEditable(patch)
-		if uErr != nil {
-			writeJSON(w, 500, map[string]any{"ok": false, "error": uErr.Error()})
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "item": updated, "ai": aiRes})
@@ -2530,6 +2994,44 @@ func main() {
 			isec := jsonInt(body, "localAIIdleSec", srv.cfg.LocalAIIdleSec)
 			srv.cfg.LocalAIIdleSec = maxInt(30, minInt(1800, isec))
 		}
+		if _, has := body["suppressLogos"]; has {
+			srv.cfg.SuppressLogos = jsonBool(body, "suppressLogos", srv.cfg.SuppressLogos)
+		}
+		if _, has := body["enableWebCharacterSearch"]; has {
+			srv.cfg.EnableWebCharacterSearch = jsonBool(body, "enableWebCharacterSearch", srv.cfg.EnableWebCharacterSearch)
+		}
+		if rawNico := strings.TrimSpace(jsonStr(body, "nicoCommentsDir", "")); rawNico != "" {
+			srv.cfg.NicoCommentsDir = filepath.Clean(rawNico)
+		}
+		if _, has := body["nicoJKLogDir"]; has {
+			rawJK := strings.TrimSpace(jsonStr(body, "nicoJKLogDir", ""))
+			if rawJK != "" {
+				srv.cfg.NicoJKLogDir = filepath.Clean(rawJK)
+			} else {
+				srv.cfg.NicoJKLogDir = ""
+			}
+		}
+		if _, has := body["autoFetchNicoComments"]; has {
+			srv.cfg.AutoFetchNicoComments = jsonBool(body, "autoFetchNicoComments", srv.cfg.AutoFetchNicoComments)
+		}
+		if v := strings.TrimSpace(jsonStr(body, "subtitleFontName", "")); v != "" {
+			srv.cfg.SubtitleFontName = v
+		}
+		if _, has := body["subtitleFontSize"]; has {
+			srv.cfg.SubtitleFontSize = maxInt(20, minInt(140, jsonInt(body, "subtitleFontSize", srv.cfg.SubtitleFontSize)))
+		}
+		if v := strings.TrimSpace(jsonStr(body, "subtitleFontColor", "")); v != "" {
+			srv.cfg.SubtitleFontColor = v
+		}
+		if _, has := body["subtitleBgOpacity"]; has {
+			f := jsonFloat(body, "subtitleBgOpacity", srv.cfg.SubtitleBgOpacity)
+			if f < 0 {
+				f = 0
+			} else if f > 1 {
+				f = 1
+			}
+			srv.cfg.SubtitleBgOpacity = f
+		}
 		dbChanged := false
 		if _, has := body["catalogDbPath"]; has {
 			rawDB := strings.TrimSpace(jsonStr(body, "catalogDbPath", ""))
@@ -2552,6 +3054,7 @@ func main() {
 
 		if srv.localAI != nil {
 			srv.localAI.UpdateConfig(cfgCopy)
+			srv.kickAIBackfill()
 		}
 		if srv.catalog != nil {
 			srv.catalog.UpdateConfig(cfgCopy)
