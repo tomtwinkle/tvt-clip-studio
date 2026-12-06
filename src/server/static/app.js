@@ -1719,7 +1719,14 @@
       const res = await fetch("/api/ai_analyze_frame", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instanceId: INSTANCE_ID, path: state.path, t: exactT, deint: state.deint, crop: state.crop }),
+        body: JSON.stringify({
+          instanceId: INSTANCE_ID,
+          path: state.path,
+          t: exactT,
+          deint: state.deint,
+          crop: state.crop,
+          dialogue: (el("stillDialogue")?.value || "").trim(),
+        }),
       });
       const d = await res.json();
       if (!res.ok || !d.ok) throw new Error(d.error || "AI分析に失敗しました");

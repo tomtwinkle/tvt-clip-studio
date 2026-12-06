@@ -203,6 +203,10 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		dSrc := ""
 		if dlg != "" {
 			dSrc = "manual"
+			if aj, ok := res["_aiJob"].(AIEnrichJob); ok {
+				aj.Dialogue = dlg
+				res["_aiJob"] = aj
+			}
 		}
 		s.enqueueCatalogFromResult(res, "still", st.ChannelName, st.EventName, dlg, dSrc, sceneNoteVal, st.Path, &tVal)
 		if st.Probe.HasSubtitles && s.catalog != nil {
@@ -276,6 +280,10 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		dSrc := ""
 		if dlg != "" {
 			dSrc = "manual"
+			if aj, ok := res["_aiJob"].(AIEnrichJob); ok {
+				aj.Dialogue = dlg
+				res["_aiJob"] = aj
+			}
 		}
 		s.enqueueCatalogFromResult(res, "gif", st.ChannelName, st.EventName, dlg, dSrc, "", st.Path, &rStart)
 		if dlg == "" && st.Probe.HasSubtitles && s.catalog != nil {
@@ -457,6 +465,10 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		dSrc := ""
 		if dlg != "" {
 			dSrc = "manual"
+			if aj, ok := res["_aiJob"].(AIEnrichJob); ok {
+				aj.Dialogue = dlg
+				res["_aiJob"] = aj
+			}
 		}
 		s.enqueueCatalogFromResult(res, "panorama", st.ChannelName, st.EventName, dlg, dSrc, sceneNoteVal, st.Path, &sStart)
 		if dlg == "" && st.Probe.HasSubtitles && s.catalog != nil {

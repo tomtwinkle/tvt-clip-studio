@@ -44,6 +44,7 @@ type AIEnrichJob struct {
 	Height         int
 	CutType        string
 	SceneNote      string
+	Dialogue       string
 	RangeText      string
 	BaseVisualTags []string
 	UserTags       []string
@@ -680,6 +681,7 @@ func parseAIAnalysisJSON(raw string) LocalAIAnalysis {
 		Caption    string   `json:"caption"`
 		CutType    string   `json:"cutType"`
 		Tags       []string `json:"tags"`
+		Motifs     []string `json:"motifs"`
 		Characters []string `json:"characters"`
 		OCR        string   `json:"ocr"`
 	}
@@ -687,10 +689,11 @@ func parseAIAnalysisJSON(raw string) LocalAIAnalysis {
 		out.Caption = strings.TrimSpace(parsed.Caption)
 		out.CutType = strings.TrimSpace(parsed.CutType)
 		out.OCR = strings.TrimSpace(parsed.OCR)
-		out.Characters = cleanAITags(parsed.Characters)
-		merged := append([]string{}, out.Characters...)
-		merged = append(merged, parsed.Tags...)
-		out.Tags = cleanAITags(merged)
+		out.Characters = cleanCharacterNames(parsed.Characters)
+		rawMotifs := append([]string{}, parsed.Motifs...)
+		rawMotifs = append(rawMotifs, deriveAnimeMotifTags(out.Caption, out.OCR, "")...)
+		normOther := cleanAITags(append(rawMotifs, parsed.Tags...))
+		out.Tags = mergeUniqueTagsCI(out.Characters, normOther, 18)
 		return out
 	}
 	// Fallback if model returned plain text
@@ -702,17 +705,48 @@ func parseAIAnalysisJSON(raw string) LocalAIAnalysis {
 	return out
 }
 
+func mergeUniqueTagsCI(first, rest []string, maxCount int) []string {
+	seen := make(map[string]bool)
+	var out []string
+	push := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || len([]rune(s)) > 24 {
+			return
+		}
+		key := strings.ToLower(s)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, s)
+	}
+	for _, s := range first {
+		push(s)
+	}
+	for _, s := range rest {
+		if maxCount > 0 && len(out) >= maxCount {
+			break
+		}
+		push(s)
+	}
+	return out
+}
+
 func cleanAITags(in []string) []string {
 	seen := make(map[string]bool)
 	var out []string
 	for _, raw := range in {
-		s := strings.TrimSpace(strings.TrimLeft(raw, "#"))
-		if s == "" || len([]rune(s)) > 24 || seen[s] {
+		s := normalizeAnimeSearchTag(raw)
+		if s == "" || len([]rune(s)) > 24 {
 			continue
 		}
-		seen[s] = true
+		key := strings.ToLower(s)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		out = append(out, s)
-		if len(out) >= 15 {
+		if len(out) >= 18 {
 			break
 		}
 	}
@@ -749,6 +783,7 @@ func (m *LocalAIManager) AnalyzeImageWithDialogue(img image.Image, channel, even
 	}
 	m.mu.Lock()
 	useWebCast := m.cfg.EnableWebCharacterSearch
+	isLivePreset := m.cfg.CapturePreset == "live_ai"
 	m.mu.Unlock()
 	var webSources []string
 	var castCtx ProgramCastContext
@@ -761,10 +796,7 @@ func (m *LocalAIManager) AnalyzeImageWithDialogue(img image.Image, channel, even
 			webSources = castCtx.Sources
 		}
 	}
-	prompt := "このテレビ・アニメキャプチャ画像を検索用メタデータのために分析し、必ず有効なJSONオブジェクトのみを返してください。思考過程やMarkdown記法は不要です。" +
-		ctxHint +
-		"\n出力JSONスキーマ:\n" +
-		`{"caption":"場面・人物・服装・表情・背景・行動を具体的に説明する40〜110文字の日本語","cutType":"表情・アップ|全身|アクション|背景・風景|テロップ・字幕|タイトル・ロゴ|パノラマ結合|通常カット のうち最も近い1つ","characters":["画像の特徴と番組候補から特定できた人物名・キャラクター名(一致する候補が無ければ空配列)"],"tags":["人物・キャラ名を含む検索用日本語キーワード4〜12個"],"ocr":"画面内に読めるセリフ字幕・テロップ・看板の文字があればそのまま記載(無ければ空文字)"}`
+	prompt := buildAnimeMetadataPrompt(ctxHint, dialogue, isLivePreset)
 
 	userContent := []map[string]any{
 		{"type": "text", "text": prompt},
@@ -773,7 +805,7 @@ func (m *LocalAIManager) AnalyzeImageWithDialogue(img image.Image, channel, even
 	content, respModel, err := postVLMChatCompletion(
 		ep, modelName,
 		"You are a concise Japanese image metadata tagger. Always output strict valid JSON only.",
-		userContent, 0.2, 384, 60*time.Second, 4*1024*1024,
+		userContent, 0.2, 480, 60*time.Second, 4*1024*1024,
 	)
 	if err != nil {
 		var he *vlmHTTPError
@@ -791,13 +823,19 @@ func (m *LocalAIManager) AnalyzeImageWithDialogue(img image.Image, channel, even
 	m.mu.Unlock()
 
 	res := parseAIAnalysisJSON(content)
+	if strings.TrimSpace(dialogue) != "" {
+		if dlgMotifs := deriveAnimeMotifTags(res.Caption, res.OCR, dialogue); len(dlgMotifs) > 0 {
+			rest := cleanAITags(append(dlgMotifs, res.Tags...))
+			res.Tags = mergeUniqueTagsCI(res.Characters, rest, 18)
+		}
+	}
 	// Stage 2: Dedicated visual character verification against full ranked cast list
 	if useWebCast && len(castCtx.Candidates) > 0 && res.CutType != "背景・風景" && res.CutType != "タイトル・ロゴ" {
 		ranked := RankCastCandidatesForScene(castCtx, res.Caption, res.OCR, dialogue, 20)
 		if verified := identifyCharactersWithVLM(ep, modelName, dataURI, castCtx.Program, res.Caption, res.OCR, ranked); len(verified) > 0 {
-			mergedChars := cleanAITags(append(verified, res.Characters...))
+			mergedChars := cleanCharacterNames(append(verified, res.Characters...))
 			res.Characters = mergedChars
-			res.Tags = cleanAITags(append(append([]string{}, mergedChars...), res.Tags...))
+			res.Tags = mergeUniqueTagsCI(mergedChars, res.Tags, 18)
 		}
 	}
 	res.WebSources = webSources
@@ -971,7 +1009,7 @@ func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
 		}
 	}
 
-	aiRes, err := m.AnalyzeImage(img, job.Channel, job.Event)
+	aiRes, err := m.AnalyzeImageWithDialogue(img, job.Channel, job.Event, job.Dialogue)
 	if err != nil {
 		logMsg("[local-ai] Analyze failed for %s: %v", filepath.Base(job.FilePath), err)
 		return

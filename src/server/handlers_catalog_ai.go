@@ -61,7 +61,7 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 				}
 			}
 		}
-		aiRes, aErr := s.localAI.AnalyzeImage(img, st.ChannelName, st.EventName)
+		aiRes, aErr := s.localAI.AnalyzeImageWithDialogue(img, st.ChannelName, st.EventName, jsonStr(body, "dialogue", ""))
 		if aErr != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": aErr.Error()})
 			return
