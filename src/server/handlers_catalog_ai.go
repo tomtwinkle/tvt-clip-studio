@@ -450,9 +450,13 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
 		body := readJSONBody(r)
 		dirKeys := map[string]string{}
-		for _, dk := range []string{"stillOutputDir", "gifOutputDir", "clipOutputDir", "tempDir"} {
+		for _, dk := range []string{"stillOutputDir", "gifOutputDir", "clipOutputDir", "tempDir", "nicoCommentsDir", "subtitlesDir"} {
 			if _, has := body[dk]; has {
-				ok, norm, errMsg := validateWritableDir(jsonStr(body, dk, ""))
+				rawVal := strings.TrimSpace(jsonStr(body, dk, ""))
+				if (dk == "nicoCommentsDir" || dk == "subtitlesDir") && rawVal == "" {
+					continue
+				}
+				ok, norm, errMsg := validateWritableDir(rawVal)
 				if !ok {
 					writeJSON(w, 400, map[string]any{"ok": false, "error": errMsg})
 					return
@@ -531,6 +535,18 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 		if _, has := body["autoCaptureSkipBlack"]; has {
 			s.cfg.AutoCaptureSkipBlack = jsonBool(body, "autoCaptureSkipBlack", s.cfg.AutoCaptureSkipBlack)
 		}
+		if _, has := body["autoCaptureDuplicateThreshold"]; has {
+			f := jsonFloat(body, "autoCaptureDuplicateThreshold", s.cfg.AutoCaptureDuplicateThresh)
+			s.cfg.AutoCaptureDuplicateThresh = max(0.1, min(50.0, f))
+		}
+		if _, has := body["autoCaptureSceneThreshold"]; has {
+			f := jsonFloat(body, "autoCaptureSceneThreshold", s.cfg.AutoCaptureSceneThresh)
+			s.cfg.AutoCaptureSceneThresh = max(1.0, min(80.0, f))
+		}
+		if _, has := body["captureDelayMs"]; has {
+			ms := jsonInt(body, "captureDelayMs", s.cfg.CaptureDelayMs)
+			s.cfg.CaptureDelayMs = max(50, min(3000, ms))
+		}
 		if _, has := body["embedSearchMetadata"]; has {
 			s.cfg.EmbedSearchMetadata = jsonBool(body, "embedSearchMetadata", s.cfg.EmbedSearchMetadata)
 		}
@@ -575,8 +591,11 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 		if _, has := body["enableWebCharacterSearch"]; has {
 			s.cfg.EnableWebCharacterSearch = jsonBool(body, "enableWebCharacterSearch", s.cfg.EnableWebCharacterSearch)
 		}
-		if rawNico := strings.TrimSpace(jsonStr(body, "nicoCommentsDir", "")); rawNico != "" {
-			s.cfg.NicoCommentsDir = filepath.Clean(rawNico)
+		if v, ok := dirKeys["nicoCommentsDir"]; ok {
+			s.cfg.NicoCommentsDir = v
+		}
+		if v, ok := dirKeys["subtitlesDir"]; ok {
+			s.cfg.SubtitlesDir = v
 		}
 		if _, has := body["nicoJKLogDir"]; has {
 			rawJK := strings.TrimSpace(jsonStr(body, "nicoJKLogDir", ""))

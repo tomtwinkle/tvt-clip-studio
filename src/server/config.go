@@ -218,7 +218,7 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 	}
 	if v, ok := kv["AutoCaptureIntervalMs"]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
-			cfg.AutoCaptureIntervalMs = n
+			cfg.AutoCaptureIntervalMs = max(500, min(60000, n))
 		}
 	}
 	if v := kv["AutoCaptureMode"]; v != "" {
@@ -232,17 +232,17 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 	}
 	if v, ok := kv["AutoCaptureDuplicateThreshold"]; ok {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			cfg.AutoCaptureDuplicateThresh = f
+			cfg.AutoCaptureDuplicateThresh = max(0.1, min(50.0, f))
 		}
 	}
 	if v, ok := kv["AutoCaptureSceneThreshold"]; ok {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			cfg.AutoCaptureSceneThresh = f
+			cfg.AutoCaptureSceneThresh = max(1.0, min(80.0, f))
 		}
 	}
 	if v, ok := kv["CaptureDelayMs"]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
-			cfg.CaptureDelayMs = n
+			cfg.CaptureDelayMs = max(50, min(3000, n))
 		}
 	}
 	org := parseIniBool(kv["OrganizeByProgram"], true)
@@ -397,6 +397,7 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"StillCopyClipboard", "CapturePreset", "AutoCapturePreset",
 		"AutoCaptureIntervalMs", "AutoCaptureMode",
 		"AutoCaptureSkipDuplicate", "AutoCaptureSkipBlack",
+		"AutoCaptureDuplicateThreshold", "AutoCaptureSceneThreshold", "CaptureDelayMs",
 		"OrganizeByProgram", "FolderStructure",
 		"CustomSubdirTemplate", "CustomFilenameTemplate",
 		"EmbedSearchMetadata", "IncludeSceneInFilename",
@@ -406,43 +407,46 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"CatalogDBPath",
 	}
 	updates := map[string]string{
-		"RingBufferMB":             strconv.Itoa(max(64, min(8192, cfg.RingBufferMB))),
-		"MaxRewindMinutes":         strconv.Itoa(max(1, min(30, cfg.MaxRewindMinutes))),
-		"DefaultDumpSeconds":       strconv.Itoa(max(5, min(1800, cfg.DefaultDumpSeconds))),
-		"QuickClipSeconds":         strconv.Itoa(max(3, min(1800, cfg.QuickClipSeconds))),
-		"StillOutputDir":           cfg.StillOutputDir,
-		"GifOutputDir":             cfg.GifOutputDir,
-		"ClipOutputDir":            cfg.ClipOutputDir,
-		"TempDir":                  tempVal,
-		"CatalogDBPath":            catVal,
-		"StillCopyClipboard":       bool01(cfg.StillCopyClipboard),
-		"CapturePreset":            cfg.CapturePreset,
-		"AutoCapturePreset":        cfg.AutoCapturePreset,
-		"AutoCaptureIntervalMs":    strconv.Itoa(cfg.AutoCaptureIntervalMs),
-		"AutoCaptureMode":          cfg.AutoCaptureMode,
-		"AutoCaptureSkipDuplicate": bool01(cfg.AutoCaptureSkipDuplicate),
-		"AutoCaptureSkipBlack":     bool01(cfg.AutoCaptureSkipBlack),
-		"OrganizeByProgram":        orgVal,
-		"FolderStructure":          fs,
-		"CustomSubdirTemplate":     cfg.CustomSubdirTemplate,
-		"CustomFilenameTemplate":   cfg.CustomFilenameTemplate,
-		"EmbedSearchMetadata":      bool01(cfg.EmbedSearchMetadata),
-		"IncludeSceneInFilename":   bool01(cfg.IncludeSceneInFilename),
-		"AutoLocalAIMetadata":      bool01(cfg.AutoLocalAIMetadata),
-		"LocalAIMode":              cfg.LocalAIMode,
-		"LocalAIEndpoint":          cfg.LocalAIEndpoint,
-		"LocalAIModel":             cfg.LocalAIModel,
-		"LocalAIIdleSec":           strconv.Itoa(max(30, min(1800, cfg.LocalAIIdleSec))),
-		"SuppressLogos":            bool01(cfg.SuppressLogos),
-		"EnableWebCharacterSearch": bool01(cfg.EnableWebCharacterSearch),
-		"NicoCommentsDir":          cfg.NicoCommentsDir,
-		"NicoJKLogDir":             cfg.NicoJKLogDir,
-		"AutoFetchNicoComments":    bool01(cfg.AutoFetchNicoComments),
-		"SubtitlesDir":             cfg.SubtitlesDir,
-		"SubtitleFontName":         cfg.SubtitleFontName,
-		"SubtitleFontSize":         strconv.Itoa(max(20, min(140, cfg.SubtitleFontSize))),
-		"SubtitleFontColor":        cfg.SubtitleFontColor,
-		"SubtitleBgOpacity":        fmt.Sprintf("%.2f", cfg.SubtitleBgOpacity),
+		"RingBufferMB":                  strconv.Itoa(max(64, min(8192, cfg.RingBufferMB))),
+		"MaxRewindMinutes":              strconv.Itoa(max(1, min(30, cfg.MaxRewindMinutes))),
+		"DefaultDumpSeconds":            strconv.Itoa(max(5, min(1800, cfg.DefaultDumpSeconds))),
+		"QuickClipSeconds":              strconv.Itoa(max(3, min(1800, cfg.QuickClipSeconds))),
+		"StillOutputDir":                cfg.StillOutputDir,
+		"GifOutputDir":                  cfg.GifOutputDir,
+		"ClipOutputDir":                 cfg.ClipOutputDir,
+		"TempDir":                       tempVal,
+		"CatalogDBPath":                 catVal,
+		"StillCopyClipboard":            bool01(cfg.StillCopyClipboard),
+		"CapturePreset":                 cfg.CapturePreset,
+		"AutoCapturePreset":             cfg.AutoCapturePreset,
+		"AutoCaptureIntervalMs":         strconv.Itoa(max(500, min(60000, cfg.AutoCaptureIntervalMs))),
+		"AutoCaptureMode":               cfg.AutoCaptureMode,
+		"AutoCaptureSkipDuplicate":      bool01(cfg.AutoCaptureSkipDuplicate),
+		"AutoCaptureSkipBlack":          bool01(cfg.AutoCaptureSkipBlack),
+		"AutoCaptureDuplicateThreshold": fmt.Sprintf("%.2f", max(0.1, min(50.0, cfg.AutoCaptureDuplicateThresh))),
+		"AutoCaptureSceneThreshold":     fmt.Sprintf("%.2f", max(1.0, min(80.0, cfg.AutoCaptureSceneThresh))),
+		"CaptureDelayMs":                strconv.Itoa(max(50, min(3000, cfg.CaptureDelayMs))),
+		"OrganizeByProgram":             orgVal,
+		"FolderStructure":               fs,
+		"CustomSubdirTemplate":          cfg.CustomSubdirTemplate,
+		"CustomFilenameTemplate":        cfg.CustomFilenameTemplate,
+		"EmbedSearchMetadata":           bool01(cfg.EmbedSearchMetadata),
+		"IncludeSceneInFilename":        bool01(cfg.IncludeSceneInFilename),
+		"AutoLocalAIMetadata":           bool01(cfg.AutoLocalAIMetadata),
+		"LocalAIMode":                   cfg.LocalAIMode,
+		"LocalAIEndpoint":               cfg.LocalAIEndpoint,
+		"LocalAIModel":                  cfg.LocalAIModel,
+		"LocalAIIdleSec":                strconv.Itoa(max(30, min(1800, cfg.LocalAIIdleSec))),
+		"SuppressLogos":                 bool01(cfg.SuppressLogos),
+		"EnableWebCharacterSearch":      bool01(cfg.EnableWebCharacterSearch),
+		"NicoCommentsDir":               cfg.NicoCommentsDir,
+		"NicoJKLogDir":                  cfg.NicoJKLogDir,
+		"AutoFetchNicoComments":         bool01(cfg.AutoFetchNicoComments),
+		"SubtitlesDir":                  cfg.SubtitlesDir,
+		"SubtitleFontName":              cfg.SubtitleFontName,
+		"SubtitleFontSize":              strconv.Itoa(max(20, min(140, cfg.SubtitleFontSize))),
+		"SubtitleFontColor":             cfg.SubtitleFontColor,
+		"SubtitleBgOpacity":             fmt.Sprintf("%.2f", cfg.SubtitleBgOpacity),
 	}
 
 	seen := make(map[string]bool)
