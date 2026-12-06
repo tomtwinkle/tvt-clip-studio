@@ -20,10 +20,60 @@ func TestEmbeddedStaticFS(t *testing.T) {
 	}
 	idx, _ := fs.ReadFile(sub, "index.html")
 	html := string(idx)
-	for _, want := range []string{"TVT Clip Studio", "標準 GIF89a 互換モード", "/static/app.js", "/static/style.css"} {
+	for _, want := range []string{
+		"TVT Clip Studio",
+		"標準 GIF89a 互換モード",
+		"/static/app.js",
+		"/static/style.css",
+		`<meta name="theme-color"`,
+		`id="cfgSuppressLogos"`,
+		`id="btnSaveStill"`,
+		`id="btnSaveStillSub"`,
+		`id="btnSaveStillNico"`,
+		`id="btnSaveStillNicoSub"`,
+		`id="btnExportGifSub"`,
+		`id="btnExportGifNico"`,
+		`id="btnExportGifNicoSub"`,
+		`id="btnExportClipSub"`,
+		`id="btnExportClipNico"`,
+		`id="btnExportClipNicoSub"`,
+		`id="btnExportStitchSub"`,
+		`id="btnPreviewSub"`,
+		`id="btnPreviewNico"`,
+		`id="opt-sec-paths"`,
+		`id="opt-sec-still"`,
+		`id="opt-sec-export"`,
+		`id="opt-sec-subtitle"`,
+		`id="opt-sec-ai"`,
+		`id="opt-sec-capture"`,
+		`id="opt-sec-shortcuts"`,
+	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("embedded index.html missing expected substring %q", want)
 		}
+	}
+	for _, removed := range []string{
+		`id="stillBurnSub"`,
+		`id="gifBurnSub"`,
+		`id="clipBurnSub"`,
+		`id="stitchSuppressLogos"`,
+		`id="stillClipboard"`,
+		`id="burnNicoComments"`,
+	} {
+		if strings.Contains(html, removed) {
+			t.Errorf("embedded index.html still contains removed control %s", removed)
+		}
+	}
+
+	cssBytes, _ := fs.ReadFile(sub, "style.css")
+	css := string(cssBytes)
+	for _, wantCSS := range []string{"color-scheme: dark", "prefers-reduced-motion", ":focus-visible", "tabular-nums"} {
+		if !strings.Contains(css, wantCSS) {
+			t.Errorf("embedded style.css missing expected rule %q", wantCSS)
+		}
+	}
+	if strings.Contains(css, "linear-gradient") {
+		t.Errorf("embedded style.css must not use linear-gradient")
 	}
 }
 

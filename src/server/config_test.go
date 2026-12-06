@@ -43,6 +43,10 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 		"SuppressLogos=0",
 		"EnableWebCharacterSearch=0",
 		"AutoFetchNicoComments=0",
+		"AutoCaptureIntervalMs=10",
+		"AutoCaptureDuplicateThreshold=99.5",
+		"AutoCaptureSceneThreshold=0.1",
+		"CaptureDelayMs=9999",
 		"NicoCommentsDir=..\\CustomNico",
 		"NicoJKLogDir=..\\CustomJK",
 		"SubtitlesDir=..\\CustomSub",
@@ -88,20 +92,28 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	if clamped.SubtitleFontName != "Meiryo UI" || clamped.SubtitleFontSize != 140 || clamped.SubtitleFontColor != "#FFCC00" || clamped.SubtitleBgOpacity != 0 {
 		t.Errorf("subtitle clamp/parse mismatch: %+v", clamped)
 	}
+	if clamped.AutoCaptureIntervalMs != 500 || clamped.AutoCaptureDuplicateThresh != 50.0 || clamped.AutoCaptureSceneThresh != 1.0 || clamped.CaptureDelayMs != 3000 {
+		t.Errorf("capture clamp mismatch: %+v", clamped)
+	}
 	if clamped.NicoCommentsDir != filepath.Join(baseDir, "CustomNico") || clamped.SubtitlesDir != filepath.Join(baseDir, "CustomSub") {
 		t.Errorf("relative nico/subtitle dirs mismatch: %+v", clamped)
 	}
 
-	// Save round-trip preserves unknown INI sections/keys? SaveIniConfig updates [Settings] values
+	// Save round-trip updates [Settings] values including newly persisted capture thresholds & delay
 	clamped.RingBufferMB = 8192
 	clamped.LocalAIMode = "openai_api"
 	clamped.LocalAIEndpoint = "http://127.0.0.1:8080"
 	clamped.IncludeSceneInFilename = true
+	clamped.AutoCaptureIntervalMs = 1500
+	clamped.AutoCaptureDuplicateThresh = 4.25
+	clamped.AutoCaptureSceneThresh = 15.5
+	clamped.CaptureDelayMs = 250
 	if err := SaveIniConfig(baseDir, iniFile, clamped); err != nil {
 		t.Fatalf("SaveIniConfig: %v", err)
 	}
 	reloaded := LoadIniConfig(baseDir, iniFile)
-	if reloaded.RingBufferMB != 8192 || reloaded.LocalAIMode != "openai_api" || reloaded.LocalAIEndpoint != "http://127.0.0.1:8080" || !reloaded.IncludeSceneInFilename {
+	if reloaded.RingBufferMB != 8192 || reloaded.LocalAIMode != "openai_api" || reloaded.LocalAIEndpoint != "http://127.0.0.1:8080" || !reloaded.IncludeSceneInFilename ||
+		reloaded.AutoCaptureIntervalMs != 1500 || reloaded.AutoCaptureDuplicateThresh != 4.25 || reloaded.AutoCaptureSceneThresh != 15.5 || reloaded.CaptureDelayMs != 250 {
 		t.Fatalf("round-trip mismatch: %+v", reloaded)
 	}
 }

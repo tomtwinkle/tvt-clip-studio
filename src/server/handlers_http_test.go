@@ -276,6 +276,9 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 	clipDir := filepath.Join(tmp, "clip")
 	tmpDir := filepath.Join(tmp, "worktmp")
 
+	subDir := filepath.Join(tmp, "subs")
+	nicoDir := filepath.Join(tmp, "nico")
+
 	// Reject invalid folderStructure
 	recBad := doJSONRequest(t, h, http.MethodPost, "/api/settings", map[string]any{
 		"folderStructure": "invalid_structure",
@@ -286,16 +289,23 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 
 	// Valid settings with out-of-range numeric clamps
 	recOK := doJSONRequest(t, h, http.MethodPost, "/api/settings", map[string]any{
-		"stillOutputDir":           capDir,
-		"gifOutputDir":             gifDir,
-		"clipOutputDir":            clipDir,
-		"tempDir":                  tmpDir,
-		"stillCopyClipboard":       true,
-		"suppressLogos":            false,
-		"enableWebCharacterSearch": false,
-		"subtitleFontSize":         999,
-		"subtitleBgOpacity":        2.5,
-		"folderStructure":          "date_program",
+		"stillOutputDir":                capDir,
+		"gifOutputDir":                  gifDir,
+		"clipOutputDir":                 clipDir,
+		"tempDir":                       tmpDir,
+		"subtitlesDir":                  subDir,
+		"nicoCommentsDir":               nicoDir,
+		"stillCopyClipboard":            true,
+		"suppressLogos":                 false,
+		"enableWebCharacterSearch":      false,
+		"autoFetchNicoComments":         false,
+		"subtitleFontSize":              999,
+		"subtitleBgOpacity":             2.5,
+		"captureDelayMs":                9999,
+		"quickClipSeconds":              9999,
+		"autoCaptureDuplicateThreshold": 99.0,
+		"autoCaptureSceneThreshold":     0.1,
+		"folderStructure":               "date_program",
 	})
 	if recOK.Code != 200 {
 		t.Fatalf("/api/settings failed: %d %s", recOK.Code, recOK.Body.String())
@@ -308,12 +318,20 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 	if settings["subtitleBgOpacity"].(float64) != 1.0 {
 		t.Errorf("subtitleBgOpacity clamp max = %v, want 1.0", settings["subtitleBgOpacity"])
 	}
-	if settings["suppressLogos"] != false || settings["enableWebCharacterSearch"] != false || settings["stillCopyClipboard"] != true {
+	if int(settings["captureDelayMs"].(float64)) != 3000 || int(settings["quickClipSeconds"].(float64)) != 1800 {
+		t.Errorf("captureDelayMs/quickClipSeconds clamp mismatch: %+v", settings)
+	}
+	if settings["autoCaptureDuplicateThreshold"].(float64) != 50.0 || settings["autoCaptureSceneThreshold"].(float64) != 1.0 {
+		t.Errorf("auto-capture threshold clamp mismatch: %+v", settings)
+	}
+	if settings["suppressLogos"] != false || settings["enableWebCharacterSearch"] != false || settings["stillCopyClipboard"] != true || settings["autoFetchNicoComments"] != false {
 		t.Errorf("boolean settings not persisted: %+v", settings)
 	}
 
 	reloaded := LoadIniConfig(tmp, iniPath)
-	if reloaded.SubtitleFontSize != 140 || reloaded.SuppressLogos || reloaded.EnableWebCharacterSearch || !reloaded.StillCopyClipboard || reloaded.FolderStructure != "date_program" {
+	if reloaded.SubtitleFontSize != 140 || reloaded.SuppressLogos || reloaded.EnableWebCharacterSearch || !reloaded.StillCopyClipboard || reloaded.FolderStructure != "date_program" ||
+		reloaded.CaptureDelayMs != 3000 || reloaded.QuickClipSeconds != 1800 || reloaded.AutoCaptureDuplicateThresh != 50.0 || reloaded.AutoCaptureSceneThresh != 1.0 ||
+		reloaded.SubtitlesDir != filepath.Clean(subDir) || reloaded.NicoCommentsDir != filepath.Clean(nicoDir) || reloaded.AutoFetchNicoComments {
 		t.Errorf("INI reload mismatch: %+v", reloaded)
 	}
 
