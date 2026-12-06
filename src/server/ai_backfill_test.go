@@ -18,9 +18,10 @@ func TestMergeCatalogAIPatch_PreserveAndReplaceNote(t *testing.T) {
 		Tags:      "既存, 共通",
 	}
 	ai := LocalAIAnalysis{
-		Caption: "夕暮れの教室で話す二人",
-		CutType: "表情・アップ",
-		Tags:    []string{"共通", "教室", " ", "夕暮れ"},
+		Caption:    "夕暮れの教室で話す二人",
+		CutType:    "表情・アップ",
+		Characters: []string{"キャラA", "共通"},
+		Tags:       []string{"共通", "教室", " ", "夕暮れ"},
 	}
 
 	p := mergeCatalogAIPatch(rec, ai, true)
@@ -30,8 +31,8 @@ func TestMergeCatalogAIPatch_PreserveAndReplaceNote(t *testing.T) {
 	if p.SceneNote != "ユーザーメモ / 夕暮れの教室で話す二人" {
 		t.Errorf("preserve note: got %q", p.SceneNote)
 	}
-	if p.Tags != "既存, 共通, 教室, 夕暮れ" {
-		t.Errorf("tags merge/dedupe: got %q", p.Tags)
+	if p.Tags != "キャラA, 共通, 既存, 教室, 夕暮れ" {
+		t.Errorf("tags merge/dedupe with character priority: got %q", p.Tags)
 	}
 	if p.SceneCut != "表情・アップ" {
 		t.Errorf("cut type upgrade from 通常カット: got %q", p.SceneCut)

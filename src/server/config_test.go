@@ -21,6 +21,12 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	if def.RingBufferMB != 6144 || def.MaxRewindMinutes != 30 || def.DefaultDumpSeconds != 300 || def.LocalAIIdleSec != 180 {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
+	if def.StillCopyClipboard {
+		t.Errorf("StillCopyClipboard default must be false so instant capture never overwrites clipboard unexpectedly")
+	}
+	if !def.SuppressLogos || !def.EnableWebCharacterSearch || !def.AutoFetchNicoComments || def.SubtitleFontSize != 64 || def.SubtitleBgOpacity != 0.68 {
+		t.Errorf("unexpected new default settings: %+v", def)
+	}
 
 	// Below-minimum and above-maximum boundaries + invalid enum
 	rawIni := strings.Join([]string{
@@ -34,6 +40,16 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 		"FolderStructure=date_program",
 		"TempDir=..\\CustomTemp",
 		"CatalogDBPath=..\\CustomData\\cat.duckdb",
+		"SuppressLogos=0",
+		"EnableWebCharacterSearch=0",
+		"AutoFetchNicoComments=0",
+		"NicoCommentsDir=..\\CustomNico",
+		"NicoJKLogDir=..\\CustomJK",
+		"SubtitlesDir=..\\CustomSub",
+		"SubtitleFontName=Meiryo UI",
+		"SubtitleFontSize=999",
+		"SubtitleFontColor=#FFCC00",
+		"SubtitleBgOpacity=-0.5",
 	}, "\r\n")
 	if err := os.WriteFile(iniFile, []byte(rawIni), 0644); err != nil {
 		t.Fatalf("write ini: %v", err)
@@ -65,6 +81,15 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	}
 	if clamped.CatalogDBPath != filepath.Join(baseDir, "CustomData", "cat.duckdb") {
 		t.Errorf("relative CatalogDBPath: got %q", clamped.CatalogDBPath)
+	}
+	if clamped.SuppressLogos || clamped.EnableWebCharacterSearch || clamped.AutoFetchNicoComments {
+		t.Errorf("new bools should be 0/false: %+v", clamped)
+	}
+	if clamped.SubtitleFontName != "Meiryo UI" || clamped.SubtitleFontSize != 140 || clamped.SubtitleFontColor != "#FFCC00" || clamped.SubtitleBgOpacity != 0 {
+		t.Errorf("subtitle clamp/parse mismatch: %+v", clamped)
+	}
+	if clamped.NicoCommentsDir != filepath.Join(baseDir, "CustomNico") || clamped.SubtitlesDir != filepath.Join(baseDir, "CustomSub") {
+		t.Errorf("relative nico/subtitle dirs mismatch: %+v", clamped)
 	}
 
 	// Save round-trip preserves unknown INI sections/keys? SaveIniConfig updates [Settings] values

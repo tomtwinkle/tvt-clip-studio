@@ -83,7 +83,7 @@ void test_encoders_and_paths() {
     std::wstring canon = CombineAndCanonicalize(L"C:\\TestBase\\Plugins", L"..\\Temp");
     TEST_ASSERT_EQ(canon, std::wstring(L"C:\\TestBase\\Temp"));
 
-    // BuildMetaJson
+    // BuildMetaJson (default & explicit burnSubtitles)
     DumpMetadata meta;
     meta.channelName = L"サンプルCH";
     meta.eventName = L"サンプルドラマ #01 \"Test\"";
@@ -94,6 +94,12 @@ void test_encoders_and_paths() {
     TEST_ASSERT_TRUE(js.find("\"isAuto\":true") != std::string::npos);
     TEST_ASSERT_TRUE(js.find("\"autoMode\":\"scene\"") != std::string::npos);
     TEST_ASSERT_TRUE(js.find("\\\"Test\\\"") != std::string::npos);
+    TEST_ASSERT_TRUE(js.find("\"burnSubtitles\":false") != std::string::npos);
+    TEST_ASSERT_TRUE(js.find("\"explicitClipboard\":false") != std::string::npos);
+
+    std::string jsSub = BuildMetaJson(meta, false, "interval", true);
+    TEST_ASSERT_TRUE(jsSub.find("\"burnSubtitles\":true") != std::string::npos);
+    TEST_ASSERT_TRUE(jsSub.find("\"explicitClipboard\":false") != std::string::npos);
 }
 
 void test_reload_dynamic_config_clamps() {
@@ -109,6 +115,7 @@ void test_reload_dynamic_config_clamps() {
     WritePrivateProfileStringW(L"Settings", L"DefaultDumpSeconds", L"0", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"QuickClipSeconds", L"9999", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"InstantCaptureSeconds", L"0", ini.c_str());
+    WritePrivateProfileStringW(L"Settings", L"SubtitleCaptureSeconds", L"0", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"BurstCaptureSeconds", L"99", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"MaxTempFiles", L"1", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"AutoCaptureIntervalMs", L"100", ini.c_str());
@@ -119,6 +126,7 @@ void test_reload_dynamic_config_clamps() {
     TEST_ASSERT_EQ(g_cfg.defaultDumpSeconds, 5);
     TEST_ASSERT_EQ(g_cfg.quickClipSeconds, 1800);
     TEST_ASSERT_EQ(g_cfg.instantCaptureSeconds, 1);
+    TEST_ASSERT_EQ(g_cfg.subtitleCaptureSeconds, 2);
     TEST_ASSERT_EQ(g_cfg.burstCaptureSeconds, 30);
     TEST_ASSERT_EQ(g_cfg.maxTempFiles, 2);
     TEST_ASSERT_EQ(g_cfg.autoCaptureIntervalMs, 500);
@@ -127,15 +135,22 @@ void test_reload_dynamic_config_clamps() {
     // Upper bounds check
     WritePrivateProfileStringW(L"Settings", L"RingBufferMB", L"99999", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"MaxRewindMinutes", L"0", ini.c_str());
+    WritePrivateProfileStringW(L"Settings", L"SubtitleCaptureSeconds", L"99", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"MaxTempFiles", L"999", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"AutoCaptureIntervalMs", L"999999", ini.c_str());
 
     ReloadDynamicConfig();
     TEST_ASSERT_EQ(g_cfg.ringBufferMB, 8192);
     TEST_ASSERT_EQ(g_cfg.maxRewindMinutes, 1);
+    TEST_ASSERT_EQ(g_cfg.subtitleCaptureSeconds, 30);
     TEST_ASSERT_EQ(g_cfg.maxTempFiles, 100);
     TEST_ASSERT_EQ(g_cfg.autoCaptureIntervalMs, 60000);
     TEST_ASSERT_EQ(g_maxRingBytes.load(), static_cast<uint64_t>(8192ULL * 1024ULL * 1024ULL));
+
+    // In-range SubtitleCaptureSeconds preserved
+    WritePrivateProfileStringW(L"Settings", L"SubtitleCaptureSeconds", L"10", ini.c_str());
+    ReloadDynamicConfig();
+    TEST_ASSERT_EQ(g_cfg.subtitleCaptureSeconds, 10);
 
     RemoveDirRecursive(dir);
 }
@@ -277,6 +292,7 @@ void test_tvtest_abi_exports() {
     TEST_ASSERT_EQ(TVTGetPluginInfo(&info), TRUE);
     TEST_ASSERT_EQ(info.Type, static_cast<DWORD>(TVTest::PLUGIN_TYPE_NORMAL));
     TEST_ASSERT_EQ(wcscmp(info.pszPluginName, L"TVT Clip Studio"), 0);
+    TEST_ASSERT_EQ(CMD_INSTANT_CAPTURE_SUBTITLE, static_cast<UINT>(9));
 }
 
 } // namespace

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"image"
 	"image/color"
 	"image/gif"
@@ -105,6 +106,65 @@ func TestEmbedJPEGMetadata_RoundTrip(t *testing.T) {
 	extractJPEGMeta(jpgPath, &rec)
 	if rec.Channel != "サンプルCH" || rec.EventRaw != "サンプルドラマ #02" || rec.SceneCut != "風景" || rec.SceneNote != "街並み" {
 		t.Errorf("extractJPEGMeta failed: %+v", rec)
+	}
+
+	// Re-embedding JPEG metadata strips prior Exif/XMP/IPTC segments instead of duplicating them
+	m2 := BuildStillMetadata("サンプルCH", "サンプルドラマ #02", dt, 64, 36, &sc, "AI追記後の説明", []string{"キャラA"}, nil, false, "")
+	out2 := EmbedJPEGMetadata(out, m2)
+	if _, err := jpeg.Decode(bytes.NewReader(out2)); err != nil {
+		t.Fatalf("re-embedded JPEG invalid: %v", err)
+	}
+	if cnt := bytes.Count(out2, []byte("Exif\x00\x00")); cnt != 1 {
+		t.Errorf("expected exactly 1 Exif APP1 segment after re-embed, got %d", cnt)
+	}
+	if cnt := bytes.Count(out2, []byte("http://ns.adobe.com/xap/1.0/\x00")); cnt != 1 {
+		t.Errorf("expected exactly 1 XMP APP1 segment after re-embed, got %d", cnt)
+	}
+	if cnt := bytes.Count(out2, []byte("Photoshop 3.0\x00")); cnt != 1 {
+		t.Errorf("expected exactly 1 Photoshop APP13 segment after re-embed, got %d", cnt)
+	}
+	var rec2 CatalogRecord
+	extractJPEGMeta(func() string {
+		p := filepath.Join(t.TempDir(), "reembed.jpg")
+		_ = os.WriteFile(p, out2, 0644)
+		return p
+	}(), &rec2)
+	if rec2.SceneNote != "AI追記後の説明" {
+		t.Errorf("re-embedded JPEG note got %q", rec2.SceneNote)
+	}
+}
+
+func TestEmbedWebPMetadata_RoundTripAndReembed(t *testing.T) {
+	// Minimal lossless RIFF/WEBP container (16x16 VP8L payload)
+	var riff bytes.Buffer
+	riff.WriteString("RIFF")
+	riff.Write([]byte{0, 0, 0, 0})
+	riff.WriteString("WEBP")
+	riff.WriteString("VP8L")
+	vp8lPayload := []byte{0x2F, 0x0F, 0x3C, 0x00, 0x00, 0x00, 0x00, 0x00}
+	var lsz [4]byte
+	binary.LittleEndian.PutUint32(lsz[:], uint32(len(vp8lPayload)))
+	riff.Write(lsz[:])
+	riff.Write(vp8lPayload)
+	raw := riff.Bytes()
+	binary.LittleEndian.PutUint32(raw[4:8], uint32(len(raw)-8))
+
+	dt := time.Date(2026, 12, 6, 12, 0, 0, 0, time.Local)
+	sc := SceneInfo{CutType: "通常カット"}
+	m := BuildStillMetadata("サンプルCH", "サンプル番組", dt, 16, 16, &sc, "WebP説明", []string{"タグA"}, nil, false, "")
+	out := EmbedWebPMetadata(raw, m)
+	if string(out[0:4]) != "RIFF" || string(out[8:12]) != "WEBP" {
+		t.Fatalf("invalid RIFF/WEBP header")
+	}
+	if !bytes.Contains(out, []byte("VP8X")) || !bytes.Contains(out, []byte("EXIF")) || !bytes.Contains(out, []byte("XMP ")) {
+		t.Fatalf("WebP missing VP8X/EXIF/XMP chunks")
+	}
+	if !bytes.Contains(out, []byte("WebP説明")) {
+		t.Errorf("WebP missing description payload")
+	}
+	out2 := EmbedWebPMetadata(out, m)
+	if bytes.Count(out2, []byte("EXIF")) != 1 || bytes.Count(out2, []byte("XMP ")) != 1 {
+		t.Errorf("WebP re-embed duplicated EXIF/XMP chunks")
 	}
 }
 
