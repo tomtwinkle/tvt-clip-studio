@@ -66,7 +66,7 @@
 
 | メソッド | パス | 概要 |
 | --- | --- | --- |
-| `GET` | `/api/ai/status` | ローカル AI (`LocalAIMode`, `llama-server` 稼働状態、検出モデル・`mmproj` パス、キュー残数) を取得 |
+| `GET` | `/api/ai/status` | ローカル AI (`LocalAIMode`, `llama-server` 稼働状態、検出モデル・利用可否、キュー残数) を取得 |
 | `POST` | `/api/ai_analyze_frame` | 現在タイムライン上の指定時刻フレームに対してオンデマンド VLM 解析を実行 |
 | `POST` | `/api/ocr_frame` | 現在フレームの画面内文字 (OCR) を抽出 |
 

@@ -1321,8 +1321,8 @@ func (m *CatalogManager) Facets(selectedProgram string) (map[string]any, error) 
 	}, nil
 }
 
-// CrossProgramMotif summarizes a normalized motif/tag observed across multiple
-// distinct works so users can surface recurring anime tropes in Library view.
+// CrossProgramMotif summarizes a normalized tag observed across multiple
+// distinct works so users can surface recurring tags in Library view.
 type CrossProgramMotif struct {
 	Tag          string   `json:"tag"`
 	ProgramCount int      `json:"programCount"`

@@ -87,8 +87,8 @@ var visualTraitGroups = []visualTraitGroup{
 	{Key: "scar", Weight: 18, Keywords: []string{"傷跡", "傷", "眼帯", "包帯"}},
 	{Key: "ponytail", Weight: 10, Keywords: []string{"ポニーテール", "結び髪", "お団子", "三つ編み", "ツインテール", "長髪", "ロングヘア"}},
 	{Key: "short_hair", Weight: 8, Keywords: []string{"短髪", "ショートヘア", "坊主"}},
-	{Key: "male", Weight: 8, Keywords: []string{"男性", "男", "青年", "少年", "男子", "おじさん", "老人", "宦官", "武官", "文官", "皇帝", "養子", "甥", "兄", "弟", "父", "軍師", "医官"}},
-	{Key: "female", Weight: 8, Keywords: []string{"女性", "女", "少女", "女子", "妃", "侍女", "女官", "妓女", "公主", "姫", "姉", "妹", "母", "老婆", "娘"}},
+	{Key: "male", Weight: 8, Keywords: []string{"男性", "男", "青年", "少年", "男子", "おじさん", "老人", "兄", "弟", "父"}},
+	{Key: "female", Weight: 8, Keywords: []string{"女性", "女", "少女", "女子", "姫", "姉", "妹", "母", "老婆", "娘"}},
 	{Key: "petite", Weight: 8, Keywords: []string{"小柄", "背が低い", "低身長", "幼い", "童顔"}},
 	{Key: "tall", Weight: 8, Keywords: []string{"長身", "背が高い", "大柄", "偉丈夫"}},
 	{Key: "red_outfit", Weight: 6, Keywords: []string{"赤い服", "赤色", "紅", "赤の衣装"}},
@@ -611,7 +611,7 @@ func extractCastCandidatesFromWikiText(extract string) []CastCandidate {
 			name = strings.TrimSpace(name[:idxVoice])
 		}
 		if idxSlash := strings.Index(name, " / "); idxSlash > 0 {
-			// Keep primary name before slash (e.g. "皇帝 / 僥陽")
+			// Keep primary name before slash (e.g. "役職 / 本名")
 			name = strings.TrimSpace(name[:idxSlash])
 		}
 		name = strings.TrimLeft(name, "・●■*- ")

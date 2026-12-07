@@ -801,10 +801,13 @@
     syncAudioControls();
 
     const p = st.probe;
+    const resText = (p.srcWidth === p.displayWidth && p.srcHeight === p.displayHeight)
+      ? `${p.displayWidth}×${p.displayHeight}`
+      : `${p.srcWidth}×${p.srcHeight}→${p.displayWidth}×${p.displayHeight}`;
     el("mediaMeta").textContent =
       `${state.channelName}${state.eventName ? " — " + state.eventName : ""} | ` +
-      `${p.srcWidth}×${p.srcHeight}→${p.displayWidth}×${p.displayHeight} | ${p.fps}fps | ${p.duration.toFixed(2)}s` +
-      (p.hasSubtitles ? " | ARIB字幕あり" : "");
+      `${resText} | ${p.fps}fps | ${p.duration.toFixed(2)}s` +
+      (p.hasSubtitles ? " | 字幕あり" : "");
 
     if (snapshots) renderSnapshots(snapshots);
     updateRangeUI();
@@ -858,8 +861,9 @@
     el("resultStats").textContent = stat;
     const rPath = el("resultPath");
     if (res.path) {
-      rPath.textContent = res.path;
-      rPath.title = res.path;
+      const baseName = res.filename || String(res.path).split(/[\\/]/).pop();
+      rPath.textContent = baseName;
+      rPath.title = "";
       rPath.style.display = "block";
     } else {
       rPath.style.display = "none";
@@ -1904,27 +1908,27 @@
       const res = await fetch("/api/ai/status");
       const d = await res.json();
       if (!res.ok || !d.ok) {
-        stEl.textContent = "ローカルAI状態を取得できませんでした";
+        stEl.textContent = "取得エラー";
         return;
       }
       if (d.mode === "off") {
-        stEl.textContent = "ローカルAIは無効です (統計・規則タグのみ埋め込み)";
+        stEl.textContent = "無効";
         return;
       }
       if (d.mode === "openai_api") {
         const ep = d.endpoint || "(未設定)";
         stEl.textContent = d.available
-          ? `外部 OpenAI互換 API: 接続設定済 (${ep} / モデル: ${d.model || "auto"})`
-          : "外部 OpenAI互換 API: エンドポイントURLを入力してください";
+          ? `${ep} (${d.model || "auto"})`
+          : "エンドポイント未設定";
         return;
       }
-      const stateLabel = d.running ? "GPU起動中 (推論スタンバイ)" : (d.available ? "待機中 (VRAM 0MB・保存/分析時に自動起動)" : "モデルまたは llama-server.exe 未配置");
+      const stateLabel = d.running ? "起動中" : (d.available ? "待機中" : "未配置");
       const mod = d.model || "未検出";
-      const qStr = d.queueLen > 0 ? ` / 解析キュー ${d.queueLen}件` : "";
+      const qStr = d.queueLen > 0 ? ` · キュー ${d.queueLen}件` : "";
       const pendStr = typeof d.pendingCount === "number"
-        ? ` / ライブラリ未解析 ${d.pendingCount}件${d.backfillActive ? " (自動補完中)" : ""}`
+        ? ` · 未解析 ${d.pendingCount}件${d.backfillActive ? " (補完中)" : ""}`
         : "";
-      stEl.textContent = `ローカルAI状態: ${stateLabel} | モデル: ${mod} | VRAM自動解放: ${d.idleSec || 180}秒${qStr}${pendStr}`;
+      stEl.textContent = `${stateLabel} | ${mod}${qStr}${pendStr}`;
     } catch (_) {
       stEl.textContent = "ローカルAI状態の確認に失敗しました";
     }
@@ -2029,9 +2033,13 @@
         if (targetElId === "savePathPreview") {
           state.lastPreviewDir = d.dir || (state.settings ? state.settings[info.key] : "");
         }
-        const prefix = d.isSample ? "例 (サンプル): " : "保存先例: ";
-        outEl.textContent = `${prefix}${d.fullPath}`;
-        outEl.title = d.fullPath;
+        let displayPath = d.fullPath || "";
+        if (targetElId === "savePathPreview" && displayPath) {
+          const parts = String(displayPath).split(/[\\/]+/).filter(Boolean);
+          if (parts.length > 3) displayPath = "...\\" + parts.slice(-3).join("\\");
+        }
+        outEl.textContent = displayPath;
+        outEl.title = displayPath;
       }
     } catch (_) {}
   }
@@ -2080,14 +2088,13 @@
       const res = await fetch("/api/catalog/status");
       const d = await res.json();
       if (!res.ok || !d.ok) {
-        stEl.textContent = "DuckDB カタログ状態を取得できませんでした: " + (d.error || "");
+        stEl.textContent = "取得エラー: " + (d.error || "");
         return;
       }
       const mb = d.dbSizeBytes ? (d.dbSizeBytes / (1024 * 1024)).toFixed(2) : "0.00";
-      const bt = d.byType || {};
-      stEl.textContent = `登録合計 ${d.total || 0}件 (静止画 ${bt.still || 0} / パノラマ ${bt.panorama || 0} / GIF ${bt.gif || 0} / 動画 ${bt.video || 0}) · DBサイズ ${mb} MB${d.scanning ? " · スキャン中..." : ""}`;
+      stEl.textContent = `登録 ${d.total || 0}件 (${mb} MB)${d.scanning ? " · スキャン中" : ""}`;
     } catch (_) {
-      stEl.textContent = "DuckDB カタログ状態の確認に失敗しました";
+      stEl.textContent = "状態確認エラー";
     }
   }
 
@@ -3043,7 +3050,7 @@
     if (el("catDetailMeta")) {
       const sz = formatBytes(it.fileSize || 0);
       const dur = it.durationSec > 0 ? ` / ${Number(it.durationSec).toFixed(2)}s` : "";
-      el("catDetailMeta").textContent = `${it.capturedAt || ""} | ${it.width || 0}×${it.height || 0}${dur} | ${sz}\n${it.filePath || ""}`;
+      el("catDetailMeta").textContent = `${it.capturedAt || ""} | ${it.width || 0}×${it.height || 0}${dur} | ${sz}`;
     }
     fillCatalogEditFields(it, true);
 
@@ -3116,7 +3123,7 @@
       catState.items = append ? catState.items.concat(batch) : batch;
       catState.offset = catState.items.length;
       if (el("catStatusBadge")) {
-        el("catStatusBadge").textContent = `${catState.total}件中 ${catState.items.length}件表示 (DuckDB ${d.elapsedMs ?? 0}ms)`;
+        el("catStatusBadge").textContent = `${catState.total}件中 ${catState.items.length}件表示 (${d.elapsedMs ?? 0}ms)`;
       }
       renderCatalogGrid();
     } catch (e) {
@@ -3139,7 +3146,7 @@
       const res = await fetch("/api/catalog/scan", { method: "POST" });
       const d = await res.json();
       if (!res.ok || !d.ok) throw new Error(d.error || "スキャン開始に失敗しました");
-      showToast("保存フォルダのDuckDBインデックス更新を開始しました");
+      showToast("保存フォルダの再スキャンを開始しました");
     } catch (e) {
       showToast("エラー: " + e.message);
     } finally {
@@ -3247,7 +3254,7 @@
       renderCatalogGrid();
       openCatalogDetail(d.item);
       loadCatalogFacets(el("catProgram")?.value || "");
-      showToast("DuckDB メタデータを更新しました");
+      showToast("メタデータを更新しました");
     } catch (e) {
       showToast("エラー: " + e.message);
     } finally {
@@ -3640,7 +3647,7 @@
           if (msg.error) {
             showToast("カタログスキャンエラー: " + msg.error);
           } else {
-            showToast(`DuckDB スキャン完了: ${msg.count}件 (${msg.elapsedSec}s)`);
+            showToast(`スキャン完了: ${msg.count}件 (${msg.elapsedSec}s)`);
           }
           if (state.activeView === "catalog") {
             loadCatalogFacets(el("catProgram")?.value || "");

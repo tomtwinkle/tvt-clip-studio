@@ -190,25 +190,25 @@ func TestBuildDialogueSpans(t *testing.T) {
 
 func TestBuildCrossProgramMotifs(t *testing.T) {
 	rows := []map[string]any{
-		{"program": "サンプル作品A", "tags": "通常カット, バラフレーム, バラのフレーム, 大根桂剥きフォルダ, 単独モチーフ"},
-		{"program": "サンプル作品Ａ", "tags": "薔薇フレーム, 2026-12-06"},
-		{"program": "別アニメB", "tags": "薔薇フレーム, 提供右目"},
-		{"program": "別アニメC", "tags": "提供の目, 提供右目, 大根のかつらむき"},
+		{"program": "サンプル作品A", "tags": "通常カット, 画面分割, 分割画面, シネスコ, 単独タグ"},
+		{"program": "サンプル作品Ａ", "tags": "分割画面, 2026-12-06"},
+		{"program": "別番組B", "tags": "分割画面, メガネ"},
+		{"program": "別番組C", "tags": "l字, 眼鏡, 黒帯"},
 	}
 	motifs := BuildCrossProgramMotifs(rows, 2, 20)
 	// Expected:
-	// - 薔薇フレーム: 2 programs (サンプル作品A/Ａ merged via CanonicalProgramKey, 別アニメB), 3 items
-	// - 大根桂剥き: 2 programs (サンプル作品A, 別アニメC), 2 items
-	// - 通常カット / 2026-12-06 excluded; 単独モチーフ / 提供右目 only 1 or 2? Wait: 提供右目 appears in 別アニメB & 別アニメC -> 2 programs, 2 items!
-	// - 提供目 only appears in 別アニメC (1 program) -> excluded!
+	// - 分割画面: 2 programs (サンプル作品A/Ａ merged via CanonicalProgramKey, 別番組B), 3 items
+	// - 黒帯: 2 programs (サンプル作品A, 別番組C), 2 items
+	// - 眼鏡: 2 programs (別番組B, 別番組C), 2 items
+	// - 通常カット / 2026-12-06 excluded; 単独タグ / L字画面 appear in 1 program -> excluded.
 	if len(motifs) != 3 {
 		t.Fatalf("got %d motifs, want 3: %+v", len(motifs), motifs)
 	}
-	if motifs[0].Tag != "薔薇フレーム" || motifs[0].ProgramCount != 2 || motifs[0].ItemCount != 3 {
+	if motifs[0].Tag != "分割画面" || motifs[0].ProgramCount != 2 || motifs[0].ItemCount != 3 {
 		t.Errorf("unexpected top motif[0]: %+v", motifs[0])
 	}
 	for _, m := range motifs {
-		if m.Tag == "単独モチーフ" || m.Tag == "通常カット" || m.Tag == "提供目" {
+		if m.Tag == "単独タグ" || m.Tag == "通常カット" || m.Tag == "L字画面" {
 			t.Errorf("unexpected excluded/single motif in result: %+v", m)
 		}
 	}

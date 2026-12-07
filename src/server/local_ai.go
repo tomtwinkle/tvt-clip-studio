@@ -426,10 +426,7 @@ func (m *LocalAIManager) Status() map[string]any {
 		"available":           available,
 		"running":             running,
 		"endpoint":            endpoint,
-		"llamaExe":            exe,
 		"model":               filepath.Base(modPath),
-		"modelPath":           modPath,
-		"mmprojPath":          mmPath,
 		"modelExists":         modPath != "" && mmPath != "",
 		"autoLocalAIMetadata": cfg.AutoLocalAIMetadata,
 		"idleSec":             cfg.LocalAIIdleSec,
@@ -493,7 +490,7 @@ func (m *LocalAIManager) ensureBackend() (endpoint string, modelName string, err
 	modPath, mmPath := resolveVLMModels(m.baseDir, cfg.LocalAIModel)
 	if modPath == "" || mmPath == "" {
 		m.mu.Unlock()
-		return "", "", fmt.Errorf("VLMモデルまたはmmprojが %s に見つかりません", filepath.Join(m.baseDir, "Tools", "models", "vlm"))
+		return "", "", errors.New(`VLMモデルまたはmmprojが見つかりません (Tools\models\vlm)`)
 	}
 	port, pErr := pickFreeLoopbackPort()
 	if pErr != nil {
@@ -681,7 +678,6 @@ func parseAIAnalysisJSON(raw string) LocalAIAnalysis {
 		Caption    string   `json:"caption"`
 		CutType    string   `json:"cutType"`
 		Tags       []string `json:"tags"`
-		Motifs     []string `json:"motifs"`
 		Characters []string `json:"characters"`
 		OCR        string   `json:"ocr"`
 	}
@@ -690,10 +686,7 @@ func parseAIAnalysisJSON(raw string) LocalAIAnalysis {
 		out.CutType = strings.TrimSpace(parsed.CutType)
 		out.OCR = strings.TrimSpace(parsed.OCR)
 		out.Characters = cleanCharacterNames(parsed.Characters)
-		rawMotifs := append([]string{}, parsed.Motifs...)
-		rawMotifs = append(rawMotifs, deriveAnimeMotifTags(out.Caption, out.OCR, "")...)
-		normOther := cleanAITags(append(rawMotifs, parsed.Tags...))
-		out.Tags = mergeUniqueTagsCI(out.Characters, normOther, 18)
+		out.Tags = mergeUniqueTagsCI(out.Characters, cleanAITags(parsed.Tags), 18)
 		return out
 	}
 	// Fallback if model returned plain text
@@ -823,12 +816,6 @@ func (m *LocalAIManager) AnalyzeImageWithDialogue(img image.Image, channel, even
 	m.mu.Unlock()
 
 	res := parseAIAnalysisJSON(content)
-	if strings.TrimSpace(dialogue) != "" {
-		if dlgMotifs := deriveAnimeMotifTags(res.Caption, res.OCR, dialogue); len(dlgMotifs) > 0 {
-			rest := cleanAITags(append(dlgMotifs, res.Tags...))
-			res.Tags = mergeUniqueTagsCI(res.Characters, rest, 18)
-		}
-	}
 	// Stage 2: Dedicated visual character verification against full ranked cast list
 	if useWebCast && len(castCtx.Candidates) > 0 && res.CutType != "背景・風景" && res.CutType != "タイトル・ロゴ" {
 		ranked := RankCastCandidatesForScene(castCtx, res.Caption, res.OCR, dialogue, 20)

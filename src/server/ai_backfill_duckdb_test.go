@@ -100,10 +100,10 @@ func TestCatalogFacets_CrossProgramMotifs_AndFileStatUpdate(t *testing.T) {
 	fp2 := filepath.Join(base, "w2.png")
 	if !m.EnqueueUpsert(CatalogRecord{
 		FilePath: fp1, MediaType: "still", CapturedAt: "2026-12-01 21:00:00",
-		Program: "作品ワン", Tags: "通常カット, 大根のかつらむきフォルダ, 薔薇フレーム", FileSize: 100,
+		Program: "作品ワン", Tags: "通常カット, 画面分割, 黒帯", FileSize: 100,
 	}) || !m.EnqueueUpsert(CatalogRecord{
 		FilePath: fp2, MediaType: "still", CapturedAt: "2026-12-02 21:00:00",
-		Program: "作品ツー", Tags: "大根桂剥き, 固有タグ単発", FileSize: 200,
+		Program: "作品ツー", Tags: "分割画面, 固有タグ単発", FileSize: 200,
 	}) {
 		t.Fatal("enqueue failed")
 	}
@@ -123,7 +123,7 @@ func TestCatalogFacets_CrossProgramMotifs_AndFileStatUpdate(t *testing.T) {
 		t.Fatal("timed out waiting for facets")
 	}
 	motifs, _ := fac["crossProgramMotifs"].([]CrossProgramMotif)
-	if len(motifs) != 1 || motifs[0].Tag != "大根桂剥き" || motifs[0].ProgramCount != 2 || motifs[0].ItemCount != 2 {
+	if len(motifs) != 1 || motifs[0].Tag != "分割画面" || motifs[0].ProgramCount != 2 || motifs[0].ItemCount != 2 {
 		t.Fatalf("unexpected crossProgramMotifs: %+v", motifs)
 	}
 

@@ -243,7 +243,7 @@ func TestSaveAndLoadARIBSubtitles(t *testing.T) {
 	mediaPath := filepath.Join(tmpDir, "sample_ep01.ts")
 	cues := []SubtitleCue{
 		{Start: 1.25, End: 4.5, Text: "これはテスト字幕です"},
-		{Start: 10.0, End: 13.2, Text: "スイスで起きた大規模土石流"},
+		{Start: 10.0, End: 13.2, Text: "次のニュースをお伝えします"},
 	}
 	srtPath, jsonPath, err := SaveARIBSubtitlesForMedia(cfg, mediaPath, "テレビ朝日", "テスト番組", cues)
 	if err != nil || srtPath == "" || jsonPath == "" {
@@ -253,7 +253,7 @@ func TestSaveAndLoadARIBSubtitles(t *testing.T) {
 		t.Fatalf("saved SRT invalid: err=%v", rErr)
 	}
 	_, loaded := LoadSavedARIBSubtitles(cfg, mediaPath)
-	if len(loaded) != 2 || loaded[1].Text != "スイスで起きた大規模土石流" {
+	if len(loaded) != 2 || loaded[1].Text != "次のニュースをお伝えします" {
 		t.Fatalf("LoadSavedARIBSubtitles mismatch: %+v", loaded)
 	}
 }
@@ -266,7 +266,7 @@ PlayResY: 1080
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:08.00,0:00:14.00,Default,,0,0,0,,遠くの世界の話だと\Nずっと思い込んでいた〉
+Dialogue: 0,0:00:08.00,0:00:14.00,Default,,0,0,0,,表示ウィンドウ確認用の\Nテスト字幕です
 Dialogue: 0,0:00:30.00,0:00:34.00,Default,,0,0,0,,別のセリフ`
 
 	// Range mode (video/GIF)
@@ -288,8 +288,8 @@ Dialogue: 0,0:00:12.10,0:00:15.00,Default,,0,0,0,,次の画面の字幕`
 		t.Fatalf("still mode must only emit current screen subtitle, got:\n%s", stillShifted)
 	}
 
-	fb := GenerateARIBFallbackASS([]SubtitleCue{{Start: 8.0, End: 14.0, Text: "遠くの世界の話だと / ずっと思い込んでいた〉"}}, 1920, 1080, 11.5, 11.5)
-	if !strings.Contains(fb, "Dialogue: 0,0:00:00.00,0:00:02.00,ARIB") || !strings.Contains(fb, "遠くの世界の話だと") {
+	fb := GenerateARIBFallbackASS([]SubtitleCue{{Start: 8.0, End: 14.0, Text: "表示ウィンドウ確認用の / テスト字幕です"}}, 1920, 1080, 11.5, 11.5)
+	if !strings.Contains(fb, "Dialogue: 0,0:00:00.00,0:00:02.00,ARIB") || !strings.Contains(fb, "表示ウィンドウ確認用の") {
 		t.Fatalf("unexpected fallback ARIB ASS:\n%s", fb)
 	}
 	esc := EscapeFFmpegFilterPath(`C:\Temp\TVT\arib.ass`)
@@ -310,8 +310,8 @@ Style: Default,MS Gothic,36,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(420,310)\c&H00FF00&}体調 大丈夫？
-Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\c&H00FFFF&}体調 大丈夫ですか？`
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(420,310)\c&H00FF00&}こんにちは
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\c&H00FFFF&}おはようございます`
 
 	cfg := defaultConfig("")
 	cfg.SubtitleFontName = "Meiryo"
@@ -320,7 +320,7 @@ Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\c&H00FFFF&}体調 大丈夫�
 	if !strings.Contains(styled, "Style: Default,Meiryo,") {
 		t.Fatalf("expected Meiryo font in styled ASS:\n%s", styled)
 	}
-	if !strings.Contains(styled, `{\pos(420,310)\c&H00FF00&}体調 大丈夫？`) || !strings.Contains(styled, `{\c&H00FFFF&}体調 大丈夫ですか？`) {
+	if !strings.Contains(styled, `{\pos(420,310)\c&H00FF00&}こんにちは`) || !strings.Contains(styled, `{\c&H00FFFF&}おはようございます`) {
 		t.Fatalf("ARIB per-speaker colors must be preserved verbatim:\n%s", styled)
 	}
 	cues := ExtractARIBCuesWithColors(nativeASS)
@@ -342,9 +342,9 @@ func TestWebCastExtractionAndAICharacterTagMerge(t *testing.T) {
 
 == 登場人物 ==
 キャラA（声 - 声優A）
-銀髪のツインテールの魔法使い。
+短髪の青髪の学生。
 キャラB（声 - 声優B）
-長い紫色の髪を持つ少女。
+茶髪の少女。
 
 == スタッフ ==
 監督：テスト`
@@ -358,7 +358,7 @@ func TestWebCastExtractionAndAICharacterTagMerge(t *testing.T) {
 		t.Fatalf("hint missing expected character names: %s", hint)
 	}
 
-	rawAI := `{"caption":"銀髪の魔法使いが杖を構えている","cutType":"表情・アップ","characters":["キャラA"],"tags":["魔法使い","銀髪"],"ocr":""}`
+	rawAI := `{"caption":"青髪の学生が本を持っている","cutType":"表情・アップ","characters":["キャラA"],"tags":["学生","青髪"],"ocr":""}`
 	parsed := parseAIAnalysisJSON(rawAI)
 	if len(parsed.Characters) != 1 || parsed.Characters[0] != "キャラA" {
 		t.Fatalf("expected character キャラA, got %+v", parsed.Characters)
@@ -382,19 +382,19 @@ func TestExtractCastCandidatesWithSubsectionsAndRanking(t *testing.T) {
 == 登場人物 ==
 === 主要人物 ===
 主人公甲（しゅじんこうこう） 声 - 声優A
-本作の主人公。そばかすのある小柄な少女で緑髪。
+本作の主人公。茶髪で短髪の学生。
 登場人物乙（とうじょうじんぶつおつ） 声 - 声優B
-都市を管理する美形の青年。紫紺の黒髪の長身男性。
+クラス委員の青年。青髪で長身の男性。
 
-=== 上級職 ===
+=== 教職員 ===
 人物丙（じんぶつへい） 声 - 声優C
-赤い髪と翡翠の目を持つ上級職。
+赤髪の教師。
 
-=== 一族 ===
+=== 研究部 ===
 人物丁（じんぶつてい） 声 - 声優D
-モノクルを着けた参謀の男性。
+銀髪の研究者の男性。
 人物戊（じんぶつぼ） 声 - 声優E
-人物丁の養子で主人公甲の従兄。丸眼鏡をかけた小柄な黒髪の青年で、算盤と数字を愛する文官。
+丸眼鏡をかけた黒髪の青年で、図書委員を担当。
 
 == 用語 ==
 舞台の説明。
@@ -413,8 +413,8 @@ func TestExtractCastCandidatesWithSubsectionsAndRanking(t *testing.T) {
 	ctx := ProgramCastContext{Program: "サンプル作品B", Candidates: cands}
 	ranked := RankCastCandidatesForScene(
 		ctx,
-		"眼鏡をかけた黒髪の男性キャラクターが微笑み、背景には赤い柱と女性キャラクターが見える。",
-		"う〜ん。",
+		"眼鏡をかけた黒髪の男性が微笑んでいる。",
+		"",
 		"",
 		3,
 	)
