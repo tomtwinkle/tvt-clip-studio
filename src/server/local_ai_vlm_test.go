@@ -153,13 +153,15 @@ func TestDetectStationLogoWithVLM_MockFiltering(t *testing.T) {
 	img := makeSolidTestImage(1280, 720)
 
 	// Expect only compact high-confidence top watermark to survive filters:
-	// - valid logo: y:100..250 (15..38px on 144px strip), x:880..950 (~90px wide on 1280w) -> ACCEPTED
+	// - valid logo: y:100..250 (14..36px on 144px strip), x:880..950 (~90px wide on 1280w) -> ACCEPTED
 	// - low confidence (0.40) -> filtered
 	// - oversized width (box x:100..600 -> 640px > 13% of 1280) -> filtered
+	// - center region inside top strip (box x:480..560) -> filtered by corner ROI guard
 	contentJSON = `{"logos":[
 		{"label":"CH","box_2d":[100,880,250,950],"confidence":0.92},
 		{"label":"LOW","box_2d":[100,40,250,110],"confidence":0.40},
-		{"label":"WIDE","box_2d":[100,100,250,600],"confidence":0.95}
+		{"label":"WIDE","box_2d":[100,100,250,600],"confidence":0.95},
+		{"label":"CENTER","box_2d":[800,480,900,560],"confidence":0.95}
 	]}`
 	regs, err := mgr.DetectStationLogoWithVLM(img, "サンプルCH")
 	if err != nil {

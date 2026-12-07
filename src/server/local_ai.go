@@ -1159,8 +1159,11 @@ func (m *LocalAIManager) DetectStationLogoWithVLM(img image.Image, channel strin
 		x1 = max(x0+1, min(fullW-2, x1))
 		y1 = max(y0+1, min(stripH-2, y1))
 		rw, rh := x1-x0, y1-y0
-		// Sanity bounds: station watermark must be compact (not a wide title banner!)
+		// Sanity bounds: station watermark must be compact and inside upper corner ROI (never center/title banner!)
 		if rw < 10 || rh < 8 || rw > int(float64(fullW)*0.13) || rh > int(float64(fullH)*0.09) {
+			continue
+		}
+		if !isRectInStationLogoROI(image.Rect(x0, y0, x1, y1), fullW, fullH) {
 			continue
 		}
 		out = append(out, LogoRegion{

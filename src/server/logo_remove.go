@@ -2,15 +2,19 @@ package main
 
 import (
 	"bytes"
+	"compress/zlib"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
 	_ "image/png"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -22,13 +26,21 @@ type LogoRegion struct {
 	W          int     `json:"w"`
 	H          int     `json:"h"`
 	Confidence float64 `json:"confidence"`
-	Source     string  `json:"source"` // "temporal", "vlm", "profile"
+	Source     string  `json:"source"` // "temporal", "profile"
+	MaskB64    string  `json:"maskB64,omitempty"`
+	GradB64    string  `json:"gradB64,omitempty"`
+
+	alpha []float32
+	gradX []int8
+	gradY []int8
 }
 
 // LogoMask holds a pixel-accurate semi-transparent station watermark mask within Bounds.
 type LogoMask struct {
 	Bounds   image.Rectangle
 	Alpha    []float32 // 0.0 (background) .. 1.0 (logo pixel), len = W*H
+	GradX    []int8    // signed median dI/dx template, len = W*H
+	GradY    []int8    // signed median dI/dy template, len = W*H
 	LogoR    []float32
 	LogoG    []float32
 	LogoB    []float32
@@ -46,11 +58,203 @@ type LogoProfileEntry struct {
 var (
 	logoProfileMu sync.RWMutex
 	logoProfiles  = make(map[string]LogoProfileEntry)
+
+	logoLearnMu       sync.Mutex
+	logoLearnInflight = make(map[string]bool)
 )
 
+func encodeZlibBase64(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	var buf bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&buf, zlib.BestCompression)
+	if err != nil {
+		return ""
+	}
+	_, _ = zw.Write(data)
+	_ = zw.Close()
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func decodeZlibBase64(b64 string, expectedLen int) []byte {
+	if b64 == "" || expectedLen <= 0 {
+		return nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	defer zr.Close()
+	dec, err := io.ReadAll(io.LimitReader(zr, int64(expectedLen)+1))
+	if err != nil || len(dec) != expectedLen {
+		return nil
+	}
+	return dec
+}
+
+func hydrateLogoRegion(rg *LogoRegion) {
+	if rg == nil || rg.W <= 0 || rg.H <= 0 || rg.W*rg.H > 512*512 {
+		return
+	}
+	n := rg.W * rg.H
+	if rg.MaskB64 != "" && len(rg.alpha) != n {
+		if b := decodeZlibBase64(rg.MaskB64, n); len(b) == n {
+			alpha := make([]float32, n)
+			for i, v := range b {
+				alpha[i] = float32(v) / 255.0
+			}
+			rg.alpha = alpha
+		}
+	}
+	if rg.GradB64 != "" && len(rg.gradX) != n {
+		if b := decodeZlibBase64(rg.GradB64, n*2); len(b) == n*2 {
+			gx := make([]int8, n)
+			gy := make([]int8, n)
+			for i := 0; i < n; i++ {
+				gx[i] = int8(b[2*i])
+				gy[i] = int8(b[2*i+1])
+			}
+			rg.gradX = gx
+			rg.gradY = gy
+		}
+	}
+}
+
+// LogoMaskToRegion converts an in-memory temporal LogoMask into a persistable LogoRegion.
+func LogoMaskToRegion(m LogoMask) LogoRegion {
+	w, h := m.Bounds.Dx(), m.Bounds.Dy()
+	rg := LogoRegion{
+		X:          m.Bounds.Min.X,
+		Y:          m.Bounds.Min.Y,
+		W:          w,
+		H:          h,
+		Confidence: 0.9,
+		Source:     "temporal",
+	}
+	if w <= 0 || h <= 0 {
+		return rg
+	}
+	n := w * h
+	if len(m.Alpha) == n {
+		ab := make([]byte, n)
+		for i, a := range m.Alpha {
+			v := int(math.Round(float64(a) * 255.0))
+			if v < 0 {
+				v = 0
+			} else if v > 255 {
+				v = 255
+			}
+			ab[i] = byte(v)
+		}
+		rg.MaskB64 = encodeZlibBase64(ab)
+		rg.alpha = append([]float32(nil), m.Alpha...)
+	}
+	if len(m.GradX) == n && len(m.GradY) == n {
+		gb := make([]byte, n*2)
+		for i := 0; i < n; i++ {
+			gb[2*i] = byte(m.GradX[i])
+			gb[2*i+1] = byte(m.GradY[i])
+		}
+		rg.GradB64 = encodeZlibBase64(gb)
+		rg.gradX = append([]int8(nil), m.GradX...)
+		rg.gradY = append([]int8(nil), m.GradY...)
+	}
+	return rg
+}
+
+// normalizeLogoChannelKey canonicalizes broadcast channel names by folding fullwidth ASCII
+// and normalizing whitespace without altering Japanese characters like katakana long vowels.
+func normalizeLogoChannelKey(channel string) string {
+	var b strings.Builder
+	b.Grow(len(channel))
+	prevSpace := false
+	for _, r := range strings.TrimSpace(channel) {
+		switch {
+		case r >= 0xFF01 && r <= 0xFF5E:
+			r -= 0xFEE0
+		case r == 0x3000 || r == '\t' || r == '\r' || r == '\n':
+			r = ' '
+		}
+		if r == ' ' {
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		prevSpace = false
+		b.WriteRune(r)
+	}
+	return strings.ToLower(strings.TrimSpace(b.String()))
+}
+
 func logoProfileKey(channel string, w, h int) string {
-	ch := strings.ToLower(strings.TrimSpace(channel))
-	return fmt.Sprintf("%s|%dx%d", ch, w, h)
+	return fmt.Sprintf("%s|%dx%d", normalizeLogoChannelKey(channel), w, h)
+}
+
+func TryBeginLogoProfileLearn(channel string, w, h int) (func(), bool) {
+	ch := normalizeLogoChannelKey(channel)
+	if ch == "" || w <= 0 || h <= 0 {
+		return nil, false
+	}
+	key := fmt.Sprintf("%s|%dx%d", ch, w, h)
+	logoLearnMu.Lock()
+	if logoLearnInflight[key] {
+		logoLearnMu.Unlock()
+		return nil, false
+	}
+	logoLearnInflight[key] = true
+	logoLearnMu.Unlock()
+	return func() {
+		logoLearnMu.Lock()
+		delete(logoLearnInflight, key)
+		logoLearnMu.Unlock()
+	}, true
+}
+
+func isRectInStationLogoROI(r image.Rectangle, w, h int) bool {
+	if r.Empty() || w < 320 || h < 180 {
+		return false
+	}
+	for _, roi := range broadcastStationLogoROIs(w, h) {
+		bound := image.Rect(max(0, roi.x0-4), max(0, roi.y0-4), min(w, roi.x1+4), min(h, roi.y1+4))
+		if r.In(bound) {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidStationLogoRegion(rg LogoRegion, w, h int) bool {
+	if w < 320 || h < 180 {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(rg.Source), "vlm") {
+		return false
+	}
+	maxW := int(math.Round(float64(w) * 0.145))
+	maxH := int(math.Round(float64(h) * 0.095))
+	if rg.W < 10 || rg.H < 8 || rg.W > maxW || rg.H > maxH {
+		return false
+	}
+	return isRectInStationLogoROI(image.Rect(rg.X, rg.Y, rg.X+rg.W, rg.Y+rg.H), w, h)
+}
+
+func filterValidLogoRegions(regions []LogoRegion, w, h int) []LogoRegion {
+	var valid []LogoRegion
+	for _, rg := range regions {
+		if !isValidStationLogoRegion(rg, w, h) {
+			continue
+		}
+		hydrateLogoRegion(&rg)
+		valid = append(valid, rg)
+	}
+	return valid
 }
 
 func LoadLogoProfiles(baseDir string) {
@@ -63,18 +267,41 @@ func LoadLogoProfiles(baseDir string) {
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return
 	}
+	var cleaned []LogoProfileEntry
+	pruned := 0
+
 	logoProfileMu.Lock()
 	for _, ent := range list {
-		if ent.Channel != "" && ent.Width > 0 && ent.Height > 0 {
-			logoProfiles[logoProfileKey(ent.Channel, ent.Width, ent.Height)] = ent
+		if normalizeLogoChannelKey(ent.Channel) == "" || ent.Width <= 0 || ent.Height <= 0 {
+			pruned += len(ent.Regions)
+			continue
 		}
+		validRegs := filterValidLogoRegions(ent.Regions, ent.Width, ent.Height)
+		pruned += len(ent.Regions) - len(validRegs)
+		if len(validRegs) == 0 {
+			continue
+		}
+		ent.Regions = validRegs
+		logoProfiles[logoProfileKey(ent.Channel, ent.Width, ent.Height)] = ent
+		cleaned = append(cleaned, ent)
 	}
 	logoProfileMu.Unlock()
+
+	if pruned > 0 {
+		logMsg("[logo] Pruned %d invalid/unverified logo profile region(s)", pruned)
+		if b, mErr := json.MarshalIndent(cleaned, "", "  "); mErr == nil {
+			_ = atomicWriteFile(p, b, 0644)
+		}
+	}
 }
 
 func SaveLogoProfile(baseDir, channel string, w, h int, regions []LogoRegion) {
 	ch := strings.TrimSpace(channel)
-	if ch == "" || w <= 0 || h <= 0 {
+	if normalizeLogoChannelKey(ch) == "" || w <= 0 || h <= 0 {
+		return
+	}
+	validRegs := filterValidLogoRegions(regions, w, h)
+	if len(validRegs) == 0 {
 		return
 	}
 	key := logoProfileKey(ch, w, h)
@@ -83,7 +310,7 @@ func SaveLogoProfile(baseDir, channel string, w, h int, regions []LogoRegion) {
 		Channel: ch,
 		Width:   w,
 		Height:  h,
-		Regions: regions,
+		Regions: validRegs,
 	}
 	list := make([]LogoProfileEntry, 0, len(logoProfiles))
 	for _, v := range logoProfiles {
@@ -92,13 +319,14 @@ func SaveLogoProfile(baseDir, channel string, w, h int, regions []LogoRegion) {
 	logoProfileMu.Unlock()
 
 	dir := filepath.Join(baseDir, "Data")
+	_ = os.MkdirAll(dir, 0755)
 	if b, err := json.MarshalIndent(list, "", "  "); err == nil {
 		_ = atomicWriteFile(filepath.Join(dir, "logo_profiles.json"), b, 0644)
 	}
 }
 
 func GetCachedLogoRegions(channel string, w, h int) ([]LogoRegion, bool) {
-	if strings.TrimSpace(channel) == "" || w <= 0 || h <= 0 {
+	if normalizeLogoChannelKey(channel) == "" || w <= 0 || h <= 0 {
 		return nil, false
 	}
 	logoProfileMu.RLock()
@@ -108,6 +336,19 @@ func GetCachedLogoRegions(channel string, w, h int) ([]LogoRegion, bool) {
 		return nil, false
 	}
 	return ent.Regions, true
+}
+
+func HasVerifiedLogoMask(channel string, w, h int) bool {
+	regs, ok := GetCachedLogoRegions(channel, w, h)
+	if !ok || len(regs) == 0 {
+		return false
+	}
+	for _, rg := range regs {
+		if len(rg.alpha) == rg.W*rg.H && rg.W > 0 && rg.H > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 type cornerROI struct {
@@ -121,11 +362,10 @@ func broadcastStationLogoROIs(w, h int) []cornerROI {
 	if w < 320 || h < 180 {
 		return nil
 	}
-	mx := max(8, int(math.Round(float64(w)*0.015)))
-	my := max(6, int(math.Round(float64(h)*0.015)))
-	// Compact upper corner zones (13% width x 9% height) to avoid program title telops
-	rw := max(32, int(math.Round(float64(w)*0.13)))
-	rh := max(20, int(math.Round(float64(h)*0.095)))
+	mx := max(6, int(math.Round(float64(w)*0.012)))
+	my := max(6, int(math.Round(float64(h)*0.012)))
+	rw := max(32, int(math.Round(float64(w)*0.165)))
+	rh := max(20, int(math.Round(float64(h)*0.125)))
 	return []cornerROI{
 		{x0: w - mx - rw, y0: my, x1: w - mx, y1: my + rh, name: "top_right"},
 		{x0: mx, y0: my, x1: mx + rw, y1: my + rh, name: "top_left"},
@@ -146,6 +386,11 @@ func toNRGBA(img image.Image) *image.NRGBA {
 
 func pixelLuma(c color.NRGBA) float64 {
 	return 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
+}
+
+func imgLumaAt(img *image.NRGBA, x, y int) float64 {
+	off := img.PixOffset(x, y)
+	return 0.2126*float64(img.Pix[off]) + 0.7152*float64(img.Pix[off+1]) + 0.0722*float64(img.Pix[off+2])
 }
 
 // isLikelyOpaqueTelop rejects solid opaque banners (e.g., black/white title bars)
@@ -183,12 +428,9 @@ func isLikelyOpaqueTelop(frames []*image.NRGBA, rect image.Rectangle) bool {
 				}
 			}
 			lumaSpan := maxY - minY
-			// Opaque telop pixels barely vary at all even when background changes behind them
 			if lumaSpan < 6.0 {
 				opaqueCount++
 			}
-			// Only treat high saturation as a colored opaque telop when it stays temporally flat;
-			// semi-transparent logos over colorful skies vary widely across frames.
 			if lumaSpan < 14.0 && sumSat/float64(len(frames)) > 0.35 {
 				opaqueSatCount++
 			}
@@ -199,160 +441,350 @@ func isLikelyOpaqueTelop(frames []*image.NRGBA, rect image.Rectangle) bool {
 	}
 	opaqueRatio := float64(opaqueCount) / float64(total)
 	opaqueSatRatio := float64(opaqueSatCount) / float64(total)
-	// Solid opaque banner (>55% completely static opaque pixels) or static heavily colored telop box
 	return opaqueRatio > 0.55 || opaqueSatRatio > 0.45
 }
 
-// DetectStaticLogoMasksFromFrames analyzes multiple temporally separated frames (ideally 5..10)
+// isLogoPresentInImage checks whether the learned signed-gradient watermark template is actively
+// displayed in img inside rect (rejecting CM, logo-off, or solid-fade frames).
+func isLogoPresentInImage(img *image.NRGBA, rect image.Rectangle, gradX, gradY []int8, minCos, minFrac float64) bool {
+	if img == nil || rect.Empty() {
+		return false
+	}
+	mw, mh := rect.Dx(), rect.Dy()
+	if mw < 4 || mh < 4 || len(gradX) != mw*mh || len(gradY) != mw*mh {
+		return false
+	}
+	if !rect.In(img.Bounds()) {
+		return false
+	}
+
+	evalAtThresh := func(thresh float64) (dot, tNorm2, fNorm2 float64, aligned, strong int) {
+		for ly := 1; ly < mh-1; ly++ {
+			y := rect.Min.Y + ly
+			rowOff := ly * mw
+			for lx := 1; lx < mw-1; lx++ {
+				mgx := float64(gradX[rowOff+lx])
+				mgy := float64(gradY[rowOff+lx])
+				sm := math.Hypot(mgx, mgy)
+				if sm < thresh {
+					continue
+				}
+				strong++
+				x := rect.Min.X + lx
+				gx := imgLumaAt(img, x+1, y) - imgLumaAt(img, x-1, y)
+				gy := imgLumaAt(img, x, y+1) - imgLumaAt(img, x, y-1)
+				fm := math.Hypot(gx, gy)
+				if capMag := sm * 2.5; fm > capMag && fm > 0 {
+					scale := capMag / fm
+					gx *= scale
+					gy *= scale
+					fm = capMag
+				}
+				dp := gx*mgx + gy*mgy
+				dot += dp
+				tNorm2 += sm * sm
+				fNorm2 += fm * fm
+				if dp/sm >= 2.0 {
+					aligned++
+				}
+			}
+		}
+		return dot, tNorm2, fNorm2, aligned, strong
+	}
+
+	dot, tNorm2, fNorm2, aligned, strong := evalAtThresh(7.0)
+	if strong < 16 {
+		dot, tNorm2, fNorm2, aligned, strong = evalAtThresh(4.5)
+	}
+	if strong < 8 || tNorm2 <= 1e-6 || fNorm2 <= 1e-6 {
+		return false
+	}
+	cos := dot / math.Sqrt(tNorm2*fNorm2)
+	frac := float64(aligned) / float64(strong)
+	return cos >= minCos && frac >= minFrac
+}
+
+// DetectStaticLogoMasksFromFrames analyzes multiple temporally separated frames (ideally 5..12)
 // to isolate ONLY persistent, semi-transparent broadcast station watermarks in top-right/top-left.
-// Transient or opaque program telops are strictly rejected.
 func DetectStaticLogoMasksFromFrames(frames []*image.NRGBA) []LogoMask {
 	if len(frames) < 3 {
 		return nil
 	}
 	w, h := frames[0].Bounds().Dx(), frames[0].Bounds().Dy()
-	rois := broadcastStationLogoROIs(w, h)
+	return detectStaticLogoMasksFromStrips(frames, w, h)
+}
+
+func selectDistinctROIFrames(frames []*image.NRGBA, x0, y0, x1, y1 int) []*image.NRGBA {
+	var distinct []*image.NRGBA
+	for _, f := range frames {
+		if f == nil {
+			continue
+		}
+		fb := f.Bounds()
+		if x0 < fb.Min.X || y0 < fb.Min.Y || x1 > fb.Max.X || y1 > fb.Max.Y {
+			continue
+		}
+		if len(distinct) == 0 {
+			distinct = append(distinct, f)
+			continue
+		}
+		diverseFromAll := true
+		for _, prev := range distinct {
+			var diffSum float64
+			cnt := 0
+			for y := y0; y < y1; y += 3 {
+				for x := x0; x < x1; x += 3 {
+					diffSum += math.Abs(imgLumaAt(f, x, y) - imgLumaAt(prev, x, y))
+					cnt++
+				}
+			}
+			if cnt == 0 || diffSum/float64(cnt) < 8.0 {
+				diverseFromAll = false
+				break
+			}
+		}
+		if diverseFromAll {
+			distinct = append(distinct, f)
+		}
+	}
+	return distinct
+}
+
+func detectStaticLogoMasksFromStrips(frames []*image.NRGBA, fullW, fullH int) []LogoMask {
+	if len(frames) < 3 || fullW < 320 || fullH < 180 {
+		return nil
+	}
+	stripH := frames[0].Bounds().Dy()
+	rois := broadcastStationLogoROIs(fullW, fullH)
 	if len(rois) == 0 {
 		return nil
 	}
+	minDistinct := 3
+	if len(frames) >= 8 {
+		minDistinct = 4
+	}
+	maxBW := int(math.Round(float64(fullW) * 0.145))
+	maxBH := int(math.Round(float64(fullH) * 0.095))
 
 	var masks []LogoMask
 	for _, roi := range rois {
 		x0 := max(2, roi.x0)
 		y0 := max(2, roi.y0)
-		x1 := min(w-2, roi.x1)
-		y1 := min(h-2, roi.y1)
+		x1 := min(fullW-2, roi.x1)
+		y1 := min(stripH-2, roi.y1)
 		rw, rh := x1-x0, y1-y0
 		if rw < 20 || rh < 14 {
 			continue
 		}
 
-		// Verify frames actually have scene diversity in this ROI (otherwise static scene cannot separate logo)
-		var sceneDiffSum float64
-		for i := 1; i < len(frames); i++ {
-			var d float64
-			cnt := 0
-			for y := y0; y < y1; y += 3 {
-				for x := x0; x < x1; x += 3 {
-					d += math.Abs(pixelLuma(frames[i].NRGBAAt(x, y)) - pixelLuma(frames[0].NRGBAAt(x, y)))
-					cnt++
-				}
-			}
-			if cnt > 0 {
-				sceneDiffSum += d / float64(cnt)
-			}
-		}
-		if sceneDiffSum/float64(len(frames)-1) < 5.0 {
-			// Scene is completely frozen across samples; skip to avoid false positive on frozen telop
+		distinct := selectDistinctROIFrames(frames, x0, y0, x1, y1)
+		if len(distinct) < minDistinct {
 			continue
 		}
+		n := len(distinct)
 
-		// Compute persistent edge magnitude across ALL frames (minimum / low-percentile Sobel gradient).
-		// Moving background and changing telops drop to near-zero; fixed station logos stay positive.
-		persist := make([]float64, rw*rh)
-		minX, minY := x1, y1
-		maxX, maxY := x0-1, y0-1
-		hitCount := 0
-		borderTouch := 0
+		roiLumas := make([][]float64, n)
+		for fi, f := range distinct {
+			lum := make([]float64, rw*rh)
+			for ly := 0; ly < rh; ly++ {
+				y := y0 + ly
+				row := ly * rw
+				for lx := 0; lx < rw; lx++ {
+					lum[row+lx] = imgLumaAt(f, x0+lx, y)
+				}
+			}
+			roiLumas[fi] = lum
+		}
+
+		rawHits := make([]bool, rw*rh)
+		medGX := make([]float64, rw*rh)
+		medGY := make([]float64, rw*rh)
+		gxs := make([]float64, n)
+		gys := make([]float64, n)
+		sgx := make([]float64, n)
+		sgy := make([]float64, n)
+		minAligned := max(3, int(math.Ceil(float64(n)*0.58)))
 
 		for ly := 1; ly < rh-1; ly++ {
-			y := y0 + ly
+			row := ly * rw
 			for lx := 1; lx < rw-1; lx++ {
-				x := x0 + lx
-				var minGrad float64 = 1e9
-				var sumGrad float64
-				consistentFrames := 0
-				for _, f := range frames {
-					gL := pixelLuma(f.NRGBAAt(x-1, y))
-					gR := pixelLuma(f.NRGBAAt(x+1, y))
-					gU := pixelLuma(f.NRGBAAt(x, y-1))
-					gD := pixelLuma(f.NRGBAAt(x, y+1))
-					g := math.Abs(gR-gL) + math.Abs(gD-gU)
-					if g < minGrad {
-						minGrad = g
-					}
-					sumGrad += g
-					if g >= 12.0 {
-						consistentFrames++
+				idx := row + lx
+				for fi := 0; fi < n; fi++ {
+					lum := roiLumas[fi]
+					gx := lum[idx+1] - lum[idx-1]
+					gy := lum[idx+rw] - lum[idx-rw]
+					gxs[fi] = gx
+					gys[fi] = gy
+					sgx[fi] = gx
+					sgy[fi] = gy
+				}
+				sort.Float64s(sgx)
+				sort.Float64s(sgy)
+				mgx := sgx[n/2]
+				mgy := sgy[n/2]
+				sm := math.Hypot(mgx, mgy)
+				if sm < 5.0 {
+					continue
+				}
+				minProj := math.Max(2.5, sm*0.40)
+				aligned := 0
+				for fi := 0; fi < n; fi++ {
+					if (gxs[fi]*mgx+gys[fi]*mgy)/sm >= minProj {
+						aligned++
 					}
 				}
-				// Must appear in >= 80% of frames with persistent edge
-				if consistentFrames*5 >= len(frames)*4 && minGrad >= 8.0 {
-					persist[ly*rw+lx] = sumGrad / float64(len(frames))
-					hitCount++
-					if x < minX {
-						minX = x
-					}
-					if x > maxX {
-						maxX = x
-					}
-					if y < minY {
-						minY = y
-					}
-					if y > maxY {
-						maxY = y
-					}
-					if lx <= 2 || lx >= rw-3 || ly <= 2 || ly >= rh-3 {
-						borderTouch++
-					}
+				if aligned >= minAligned {
+					rawHits[idx] = true
+					medGX[idx] = mgx
+					medGY[idx] = mgy
 				}
 			}
 		}
 
-		if hitCount < 24 || maxX <= minX || maxY <= minY {
+		type corePt struct {
+			lx, ly int
+			gx, gy float64
+		}
+		var core []corePt
+		minX, minY := x1, y1
+		maxX, maxY := x0-1, y0-1
+		borderTouch := 0
+
+		for ly := 2; ly < rh-2; ly++ {
+			for lx := 2; lx < rw-2; lx++ {
+				idx := ly*rw + lx
+				if !rawHits[idx] {
+					continue
+				}
+				nb := 0
+				for dy := -2; dy <= 2; dy++ {
+					dRow := (ly + dy) * rw
+					for dx := -2; dx <= 2; dx++ {
+						if rawHits[dRow+lx+dx] {
+							nb++
+						}
+					}
+				}
+				if nb < 4 {
+					continue
+				}
+				core = append(core, corePt{lx: lx, ly: ly, gx: medGX[idx], gy: medGY[idx]})
+				x, y := x0+lx, y0+ly
+				if x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+				if y < minY {
+					minY = y
+				}
+				if y > maxY {
+					maxY = y
+				}
+				if lx <= 2 || lx >= rw-3 || ly <= 2 || ly >= rh-3 {
+					borderTouch++
+				}
+			}
+		}
+
+		if len(core) < 24 || maxX <= minX || maxY <= minY {
 			continue
 		}
-		// Reject telops that touch or bleed past the ROI boundary
-		if float64(borderTouch) > float64(hitCount)*0.15 {
+		if float64(borderTouch) > float64(len(core))*0.15 {
 			continue
 		}
 		bw := maxX - minX + 1
 		bh := maxY - minY + 1
-		// Reject oversized banners
-		if bw > int(float64(w)*0.115) || bh > int(float64(h)*0.075) || bw < 10 || bh < 8 {
+		if bw < 10 || bh < 8 || bw > maxBW || bh > maxBH {
 			continue
 		}
-		candRect := image.Rect(max(2, minX-2), max(2, minY-2), min(w-2, maxX+3), min(h-2, maxY+3))
-		if isLikelyOpaqueTelop(frames, candRect) {
+		density := float64(len(core)) / float64(bw*bh)
+		if density < 0.06 || density > 0.85 {
 			continue
 		}
 
-		// Build tight pixel-accurate mask (dilated 1px around detected logo strokes only!)
+		candRect := image.Rect(max(2, minX-3), max(2, minY-3), min(fullW-2, maxX+4), min(stripH-2, maxY+4))
 		mw, mh := candRect.Dx(), candRect.Dy()
+		if mw < 10 || mh < 8 {
+			continue
+		}
 		alpha := make([]float32, mw*mh)
-		for y := candRect.Min.Y; y < candRect.Max.Y; y++ {
-			for x := candRect.Min.X; x < candRect.Max.X; x++ {
-				lx, ly := x-x0, y-y0
-				if lx >= 0 && lx < rw && ly >= 0 && ly < rh && persist[ly*rw+lx] > 0 {
-					for dy := -1; dy <= 1; dy++ {
-						for dx := -1; dx <= 1; dx++ {
-							nx, ny := (x-candRect.Min.X)+dx, (y-candRect.Min.Y)+dy
-							if nx >= 0 && nx < mw && ny >= 0 && ny < mh {
-								wgt := float32(0.7)
-								if dx == 0 && dy == 0 {
-									wgt = 1.0
-								}
-								if wgt > alpha[ny*mw+nx] {
-									alpha[ny*mw+nx] = wgt
-								}
-							}
-						}
+		gradX := make([]int8, mw*mh)
+		gradY := make([]int8, mw*mh)
+
+		for _, pt := range core {
+			gx := x0 + pt.lx
+			gy := y0 + pt.ly
+			if gx < candRect.Min.X || gx >= candRect.Max.X || gy < candRect.Min.Y || gy >= candRect.Max.Y {
+				continue
+			}
+			cx := gx - candRect.Min.X
+			cy := gy - candRect.Min.Y
+			gradX[cy*mw+cx] = int8(math.Max(-127, math.Min(127, math.Round(pt.gx))))
+			gradY[cy*mw+cx] = int8(math.Max(-127, math.Min(127, math.Round(pt.gy))))
+			for dy := -1; dy <= 1; dy++ {
+				for dx := -1; dx <= 1; dx++ {
+					nx, ny := cx+dx, cy+dy
+					if nx >= 0 && nx < mw && ny >= 0 && ny < mh {
+						alpha[ny*mw+nx] = 1.0
 					}
 				}
 			}
+		}
+
+		var onFrames []*image.NRGBA
+		for _, f := range distinct {
+			if isLogoPresentInImage(f, candRect, gradX, gradY, 0.30, 0.50) {
+				onFrames = append(onFrames, f)
+			}
+		}
+		if len(onFrames) < max(3, int(math.Ceil(float64(n)*0.50))) {
+			continue
+		}
+		if isLikelyOpaqueTelop(onFrames, candRect) {
+			continue
+		}
+
+		// Verify genuine background diversity outside the candidate box across active frames
+		maxPairDiff := 0.0
+		for i := 0; i < len(onFrames); i++ {
+			for j := i + 1; j < len(onFrames); j++ {
+				var dSum float64
+				cnt := 0
+				for y := y0; y < y1; y += 3 {
+					for x := x0; x < x1; x += 3 {
+						if x >= candRect.Min.X && x < candRect.Max.X && y >= candRect.Min.Y && y < candRect.Max.Y {
+							continue
+						}
+						dSum += math.Abs(imgLumaAt(onFrames[i], x, y) - imgLumaAt(onFrames[j], x, y))
+						cnt++
+					}
+				}
+				if cnt > 0 {
+					if diff := dSum / float64(cnt); diff > maxPairDiff {
+						maxPairDiff = diff
+					}
+				}
+			}
+		}
+		if maxPairDiff < 18.0 {
+			continue
 		}
 
 		masks = append(masks, LogoMask{
 			Bounds: candRect,
 			Alpha:  alpha,
+			GradX:  gradX,
+			GradY:  gradY,
 			Source: "temporal",
 		})
 	}
 	return masks
 }
 
-// buildStrokeMaskInRegion isolates ONLY the actual watermark glyph/stroke pixels inside a
-// VLM-verified or profile-verified logo bounding box, leaving surrounding clean background untouched.
+// buildStrokeMaskInRegion isolates stroke pixels inside a region without a precomputed pixel mask
+// using bilinear outer-border background interpolation (never smearing an entire textured region).
 func buildStrokeMaskInRegion(img *image.NRGBA, rect image.Rectangle) LogoMask {
 	b := img.Bounds()
 	r := rect.Intersect(image.Rect(b.Min.X+2, b.Min.Y+2, b.Max.X-2, b.Max.Y-2))
@@ -360,75 +792,71 @@ func buildStrokeMaskInRegion(img *image.NRGBA, rect image.Rectangle) LogoMask {
 	if mw < 4 || mh < 4 {
 		return LogoMask{}
 	}
-	// Estimate local background from 2px ring outside rect
-	var sumR, sumG, sumB, cnt float64
-	for y := r.Min.Y - 2; y < r.Max.Y+2; y++ {
-		for x := r.Min.X - 2; x < r.Max.X+2; x++ {
-			if x >= r.Min.X && x < r.Max.X && y >= r.Min.Y && y < r.Max.Y {
-				continue
-			}
-			if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
-				continue
-			}
-			c := img.NRGBAAt(x, y)
-			sumR += float64(c.R)
-			sumG += float64(c.G)
-			sumB += float64(c.B)
-			cnt++
-		}
+
+	readClamped := func(x, y int) color.NRGBA {
+		cx := max(b.Min.X, min(b.Max.X-1, x))
+		cy := max(b.Min.Y, min(b.Max.Y-1, y))
+		return img.NRGBAAt(cx, cy)
 	}
-	meanR, meanG, meanB := sumR/math.Max(1, cnt), sumG/math.Max(1, cnt), sumB/math.Max(1, cnt)
+
+	topRow := make([]color.NRGBA, mw)
+	botRow := make([]color.NRGBA, mw)
+	for lx := 0; lx < mw; lx++ {
+		topRow[lx] = readClamped(r.Min.X+lx, r.Min.Y-1)
+		botRow[lx] = readClamped(r.Min.X+lx, r.Max.Y)
+	}
+	leftCol := make([]color.NRGBA, mh)
+	rightCol := make([]color.NRGBA, mh)
+	for ly := 0; ly < mh; ly++ {
+		leftCol[ly] = readClamped(r.Min.X-1, r.Min.Y+ly)
+		rightCol[ly] = readClamped(r.Max.X, r.Min.Y+ly)
+	}
 
 	alpha := make([]float32, mw*mh)
 	hits := 0
 	for ly := 0; ly < mh; ly++ {
+		ty := float64(ly+1) / float64(mh+1)
 		y := r.Min.Y + ly
+		lc, rc := leftCol[ly], rightCol[ly]
 		for lx := 0; lx < mw; lx++ {
-			x := r.Min.X + lx
-			c := img.NRGBAAt(x, y)
-			dr := float64(c.R) - meanR
-			dg := float64(c.G) - meanG
-			db := float64(c.B) - meanB
+			tx := float64(lx+1) / float64(mw+1)
+			tc, bc := topRow[lx], botRow[lx]
+			estR := 0.5 * ((1-ty)*float64(tc.R) + ty*float64(bc.R) + (1-tx)*float64(lc.R) + tx*float64(rc.R))
+			estG := 0.5 * ((1-ty)*float64(tc.G) + ty*float64(bc.G) + (1-tx)*float64(lc.G) + tx*float64(rc.G))
+			estB := 0.5 * ((1-ty)*float64(tc.B) + ty*float64(bc.B) + (1-tx)*float64(lc.B) + tx*float64(rc.B))
+
+			c := img.NRGBAAt(r.Min.X+lx, y)
+			dr := float64(c.R) - estR
+			dg := float64(c.G) - estG
+			db := float64(c.B) - estB
 			dist := math.Sqrt((dr*dr + dg*dg + db*db) / 3.0)
-			if dist >= 10.0 {
+			if dist >= 14.0 {
 				hits++
 				for dy := -1; dy <= 1; dy++ {
 					for dx := -1; dx <= 1; dx++ {
 						nx, ny := lx+dx, ly+dy
 						if nx >= 0 && nx < mw && ny >= 0 && ny < mh {
-							wgt := float32(0.65)
-							if dx == 0 && dy == 0 {
-								wgt = 1.0
-							}
-							if wgt > alpha[ny*mw+nx] {
-								alpha[ny*mw+nx] = wgt
-							}
+							alpha[ny*mw+nx] = 1.0
 						}
 					}
 				}
 			}
 		}
 	}
-	// If the logo is very faint over a matching background, gently cover interior with soft alpha
-	if hits < 8 {
-		for ly := 1; ly < mh-1; ly++ {
-			for lx := 1; lx < mw-1; lx++ {
-				alpha[ly*mw+lx] = 0.85
-			}
-		}
+	if hits == 0 || hits > int(float64(mw*mh)*0.65) {
+		return LogoMask{}
 	}
 	return LogoMask{Bounds: r, Alpha: alpha, Source: "region"}
 }
 
-// inpaintMaskedLogo performs harmonic diffusion inpainting STRICTLY on masked logo stroke pixels,
-// preserving all unmasked background pixels verbatim (zero rectangle smearing!).
+// inpaintMaskedLogo performs adaptive anisotropic harmonic diffusion strictly on masked logo stroke
+// pixels, preserving unmasked background pixels verbatim and respecting directional edges.
 func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 	r := mask.Bounds
 	mw, mh := r.Dx(), r.Dy()
 	if mw < 2 || mh < 2 || len(mask.Alpha) != mw*mh {
 		return
 	}
-	// Work on a 1px-padded float buffer so boundary pixels stay exact
 	pw, ph := mw+2, mh+2
 	bufR := make([]float64, pw*ph)
 	bufG := make([]float64, pw*ph)
@@ -447,17 +875,31 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 			bufB[idx] = float64(c.B)
 			if px == 0 || py == 0 || px == pw-1 || py == ph-1 {
 				fixed[idx] = true
-			} else {
-				a := mask.Alpha[(py-1)*mw+(px-1)]
-				if a < 0.2 {
-					fixed[idx] = true
-				}
+			} else if mask.Alpha[(py-1)*mw+(px-1)] < 0.2 {
+				fixed[idx] = true
 			}
 		}
 	}
 
-	// Iterative Gauss-Seidel Laplace diffusion (28 passes converges cleanly across thin logo strokes)
-	for iter := 0; iter < 28; iter++ {
+	bufLuma := func(idx int) float64 {
+		return 0.2126*bufR[idx] + 0.7152*bufG[idx] + 0.0722*bufB[idx]
+	}
+	var eh, ev float64
+	for py := 1; py < ph-1; py++ {
+		row := py * pw
+		for px := 1; px < pw-1; px++ {
+			idx := row + px
+			if fixed[idx] && fixed[idx-1] && fixed[idx+1] && fixed[idx-pw] && fixed[idx+pw] {
+				eh += math.Abs(bufLuma(idx+1) - bufLuma(idx-1))
+				ev += math.Abs(bufLuma(idx+pw) - bufLuma(idx-pw))
+			}
+		}
+	}
+	ratio := (ev + 10.0) / (eh + ev + 20.0)
+	wx := math.Max(0.04, math.Min(0.46, 0.5*ratio))
+	wy := 0.5 - wx
+
+	for iter := 0; iter < 48; iter++ {
 		for py := 1; py < ph-1; py++ {
 			row := py * pw
 			for px := 1; px < pw-1; px++ {
@@ -465,21 +907,27 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 				if fixed[idx] {
 					continue
 				}
-				bufR[idx] = 0.25 * (bufR[idx-1] + bufR[idx+1] + bufR[idx-pw] + bufR[idx+pw])
-				bufG[idx] = 0.25 * (bufG[idx-1] + bufG[idx+1] + bufG[idx-pw] + bufG[idx+pw])
-				bufB[idx] = 0.25 * (bufB[idx-1] + bufB[idx+1] + bufB[idx-pw] + bufB[idx+pw])
+				bufR[idx] = wx*(bufR[idx-1]+bufR[idx+1]) + wy*(bufR[idx-pw]+bufR[idx+pw])
+				bufG[idx] = wx*(bufG[idx-1]+bufG[idx+1]) + wy*(bufG[idx-pw]+bufG[idx+pw])
+				bufB[idx] = wx*(bufB[idx-1]+bufB[idx+1]) + wy*(bufB[idx-pw]+bufB[idx+pw])
 			}
 		}
 	}
 
 	for ly := 0; ly < mh; ly++ {
 		y := r.Min.Y + ly
+		if y < b.Min.Y || y >= b.Max.Y {
+			continue
+		}
 		for lx := 0; lx < mw; lx++ {
 			a := float64(mask.Alpha[ly*mw+lx])
 			if a < 0.05 {
 				continue
 			}
 			x := r.Min.X + lx
+			if x < b.Min.X || x >= b.Max.X {
+				continue
+			}
 			idx := (ly+1)*pw + (lx + 1)
 			orig := img.NRGBAAt(x, y)
 			nr := uint8(math.Round(float64(orig.R)*(1-a) + bufR[idx]*a))
@@ -490,7 +938,7 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 	}
 }
 
-// RemoveLogoRegions removes ONLY the stroke pixels inside verified station logo regions.
+// RemoveLogoRegions removes ONLY verified station watermark strokes when active in the frame.
 func RemoveLogoRegions(img image.Image, regions []LogoRegion) (*image.NRGBA, int) {
 	if img == nil || len(regions) == 0 {
 		return toNRGBA(img), 0
@@ -498,10 +946,32 @@ func RemoveLogoRegions(img image.Image, regions []LogoRegion) (*image.NRGBA, int
 	out := toNRGBA(img)
 	removed := 0
 	for _, rg := range regions {
-		if rg.W < 4 || rg.H < 4 {
+		if rg.W < 4 || rg.H < 4 || strings.EqualFold(strings.TrimSpace(rg.Source), "vlm") {
 			continue
 		}
-		mask := buildStrokeMaskInRegion(out, image.Rect(rg.X, rg.Y, rg.X+rg.W, rg.Y+rg.H))
+		if len(rg.alpha) == 0 && rg.MaskB64 != "" {
+			hydrateLogoRegion(&rg)
+		}
+		rect := image.Rect(rg.X, rg.Y, rg.X+rg.W, rg.Y+rg.H)
+		if !rect.In(out.Bounds()) {
+			continue
+		}
+		n := rg.W * rg.H
+		if len(rg.alpha) == n {
+			if len(rg.gradX) == n && len(rg.gradY) == n {
+				if !isLogoPresentInImage(out, rect, rg.gradX, rg.gradY, 0.25, 0.45) {
+					continue
+				}
+			}
+			inpaintMaskedLogo(out, LogoMask{
+				Bounds: rect,
+				Alpha:  rg.alpha,
+				Source: rg.Source,
+			})
+			removed++
+			continue
+		}
+		mask := buildStrokeMaskInRegion(out, rect)
 		if len(mask.Alpha) > 0 {
 			inpaintMaskedLogo(out, mask)
 			removed++
@@ -522,8 +992,8 @@ func RemoveLogoMasks(img image.Image, masks []LogoMask) (*image.NRGBA, int) {
 	return out, len(masks)
 }
 
-// RemoveCornerLogos is kept for backward compatibility: without verified multi-frame/VLM regions,
-// it intentionally does NOT blindly smear single frames (preventing telop destruction).
+// RemoveCornerLogos is kept for backward compatibility: without verified multi-frame regions,
+// it intentionally does NOT blindly smear single frames.
 func RemoveCornerLogos(img image.Image) (*image.NRGBA, int) {
 	if img == nil {
 		return nil, 0
@@ -531,8 +1001,7 @@ func RemoveCornerLogos(img image.Image) (*image.NRGBA, int) {
 	return toNRGBA(img), 0
 }
 
-// DetectCornerLogoBoxes is kept for compatibility; returns nil on a single unverified frame
-// so program telops are never mistaken for station watermarks.
+// DetectCornerLogoBoxes is kept for compatibility; returns nil on a single unverified frame.
 func DetectCornerLogoBoxes(img image.Image) []image.Rectangle {
 	return nil
 }
@@ -555,8 +1024,6 @@ func BuildFFmpegDelogoChain(boxes []image.Rectangle, w, h int) string {
 	return strings.Join(parts, ",")
 }
 
-// DetectCornerLogoBoxesFromMedia samples multiple frames across the video to detect ONLY
-// persistent semi-transparent station watermarks (rejecting opaque/changing telops).
 var (
 	mediaLogoBoxMu    sync.RWMutex
 	mediaLogoBoxCache = make(map[string][]image.Rectangle)
@@ -613,19 +1080,20 @@ func DetectCornerLogoBoxesFromMedia(probe MediaProbe, t float64, deint string) [
 	return boxes
 }
 
-// DetectStaticLogoMasksFromMedia extracts up to 6 temporally separated frames across probe.Duration
-// in bounded parallel workers and runs multi-frame temporal watermark detection.
+// DetectStaticLogoMasksFromMedia extracts up to 12 temporally separated top-strip frames across
+// probe.Duration in bounded parallel workers and runs multi-frame temporal watermark detection.
 func DetectStaticLogoMasksFromMedia(probe MediaProbe, deint string) []LogoMask {
 	if strings.TrimSpace(probe.Path) == "" || probe.DisplayWidth <= 0 || probe.DisplayHeight <= 0 || probe.Duration < 3.0 {
 		return nil
 	}
 	vSpec := ffmpegStreamSpec(probe, "video")
 	deintFlt := BuildFFmpegDeintFilter(deint)
-	vf := fmt.Sprintf("%s,scale=%d:%d:flags=bilinear", deintFlt, probe.DisplayWidth, probe.DisplayHeight)
+	stripH := min(probe.DisplayHeight, max(64, int(math.Round(float64(probe.DisplayHeight)*0.16))))
+	vf := fmt.Sprintf("%s,scale=%d:%d:flags=bilinear,crop=%d:%d:0:0", deintFlt, probe.DisplayWidth, probe.DisplayHeight, probe.DisplayWidth, stripH)
 
-	const sampleCount = 6
+	const sampleCount = 12
 	results := make([]*image.NRGBA, sampleCount)
-	sem := make(chan struct{}, 3)
+	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	for i := 0; i < sampleCount; i++ {
 		wg.Add(1)
@@ -663,5 +1131,5 @@ func DetectStaticLogoMasksFromMedia(probe MediaProbe, deint string) []LogoMask {
 	if len(frames) < 3 {
 		return nil
 	}
-	return DetectStaticLogoMasksFromFrames(frames)
+	return detectStaticLogoMasksFromStrips(frames, probe.DisplayWidth, probe.DisplayHeight)
 }

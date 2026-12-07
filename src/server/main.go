@@ -1187,31 +1187,23 @@ func (s *StudioServer) loadMediaWithEventText(instanceID int, path, channel, eve
 			}
 		}(instanceID, cfgSnap, probe, st.ChannelName, st.EventName)
 	}
-	if cfgSnap.SuppressLogos && st.ChannelName != "" && st.Probe.DisplayWidth > 0 && st.Probe.DisplayHeight > 0 {
-		if _, hasProf := GetCachedLogoRegions(st.ChannelName, st.Probe.DisplayWidth, st.Probe.DisplayHeight); !hasProf {
-			go func(pr MediaProbe, ch string) {
-				// 1. Multi-frame temporal semi-transparent watermark detection (rejects opaque telops)
-				var regions []LogoRegion
-				for _, m := range DetectStaticLogoMasksFromMedia(pr, "bwdif30") {
-					regions = append(regions, LogoRegion{
-						X: m.Bounds.Min.X, Y: m.Bounds.Min.Y,
-						W: m.Bounds.Dx(), H: m.Bounds.Dy(),
-						Confidence: 0.9, Source: "temporal",
-					})
-				}
-				// 2. If temporal detection found none and Local VLM is enabled, verify top strip via VLM
-				if len(regions) == 0 && s.localAI != nil {
-					if im, _, err := s.frameCache.GetFrameImage(pr, pr.Duration*0.5, "bwdif30"); err == nil && im != nil {
-						if vRegs, vErr := s.localAI.DetectStationLogoWithVLM(im, ch); vErr == nil && len(vRegs) > 0 {
-							regions = vRegs
-						}
+	if cfgSnap.SuppressLogos && st.ChannelName != "" && st.Probe.DisplayWidth > 0 && st.Probe.DisplayHeight > 0 && st.Probe.Duration >= 15.0 {
+		if !HasVerifiedLogoMask(st.ChannelName, st.Probe.DisplayWidth, st.Probe.DisplayHeight) {
+			if release, ok := TryBeginLogoProfileLearn(st.ChannelName, st.Probe.DisplayWidth, st.Probe.DisplayHeight); ok {
+				go func(pr MediaProbe, ch string) {
+					defer release()
+					var regions []LogoRegion
+					for _, m := range DetectStaticLogoMasksFromMedia(pr, "bwdif30") {
+						regions = append(regions, LogoMaskToRegion(m))
 					}
-				}
-				if len(regions) > 0 {
-					SaveLogoProfile(baseDir, ch, pr.DisplayWidth, pr.DisplayHeight, regions)
-					logMsg("[logo] Verified %d station watermark region(s) for %s (%dx%d, source=%s)", len(regions), ch, pr.DisplayWidth, pr.DisplayHeight, regions[0].Source)
-				}
-			}(st.Probe, st.ChannelName)
+					if len(regions) > 0 {
+						SaveLogoProfile(baseDir, ch, pr.DisplayWidth, pr.DisplayHeight, regions)
+						rg0 := regions[0]
+						logMsg("[logo] Verified %d station watermark region(s) for %s (%dx%d, box=%dx%d@%d,%d, source=%s)",
+							len(regions), ch, pr.DisplayWidth, pr.DisplayHeight, rg0.W, rg0.H, rg0.X, rg0.Y, rg0.Source)
+					}
+				}(st.Probe, st.ChannelName)
+			}
 		}
 	}
 	go func(inst int, cfgCopy StudioConfig, sess *SessionState) {
