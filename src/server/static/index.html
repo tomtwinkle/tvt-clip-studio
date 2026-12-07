@@ -227,9 +227,9 @@
             <div class="export-variant-group">
               <span class="export-variant-label">字幕・コメント付きで保存</span>
               <div class="export-variant-row">
-                <button type="button" id="btnSaveStillSub" class="btn btn-sm btn-secondary">字幕付き (C)</button>
+                <button type="button" id="btnSaveStillSub" class="btn btn-sm btn-secondary">字幕付き</button>
                 <button type="button" id="btnSaveStillNico" class="btn btn-sm btn-secondary">コメント付き</button>
-                <button type="button" id="btnSaveStillNicoSub" class="btn btn-sm btn-secondary">字幕+コメント</button>
+                <button type="button" id="btnSaveStillNicoSub" class="btn btn-sm btn-secondary">字幕+コメント (C)</button>
               </div>
             </div>
             <div class="export-utility-row">
@@ -619,6 +619,14 @@
                   </select>
                 </div>
               </div>
+              <div class="form-row">
+                <label for="cfgCKeyCaptureMode">[C] キー保存時の焼込内容 (スタジオ・TVTest64共通)</label>
+                <select id="cfgCKeyCaptureMode">
+                  <option value="nico_arib" selected>字幕+ニコニコ字幕</option>
+                  <option value="arib">字幕</option>
+                  <option value="nico">ニコニコ字幕</option>
+                </select>
+              </div>
             </div>
 
             <div class="opt-card">
@@ -922,7 +930,7 @@
                     <tr><th>Ctrl + タイムラインドラッグ</th><td>離れた別区間を追加</td></tr>
                     <tr><th>Tab / Delete</th><td>複数区間の切替 / 削除</td></tr>
                     <tr><th>S / V</th><td>字幕なし静止画を保存 (クリップボード非保存)</td></tr>
-                    <tr><th>C</th><td>字幕付き静止画を保存 (クリップボード非保存)</td></tr>
+                    <tr><th>C</th><td id="shortcutDescStudioC">字幕+ニコニコ字幕付き静止画を保存 (オプションで変更可・クリップボード非保存)</td></tr>
                     <tr><th>Ctrl + C</th><td>現在のフレームをクリップボードへコピー</td></tr>
                     <tr><th>G / E</th><td>GIF・アニメ書き出し / 動画切り出し</td></tr>
                     <tr><th>Esc</th><td>オプション画面を閉じる</td></tr>
@@ -935,7 +943,7 @@
                 <table class="shortcut-table">
                   <tbody>
                     <tr><th>V</th><td>字幕なし高画質キャプチャ (PNG保存のみ・クリップボード非保存)</td></tr>
-                    <tr><th>C</th><td>字幕付き高画質キャプチャ (ARIB字幕焼込・クリップボード非保存)</td></tr>
+                    <tr><th>C</th><td id="shortcutDescTvtC">字幕+ニコニコ字幕付き高画質キャプチャ (オプションで変更可・クリップボード非保存)</td></tr>
                     <tr><th>F8</th><td>自動連続キャプチャ ON/OFF (定期間隔)</td></tr>
                     <tr><th>F9</th><td>自動連続キャプチャ ON/OFF (シーン変化)</td></tr>
                     <tr><th>X</th><td>TVT Clip Studio を開く (設定秒数 / 初期5分)</td></tr>

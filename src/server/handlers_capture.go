@@ -8,9 +8,10 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 )
 
-func loadLiveLocalNicoComments(cfg StudioConfig, channel, event string) []NicoComment {
+func loadLiveLocalNicoCommentsAt(baseDir string, cfg StudioConfig, channel, event string, captureTime time.Time, durationSec float64) []NicoComment {
 	jkID := ResolveJikkyoChannelID(channel)
 	if jkID == "" {
 		jkID = ResolveJikkyoChannelID(event)
@@ -18,9 +19,19 @@ func loadLiveLocalNicoComments(cfg StudioConfig, channel, event string) []NicoCo
 	if jkID == "" {
 		return nil
 	}
-	now := nicoNowFunc().Unix()
-	_, list := FindLocalNicoJKComments(baseDir, cfg, jkID, now-10, now)
+	if captureTime.IsZero() {
+		captureTime = nicoNowFunc()
+	}
+	if durationSec <= 0 {
+		durationSec = 10.0
+	}
+	startDT := captureTime.Add(-time.Duration(durationSec * float64(time.Second)))
+	_, list := FindLocalNicoJKComments(baseDir, cfg, jkID, startDT.Unix(), captureTime.Unix())
 	return list
+}
+
+func loadLiveLocalNicoComments(cfg StudioConfig, channel, event string) []NicoComment {
+	return loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, nicoNowFunc(), 10.0)
 }
 
 func decodeTVTMetaHeader(r *http.Request) map[string]any {
@@ -73,11 +84,14 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		copyClip := jsonBool(body, "explicitClipboard", false)
 		burnSub := jsonBool(body, "burnSubtitles", false)
 		suppressLogos := jsonBool(body, "suppressLogos", cfg.SuppressLogos)
+		captureAt := nicoNowFunc()
 		var nicoList []NicoComment
+		var liveNicoAt *time.Time
 		if jsonBool(body, "burnNicoComments", false) {
 			_, nicoList = LoadNicoCommentsForMedia(cfg, tsPath)
 			if len(nicoList) == 0 {
-				nicoList = loadLiveLocalNicoComments(cfg, chName, evName)
+				t := captureAt
+				liveNicoAt = &t
 			}
 		}
 		svcID := jsonInt(body, "serviceId", 0)
@@ -90,7 +104,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 			svcID, vidPID, subPID, preset, "bwdif", "png", nil,
 			burnSub, suppressLogos, copyClip, false, "interval",
 			jsonStr(body, "outputDir", ""), orgPtr, jsonStr(body, "folderStructure", ""),
-			nicoList, true,
+			nicoList, true, liveNicoAt,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -116,7 +130,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/api/capture_subtitle_bytes", func(w http.ResponseWriter, r *http.Request) {
-		// Dedicated endpoint for TVTest [C] key: captures with ARIB subtitles burned in, without touching clipboard.
+		// Dedicated endpoint for TVTest [C] key: captures with configured overlay mode (ARIB/Nico/Both), without touching clipboard.
 		s.handleCaptureBytes(w, r, true)
 	})
 
@@ -502,7 +516,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 	})
 }
 
-func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request, forceBurnSub bool) {
+func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request, isCKey bool) {
 	meta := decodeTVTMetaHeader(r)
 	tsBytes, err := io.ReadAll(io.LimitReader(r.Body, 96*1024*1024))
 	if err != nil || len(tsBytes) < 188*10 {
@@ -514,10 +528,11 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	s.mu.RLock()
 	cfg := s.cfg
 	s.mu.RUnlock()
+	captureAt := nicoNowFunc()
 
-	isAuto := !forceBurnSub && jsonBool(meta, "isAuto", false)
+	isAuto := !isCKey && jsonBool(meta, "isAuto", false)
 	autoMode := "interval"
-	if !forceBurnSub {
+	if !isCKey {
 		autoMode = jsonStr(meta, "autoMode", cfg.AutoCaptureMode)
 	}
 	preset := jsonStr(meta, "preset", "")
@@ -533,7 +548,12 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	if !isAuto {
 		copyClip = jsonBool(meta, "explicitClipboard", false)
 	}
-	burnSub := forceBurnSub || jsonBool(meta, "burnSubtitles", false)
+	burnSub := jsonBool(meta, "burnSubtitles", false)
+	burnNico := jsonBool(meta, "burnNicoComments", false)
+	cKeyMode := ""
+	if isCKey {
+		burnSub, burnNico, cKeyMode = ResolveCKeyCaptureMode(cfg.CKeyCaptureMode)
+	}
 	suppressLogos := jsonBool(meta, "suppressLogos", cfg.SuppressLogos)
 	var orgPtr *bool
 	if v, ok := meta["organizeByProgram"]; ok && v != nil {
@@ -546,9 +566,10 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	svcID := jsonInt(meta, "serviceId", 0)
 	vidPID := jsonInt(meta, "videoPid", 0)
 	subPID := jsonInt(meta, "subtitlePid", 0)
-	var nicoList []NicoComment
-	if jsonBool(meta, "burnNicoComments", false) {
-		nicoList = loadLiveLocalNicoComments(cfg, chName, evName)
+	var liveNicoAt *time.Time
+	if burnNico {
+		t := captureAt
+		liveNicoAt = &t
 	}
 	evName = enrichEventNameWithEpisode(evName, evText, "", tsBytes, svcID)
 	res, err := captureFromTSBytesInternal(
@@ -557,7 +578,7 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 		svcID, vidPID, subPID, preset, "bwdif", "png", nil,
 		burnSub, suppressLogos, copyClip, isAuto, autoMode,
 		jsonStr(meta, "outputDir", ""), orgPtr, jsonStr(meta, "folderStructure", ""),
-		nicoList, true,
+		nil, true, liveNicoAt,
 	)
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
@@ -599,8 +620,13 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	}
 	res["previewUrl"] = s.registerOutputToken(res["path"].(string))
 	toastPrefix := "高画質キャプチャ"
-	if forceBurnSub {
+	switch cKeyMode {
+	case "arib":
 		toastPrefix = "字幕付きキャプチャ"
+	case "nico":
+		toastPrefix = "ニコニコ字幕付きキャプチャ"
+	case "nico_arib":
+		toastPrefix = "字幕+ニコニコ字幕付きキャプチャ"
 	}
 	s.broadcast(instID, map[string]any{
 		"type":    "toast",

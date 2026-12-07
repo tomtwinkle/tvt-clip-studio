@@ -852,7 +852,7 @@ func CaptureFromTSBytesWithOptions(
 	return captureFromTSBytesInternal(
 		baseDir, tsBytes, cfg, channel, event, serviceID, videoPID, subtitlePID,
 		preset, deintMode, fmtName, crop, burnSubtitles, suppressLogos, copyClipboard, isAuto,
-		autoMode, outDirOverride, organizePtr, folderStructure, nicoComments, false,
+		autoMode, outDirOverride, organizePtr, folderStructure, nicoComments, false, nil,
 	)
 }
 
@@ -890,6 +890,7 @@ func captureFromTSBytesInternal(
 	folderStructure string,
 	nicoComments []NicoComment,
 	deferMeta bool,
+	liveNicoCaptureAt *time.Time,
 ) (map[string]any, error) {
 	t0 := time.Now()
 	if preset == "" {
@@ -1011,6 +1012,9 @@ func captureFromTSBytesInternal(
 	sSpec := ""
 	if probe.HasSubtitles || probe.SubtitleStreamIndex != nil || probe.SubtitlePID > 0 {
 		sSpec = ffmpegStreamSpec(probe, "subtitle")
+	}
+	if len(nicoComments) == 0 && liveNicoCaptureAt != nil {
+		nicoComments = loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, *liveNicoCaptureAt, probe.Duration)
 	}
 	hasNico := len(nicoComments) > 0
 	useAI := (preset == "anime_ai" || preset == "live_ai") && !burnSubtitles && !hasNico

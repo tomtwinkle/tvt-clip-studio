@@ -975,3 +975,25 @@ func TestAutoSaveNicoComments_RefreshesRecentLocalTailCache(t *testing.T) {
 		t.Fatalf("expected manual cache not to trigger refresh")
 	}
 }
+
+func TestLoadLiveLocalNicoCommentsAt_AlignsWithDuration(t *testing.T) {
+	stubNicoHooks(t)
+	tmpDir := t.TempDir()
+	jkDir := filepath.Join(tmpDir, "NicoJK", "jk9")
+	if err := mkdirAllTest(jkDir); err != nil {
+		t.Fatal(err)
+	}
+	capDT := time.Date(2026, 12, 7, 23, 0, 12, 0, time.Local)
+	startUnix := capDT.Add(-12 * time.Second).Unix()
+	logPath := filepath.Join(jkDir, itoa64(startUnix)+".txt")
+	logContent := `<chat date="` + itoa64(capDT.Add(-2*time.Second).Unix()) + `" date_usec="0" mail="184">live_tail</chat>` + "\n"
+	if err := writeFileTest(logPath, []byte(logContent)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaultConfig(tmpDir)
+	cfg.NicoJKLogDir = filepath.Join(tmpDir, "NicoJK")
+	got := loadLiveLocalNicoCommentsAt(tmpDir, cfg, "TOKYO MX1", "テストアニメ", capDT, 12.0)
+	if len(got) != 1 || got[0].Text != "live_tail" || got[0].TimeSec != 10.0 {
+		t.Fatalf("loadLiveLocalNicoCommentsAt mismatch: %+v", got)
+	}
+}

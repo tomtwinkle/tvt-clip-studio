@@ -24,7 +24,7 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	if def.StillCopyClipboard {
 		t.Errorf("StillCopyClipboard default must be false so instant capture never overwrites clipboard unexpectedly")
 	}
-	if !def.SuppressLogos || !def.EnableWebCharacterSearch || !def.AutoFetchNicoComments || def.SubtitleFontSize != 64 || def.SubtitleBgOpacity != 0.68 {
+	if !def.SuppressLogos || !def.EnableWebCharacterSearch || !def.AutoFetchNicoComments || def.SubtitleFontSize != 64 || def.SubtitleBgOpacity != 0.68 || def.CKeyCaptureMode != "nico_arib" {
 		t.Errorf("unexpected new default settings: %+v", def)
 	}
 
@@ -54,6 +54,7 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 		"SubtitleFontSize=999",
 		"SubtitleFontColor=#FFCC00",
 		"SubtitleBgOpacity=-0.5",
+		"CKeyCaptureMode=invalid_ckey_mode",
 	}, "\r\n")
 	if err := os.WriteFile(iniFile, []byte(rawIni), 0644); err != nil {
 		t.Fatalf("write ini: %v", err)
@@ -89,7 +90,7 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	if clamped.SuppressLogos || clamped.EnableWebCharacterSearch || clamped.AutoFetchNicoComments {
 		t.Errorf("new bools should be 0/false: %+v", clamped)
 	}
-	if clamped.SubtitleFontName != "Meiryo UI" || clamped.SubtitleFontSize != 140 || clamped.SubtitleFontColor != "#FFCC00" || clamped.SubtitleBgOpacity != 0 {
+	if clamped.SubtitleFontName != "Meiryo UI" || clamped.SubtitleFontSize != 140 || clamped.SubtitleFontColor != "#FFCC00" || clamped.SubtitleBgOpacity != 0 || clamped.CKeyCaptureMode != "nico_arib" {
 		t.Errorf("subtitle clamp/parse mismatch: %+v", clamped)
 	}
 	if clamped.AutoCaptureIntervalMs != 500 || clamped.AutoCaptureDuplicateThresh != 50.0 || clamped.AutoCaptureSceneThresh != 1.0 || clamped.CaptureDelayMs != 3000 {
@@ -108,13 +109,35 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	clamped.AutoCaptureDuplicateThresh = 4.25
 	clamped.AutoCaptureSceneThresh = 15.5
 	clamped.CaptureDelayMs = 250
+	clamped.CKeyCaptureMode = "nico"
 	if err := SaveIniConfig(baseDir, iniFile, clamped); err != nil {
 		t.Fatalf("SaveIniConfig: %v", err)
 	}
 	reloaded := LoadIniConfig(baseDir, iniFile)
 	if reloaded.RingBufferMB != 8192 || reloaded.LocalAIMode != "openai_api" || reloaded.LocalAIEndpoint != "http://127.0.0.1:8080" || !reloaded.IncludeSceneInFilename ||
-		reloaded.AutoCaptureIntervalMs != 1500 || reloaded.AutoCaptureDuplicateThresh != 4.25 || reloaded.AutoCaptureSceneThresh != 15.5 || reloaded.CaptureDelayMs != 250 {
+		reloaded.AutoCaptureIntervalMs != 1500 || reloaded.AutoCaptureDuplicateThresh != 4.25 || reloaded.AutoCaptureSceneThresh != 15.5 || reloaded.CaptureDelayMs != 250 ||
+		reloaded.CKeyCaptureMode != "nico" {
 		t.Fatalf("round-trip mismatch: %+v", reloaded)
+	}
+
+	// ResolveCKeyCaptureMode cases
+	for _, tc := range []struct {
+		in       string
+		wantSub  bool
+		wantNico bool
+		wantNorm string
+	}{
+		{"arib", true, false, "arib"},
+		{"nico", false, true, "nico"},
+		{"NICO", false, true, "nico"},
+		{"nico_arib", true, true, "nico_arib"},
+		{"", true, true, "nico_arib"},
+		{"unknown", true, true, "nico_arib"},
+	} {
+		gotSub, gotNico, gotNorm := ResolveCKeyCaptureMode(tc.in)
+		if gotSub != tc.wantSub || gotNico != tc.wantNico || gotNorm != tc.wantNorm {
+			t.Errorf("ResolveCKeyCaptureMode(%q) = (%v,%v,%q), want (%v,%v,%q)", tc.in, gotSub, gotNico, gotNorm, tc.wantSub, tc.wantNico, tc.wantNorm)
+		}
 	}
 }
 

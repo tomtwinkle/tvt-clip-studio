@@ -121,6 +121,30 @@
     } catch (_) {}
   }
 
+  function getCKeyCaptureMode() {
+    const raw = (el("cfgCKeyCaptureMode")?.value || state.settings?.cKeyCaptureMode || "nico_arib").toLowerCase();
+    return (raw === "arib" || raw === "nico" || raw === "nico_arib") ? raw : "nico_arib";
+  }
+
+  function syncCKeyActionLabels() {
+    const mode = getCKeyCaptureMode();
+    if (el("btnSaveStillSub")) el("btnSaveStillSub").textContent = mode === "arib" ? "字幕付き (C)" : "字幕付き";
+    if (el("btnSaveStillNico")) el("btnSaveStillNico").textContent = mode === "nico" ? "コメント付き (C)" : "コメント付き";
+    if (el("btnSaveStillNicoSub")) el("btnSaveStillNicoSub").textContent = mode === "nico_arib" ? "字幕+コメント (C)" : "字幕+コメント";
+    const studioDescMap = {
+      arib: "字幕付き静止画を保存 (オプションで変更可・クリップボード非保存)",
+      nico: "ニコニコ字幕付き静止画を保存 (オプションで変更可・クリップボード非保存)",
+      nico_arib: "字幕+ニコニコ字幕付き静止画を保存 (オプションで変更可・クリップボード非保存)",
+    };
+    const tvtDescMap = {
+      arib: "字幕付き高画質キャプチャ (オプションで変更可・クリップボード非保存)",
+      nico: "ニコニコ字幕付き高画質キャプチャ (オプションで変更可・クリップボード非保存)",
+      nico_arib: "字幕+ニコニコ字幕付き高画質キャプチャ (オプションで変更可・クリップボード非保存)",
+    };
+    if (el("shortcutDescStudioC")) el("shortcutDescStudioC").textContent = studioDescMap[mode];
+    if (el("shortcutDescTvtC")) el("shortcutDescTvtC").textContent = tvtDescMap[mode];
+  }
+
   function updateOptionSummaries() {
     const presetMap = {
       anime_ai: "AI アニメ高画質",
@@ -147,7 +171,9 @@
       const fKey = el("stillFormat")?.value || "png";
       const metaOn = el("cfgEmbedSearchMetadata") ? el("cfgEmbedSearchMetadata").checked : true;
       const aiOn = metaOn && (el("cfgAutoLocalAIMetadata") ? el("cfgAutoLocalAIMetadata").checked : true);
-      stillEl.textContent = `${presetMap[pKey] || pKey} / ${stillFmtMap[fKey] || fKey}${metaOn ? " / メタ埋込ON" : ""}${aiOn ? " / AI自動" : ""}`;
+      const cKeySummaryMap = { arib: "C:字幕", nico: "C:コメント", nico_arib: "C:字幕+コメント" };
+      const cKeyLabel = cKeySummaryMap[getCKeyCaptureMode()] || "C:字幕+コメント";
+      stillEl.textContent = `${presetMap[pKey] || pKey} / ${stillFmtMap[fKey] || fKey}${metaOn ? " / メタ埋込ON" : ""}${aiOn ? " / AI自動" : ""} / ${cKeyLabel}`;
     }
     const gifEl = el("gifSummaryText");
     if (gifEl) {
@@ -2069,6 +2095,11 @@
     if (el("cfgSubtitleFontSize")) el("cfgSubtitleFontSize").value = String(settings.subtitleFontSize ?? 64);
     if (el("cfgSubtitleFontColor")) el("cfgSubtitleFontColor").value = (settings.subtitleFontColor || "#ffffff").toLowerCase();
     if (el("cfgSubtitleBgOpacity")) el("cfgSubtitleBgOpacity").value = String(Math.round((settings.subtitleBgOpacity ?? 0.68) * 100));
+    if (el("cfgCKeyCaptureMode")) {
+      const m = String(settings.cKeyCaptureMode || "nico_arib").toLowerCase();
+      el("cfgCKeyCaptureMode").value = (m === "arib" || m === "nico" || m === "nico_arib") ? m : "nico_arib";
+    }
+    syncCKeyActionLabels();
     applySubtitleOverlayStyle();
     if (el("cfgLocalAIMode")) el("cfgLocalAIMode").value = settings.localAIMode || "llama_server";
     if (el("cfgLocalAIEndpoint")) el("cfgLocalAIEndpoint").value = settings.localAIEndpoint || "";
@@ -2350,6 +2381,10 @@
   });
   ["cfgCapturePreset", "cfgEmbedSearchMetadata", "cfgIncludeSceneInFilename", "cfgAutoLocalAIMetadata", "cfgSuppressLogos"].forEach((id) => {
     el(id)?.addEventListener("change", () => updateOptionSummaries());
+  });
+  el("cfgCKeyCaptureMode")?.addEventListener("change", () => {
+    syncCKeyActionLabels();
+    updateOptionSummaries();
   });
   document.querySelectorAll("#optionsView input, #optionsView select").forEach((node) => {
     node.addEventListener("input", () => setOptionsDirty(true));
@@ -3582,6 +3617,7 @@
         customSubdirTemplate: el("cfgCustomSubdirTemplate").value,
         customFilenameTemplate: el("cfgCustomFilenameTemplate").value,
         capturePreset: capPreset,
+        cKeyCaptureMode: getCKeyCaptureMode(),
         captureDelayMs: Number(el("cfgCaptureDelayMs")?.value || 300),
         quickClipSeconds: Number(el("cfgQuickClipSec")?.value || 30),
         autoCapturePreset: el("cfgAutoPreset").value,
@@ -3662,7 +3698,7 @@
     }
     else if (k === "m" && !evt.ctrlKey) { el("btnAudioMute").click(); }
     else if ((k === "s" || k === "v" || evt.code === "KeyS" || evt.code === "KeyV") && !evt.ctrlKey && !evt.altKey && !evt.metaKey) { evt.preventDefault(); exportStill(1, { mode: "clean" }); }
-    else if ((k === "c" || evt.code === "KeyC") && !evt.ctrlKey && !evt.altKey && !evt.metaKey) { evt.preventDefault(); exportStill(1, { mode: "arib" }); }
+    else if ((k === "c" || evt.code === "KeyC") && !evt.ctrlKey && !evt.altKey && !evt.metaKey) { evt.preventDefault(); exportStill(1, { mode: getCKeyCaptureMode() }); }
     else if ((k === "c" || evt.code === "KeyC") && evt.ctrlKey) { evt.preventDefault(); el("btnCopyFrame").click(); }
     else if (k === "g") { exportGif(); }
     else if (k === "e") { exportClip(); }
@@ -3785,6 +3821,7 @@
         state.settings = data.settings;
         syncSaveCardFromSettings();
       } else {
+        syncCKeyActionLabels();
         updateOptionSummaries();
       }
       syncAudioControls();
