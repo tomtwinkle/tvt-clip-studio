@@ -617,141 +617,91 @@ func runFFmpegCaptureStderr(args ...string) (string, error) {
 	return stderr.String(), nil
 }
 
-func extractFrameToPNGWithPTS(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string) (float64, error) {
+type frameExtractAttempt struct {
+	analyzeUs string
+	probeSz   string
+	preSS     float64
+	relSS     float64
+	onlyOnErr bool
+}
+
+func extractFrameToPNGCore(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string, withPTS bool) (float64, error) {
 	vSpec := ffmpegStreamSpec(probe, "video")
 	preSS := math.Max(0, targetT-preMargin)
 	relSS := math.Max(0, targetT-preSS)
-	vf := filterChain + ",showinfo,format=rgb24"
-
-	stderrText, err := runFFmpegCaptureStderr(
-		"-analyzeduration", "2000000", "-probesize", "3000000",
-		"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
-		"-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn",
-		"-c:v", "png", "-compression_level", "1", outPNG,
-	)
-	if err == nil {
-		if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
-			return parseShowinfoFramePTS(stderrText, preSS, relSS, targetT), nil
-		}
-	}
-	if err != nil {
-		stderrFull, errFull := runFFmpegCaptureStderr(
-			"-analyzeduration", "8000000", "-probesize", "10000000",
-			"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
-			"-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn",
-			"-c:v", "png", "-compression_level", "1", outPNG,
-		)
-		if errFull == nil {
-			if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
-				return parseShowinfoFramePTS(stderrFull, preSS, relSS, targetT), nil
-			}
-		}
-	}
 	fallbackSS := math.Max(0, preSS-1.5)
 	if fallbackSS == preSS && targetT > 0 {
 		fallbackSS = 0
 	}
-	stderr2, err2 := runFFmpegCaptureStderr(
-		"-analyzeduration", "8000000", "-probesize", "10000000",
-		"-ss", fmt.Sprintf("%.3f", fallbackSS), "-i", probe.Path,
-		"-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn",
-		"-c:v", "png", "-compression_level", "1", outPNG,
-	)
-	if err2 == nil {
-		if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
-			return parseShowinfoFramePTS(stderr2, fallbackSS, 0, targetT), nil
-		}
+	vf := filterChain + ",format=rgb24"
+	if withPTS {
+		vf = filterChain + ",showinfo,format=rgb24"
+	}
+
+	attempts := []frameExtractAttempt{
+		{analyzeUs: "2000000", probeSz: "3000000", preSS: preSS, relSS: relSS},
+		{analyzeUs: "8000000", probeSz: "10000000", preSS: preSS, relSS: relSS, onlyOnErr: true},
+		{analyzeUs: "8000000", probeSz: "10000000", preSS: fallbackSS, relSS: -1},
 	}
 	if fallbackSS > 0 {
 		fallbackSS2 := math.Max(0, preSS-4.5)
 		if fallbackSS2 == fallbackSS {
 			fallbackSS2 = 0
 		}
-		stderr3, err3 := runFFmpegCaptureStderr(
-			"-analyzeduration", "8000000", "-probesize", "10000000",
-			"-ss", fmt.Sprintf("%.3f", fallbackSS2), "-i", probe.Path,
-			"-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn",
-			"-c:v", "png", "-compression_level", "1", outPNG,
-		)
-		if err3 == nil {
-			if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
-				return parseShowinfoFramePTS(stderr3, fallbackSS2, 0, targetT), nil
-			}
+		attempts = append(attempts, frameExtractAttempt{
+			analyzeUs: "8000000", probeSz: "10000000", preSS: fallbackSS2, relSS: -1,
+		})
+	}
+
+	var prevErr, lastFallbackErr error
+	for idx, att := range attempts {
+		if att.onlyOnErr && prevErr == nil {
+			continue
+		}
+		args := []string{
+			"-analyzeduration", att.analyzeUs, "-probesize", att.probeSz,
+			"-ss", fmt.Sprintf("%.3f", att.preSS), "-i", probe.Path,
+		}
+		relOffset := 0.0
+		if att.relSS >= 0 {
+			args = append(args, "-ss", fmt.Sprintf("%.3f", att.relSS))
+			relOffset = att.relSS
+		}
+		args = append(args, "-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn", "-c:v", "png", "-compression_level", "1", outPNG)
+
+		var stderrText string
+		var err error
+		if withPTS {
+			stderrText, err = runFFmpegCaptureStderr(args...)
 		} else {
-			err2 = err3
+			err = runFFmpeg(args...)
+		}
+		prevErr = err
+		if idx >= 2 && err != nil {
+			lastFallbackErr = err
+		}
+		if err == nil {
+			if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
+				if withPTS {
+					return parseShowinfoFramePTS(stderrText, att.preSS, relOffset, targetT), nil
+				}
+				return targetT, nil
+			}
 		}
 	}
-	if err2 != nil {
-		return targetT, err2
+	if lastFallbackErr != nil {
+		return targetT, lastFallbackErr
 	}
 	return targetT, fmt.Errorf("ffmpeg produced no frame for %s at %.3fs", filepath.Base(probe.Path), targetT)
 }
 
+func extractFrameToPNGWithPTS(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string) (float64, error) {
+	return extractFrameToPNGCore(probe, targetT, preMargin, filterChain, outPNG, true)
+}
+
 func extractFrameToPNG(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string) error {
-	vSpec := ffmpegStreamSpec(probe, "video")
-	preSS := math.Max(0, targetT-preMargin)
-	relSS := math.Max(0, targetT-preSS)
-	err := runFFmpeg(
-		"-analyzeduration", "2000000", "-probesize", "3000000",
-		"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
-		"-map", vSpec, "-vf", filterChain+",format=rgb24", "-frames:v", "1", "-an", "-sn",
-		"-c:v", "png", "-compression_level", "1", outPNG,
-	)
-	if err == nil {
-		if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
-			return nil
-		}
-	}
-	if err != nil {
-		errFull := runFFmpeg(
-			"-analyzeduration", "8000000", "-probesize", "10000000",
-			"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
-			"-map", vSpec, "-vf", filterChain+",format=rgb24", "-frames:v", "1", "-an", "-sn",
-			"-c:v", "png", "-compression_level", "1", outPNG,
-		)
-		if errFull == nil {
-			if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
-				return nil
-			}
-		}
-	}
-	fallbackSS := math.Max(0, preSS-1.5)
-	if fallbackSS == preSS && targetT > 0 {
-		fallbackSS = 0
-	}
-	err2 := runFFmpeg(
-		"-analyzeduration", "8000000", "-probesize", "10000000",
-		"-ss", fmt.Sprintf("%.3f", fallbackSS), "-i", probe.Path,
-		"-map", vSpec, "-vf", filterChain+",format=rgb24", "-frames:v", "1", "-an", "-sn",
-		"-c:v", "png", "-compression_level", "1", outPNG,
-	)
-	if err2 == nil {
-		if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
-			return nil
-		}
-	}
-	if fallbackSS > 0 {
-		fallbackSS2 := math.Max(0, preSS-4.5)
-		if fallbackSS2 == fallbackSS {
-			fallbackSS2 = 0
-		}
-		if err3 := runFFmpeg(
-			"-analyzeduration", "8000000", "-probesize", "10000000",
-			"-ss", fmt.Sprintf("%.3f", fallbackSS2), "-i", probe.Path,
-			"-map", vSpec, "-vf", filterChain+",format=rgb24", "-frames:v", "1", "-an", "-sn",
-			"-c:v", "png", "-compression_level", "1", outPNG,
-		); err3 == nil {
-			if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
-				return nil
-			}
-		} else {
-			err2 = err3
-		}
-	}
-	if err2 != nil {
-		return err2
-	}
-	return fmt.Errorf("ffmpeg produced no frame for %s at %.3fs", filepath.Base(probe.Path), targetT)
+	_, err := extractFrameToPNGCore(probe, targetT, preMargin, filterChain, outPNG, false)
+	return err
 }
 
 func buildSceneFilenameTag(cfg StudioConfig, folderStructure, event, channel, sceneTok string, useSceneFn bool) string {
@@ -953,7 +903,6 @@ func captureFromTSBytesInternal(
 		multiMode = "single"
 	}
 	wantExtraSub := multiMode == "with_sub" || multiMode == "with_sub_nico"
-	wantExtraNico := multiMode == "with_sub_nico"
 	t0 := time.Now()
 	if preset == "" {
 		preset = "anime_ai"
@@ -1185,6 +1134,12 @@ func captureFromTSBytesInternal(
 	var baseCleanPNG []byte
 	baseCleanMod := false
 	if wantExtraSub && workImg != nil {
+		if modified || len(rawPNG) == 0 {
+			if encPNG, encErr := encodePNGFast(workImg); encErr == nil {
+				rawPNG = encPNG
+				modified = false
+			}
+		}
 		baseCleanImg = workImg
 		baseCleanPNG = rawPNG
 		baseCleanMod = modified
@@ -1357,131 +1312,32 @@ func captureFromTSBytesInternal(
 		res["_aiJob"] = aiJob
 	}
 	if wantExtraSub && baseCleanImg != nil {
-		var subImg *image.NRGBA
-		var subPNG []byte
-		var subMod bool
-		hasSub := false
-		if sSpec != "" {
-			if vAribASS := BuildShiftedARIBASS(probe, cfg, actualSubT, actualSubT, dispW, dispH); vAribASS != "" {
-				vSubDir := filepath.Join(tmpWorkDir, "v_sub")
-				if os.MkdirAll(vSubDir, 0755) == nil {
-					candImg, candPNG, candMod := burnActiveASSOrDrawtextOnStill(vSubDir, baseCleanImg, baseCleanPNG, baseCleanMod, vAribASS, "", true, dispH, cfg)
-					if candImg != nil && imagesVisiblyDiffer(baseCleanImg, candImg) {
-						hasSub = true
-						subImg = candImg
-						subPNG = candPNG
-						subMod = candMod
-					}
-				}
-			}
-		}
-
-		var nicoImg *image.NRGBA
-		var nicoPNG []byte
-		var nicoMod bool
-		hasNicoVar := false
-		if wantExtraNico {
-			capT := nicoNowFunc()
-			if liveNicoCaptureAt != nil && !liveNicoCaptureAt.IsZero() {
-				capT = *liveNicoCaptureAt
-			}
-			liveNicoList := loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, capT, probe.Duration)
-			if hasActiveNicoCommentAt(liveNicoList, actualSubT) {
-				if vNicoASS := GenerateNicoASS(liveNicoList, dispW, dispH, actualSubT, actualSubT+1.0, 0.85); vNicoASS != "" {
-					srcImg, srcPNG, srcMod := baseCleanImg, baseCleanPNG, baseCleanMod
-					if hasSub {
-						srcImg, srcPNG, srcMod = subImg, subPNG, subMod
-					}
-					vNicoDir := filepath.Join(tmpWorkDir, "v_nico")
-					if os.MkdirAll(vNicoDir, 0755) == nil {
-						candImg, candPNG, candMod, _, _ := burnASSOverlaysOnStill(vNicoDir, srcImg, srcPNG, srcMod, "", vNicoASS)
-						if candImg != nil && imagesVisiblyDiffer(srcImg, candImg) {
-							hasNicoVar = true
-							nicoImg = candImg
-							nicoPNG = candPNG
-							nicoMod = candMod
-						}
-					}
-				}
-			}
-		}
-
-		planned := planInstantCaptureVariants(multiMode, hasSub, hasNicoVar)
-		savedPaths := []string{outPath}
-		savedVariants := []string{"clean"}
-		for _, vName := range planned {
-			if vName == "clean" {
-				continue
-			}
-			var vImg *image.NRGBA
-			var vPNG []byte
-			var vMod bool
-			if vName == "sub" {
-				vImg, vPNG, vMod = subImg, subPNG, subMod
-			} else {
-				vImg, vPNG, vMod = nicoImg, nicoPNG, nicoMod
-			}
-			if vImg == nil {
-				continue
-			}
-			if cropBox != nil {
-				vImg = cropImageInMemory(vImg, cropBox)
-				vMod = true
-			}
-			if vMod || len(vPNG) == 0 {
-				var encErr error
-				vPNG, encErr = encodePNGFast(vImg)
-				if encErr != nil {
-					logMsg("[multi-cap] encode PNG failed for %s: %v", vName, encErr)
-					continue
-				}
-			}
-			vFinalPNG := ""
-			if ext != "png" {
-				vFinalPNG = filepath.Join(tmpWorkDir, "final_"+vName+".png")
-				if wErr := os.WriteFile(vFinalPNG, vPNG, 0644); wErr != nil {
-					logMsg("[multi-cap] write temp PNG failed for %s: %v", vName, wErr)
-					continue
-				}
-			}
-			vBurnSub := vName == "sub" || vName == "sub_nico"
-			vw, vh := vImg.Bounds().Dx(), vImg.Bounds().Dy()
-			var vSyncMeta *StillMetadata
-			if useEmbed && !queuedMeta {
-				vScene := AnalyzeStillScene(image.Image(vImg), cropBox != nil, preset, vBurnSub, event, "通常カット")
-				m := BuildStillMetadata(channel, event, dtCap, vw, vh, &vScene, "", nil, nil, true, "")
-				vSyncMeta = &m
-			}
-			vPath := buildVariantStillPath(outPath, "_"+vName)
-			if wErr := writeStillOutputFile(vPath, ext, vFinalPNG, vPNG, encArgs, vSyncMeta); wErr != nil {
-				logMsg("[multi-cap] write failed for %s (%s): %v", vName, vPath, wErr)
-				continue
-			}
-			if vSyncMeta == nil && useEmbed {
-				_ = os.Chtimes(vPath, dtCap, dtCap)
-			}
-			savedPaths = append(savedPaths, vPath)
-			savedVariants = append(savedVariants, vName)
-			if queuedMeta {
-				existingJobs, _ := res["_metaJobs"].([]MetaWriteJob)
-				res["_metaJobs"] = append(existingJobs, MetaWriteJob{
-					FilePath:      vPath,
-					Ext:           ext,
-					Channel:       channel,
-					Event:         event,
-					DT:            dtCap,
-					Width:         vw,
-					Height:        vh,
-					HasCrop:       cropBox != nil,
-					BurnSubtitles: vBurnSub,
-					IsLive:        true,
-					Preset:        preset,
-				})
-			}
-		}
-		res["paths"] = savedPaths
-		res["variants"] = savedVariants
-		res["count"] = len(savedPaths)
+		writeInstantCaptureVariants(instantCaptureVariantReq{
+			baseDir:           baseDir,
+			tmpWorkDir:        tmpWorkDir,
+			outPath:           outPath,
+			ext:               ext,
+			channel:           channel,
+			event:             event,
+			preset:            preset,
+			dispW:             dispW,
+			dispH:             dispH,
+			actualSubT:        actualSubT,
+			multiMode:         multiMode,
+			sSpec:             sSpec,
+			cfg:               cfg,
+			probe:             probe,
+			encArgs:           encArgs,
+			cropBox:           cropBox,
+			dtCap:             dtCap,
+			useEmbed:          useEmbed,
+			queuedMeta:        queuedMeta,
+			liveNicoCaptureAt: liveNicoCaptureAt,
+			baseCleanImg:      baseCleanImg,
+			baseCleanPNG:      baseCleanPNG,
+			baseCleanMod:      baseCleanMod,
+			res:               res,
+		})
 	}
 
 	if asyncEnhance {
@@ -1513,6 +1369,144 @@ func captureFromTSBytesInternal(
 		}
 	}
 	return res, nil
+}
+
+type instantCaptureVariantReq struct {
+	baseDir, tmpWorkDir, outPath, ext, channel, event, preset string
+	dispW, dispH                                              int
+	actualSubT                                                float64
+	multiMode, sSpec                                          string
+	cfg                                                       StudioConfig
+	probe                                                     MediaProbe
+	encArgs                                                   []string
+	cropBox                                                   *CropBox
+	dtCap                                                     time.Time
+	useEmbed, queuedMeta                                      bool
+	liveNicoCaptureAt                                         *time.Time
+	baseCleanImg                                              *image.NRGBA
+	baseCleanPNG                                              []byte
+	baseCleanMod                                              bool
+	res                                                       map[string]any
+}
+
+func writeInstantCaptureVariants(req instantCaptureVariantReq) {
+	var subImg *image.NRGBA
+	var subPNG []byte
+	var subMod bool
+	hasSub := false
+	if req.sSpec != "" {
+		if vAribASS := BuildShiftedARIBASS(req.probe, req.cfg, req.actualSubT, req.actualSubT, req.dispW, req.dispH); vAribASS != "" {
+			vSubDir := filepath.Join(req.tmpWorkDir, "v_sub")
+			if os.MkdirAll(vSubDir, 0755) == nil {
+				candImg, candPNG, candMod := burnActiveASSOrDrawtextOnStill(vSubDir, req.baseCleanImg, req.baseCleanPNG, req.baseCleanMod, vAribASS, "", true, req.dispH, req.cfg)
+				if candImg != nil && imagesVisiblyDiffer(req.baseCleanImg, candImg) {
+					hasSub = true
+					subImg, subPNG, subMod = candImg, candPNG, candMod
+				}
+			}
+		}
+	}
+
+	var nicoImg *image.NRGBA
+	var nicoPNG []byte
+	var nicoMod bool
+	hasNicoVar := false
+	if req.multiMode == "with_sub_nico" {
+		capT := nicoNowFunc()
+		if req.liveNicoCaptureAt != nil && !req.liveNicoCaptureAt.IsZero() {
+			capT = *req.liveNicoCaptureAt
+		}
+		liveNicoList := loadLiveLocalNicoCommentsAt(req.baseDir, req.cfg, req.channel, req.event, capT, req.probe.Duration)
+		if hasActiveNicoCommentAt(liveNicoList, req.actualSubT) {
+			if vNicoASS := GenerateNicoASS(liveNicoList, req.dispW, req.dispH, req.actualSubT, req.actualSubT+1.0, 0.85); vNicoASS != "" {
+				srcImg, srcPNG, srcMod := req.baseCleanImg, req.baseCleanPNG, req.baseCleanMod
+				if hasSub {
+					srcImg, srcPNG, srcMod = subImg, subPNG, subMod
+				}
+				vNicoDir := filepath.Join(req.tmpWorkDir, "v_nico")
+				if os.MkdirAll(vNicoDir, 0755) == nil {
+					candImg, candPNG, candMod, _, _ := burnASSOverlaysOnStill(vNicoDir, srcImg, srcPNG, srcMod, "", vNicoASS)
+					if candImg != nil && imagesVisiblyDiffer(srcImg, candImg) {
+						hasNicoVar = true
+						nicoImg, nicoPNG, nicoMod = candImg, candPNG, candMod
+					}
+				}
+			}
+		}
+	}
+
+	planned := planInstantCaptureVariants(req.multiMode, hasSub, hasNicoVar)
+	savedPaths := []string{req.outPath}
+	savedVariants := []string{"clean"}
+	for _, vName := range planned {
+		if vName == "clean" {
+			continue
+		}
+		vImg, vPNG, vMod := nicoImg, nicoPNG, nicoMod
+		if vName == "sub" {
+			vImg, vPNG, vMod = subImg, subPNG, subMod
+		}
+		if vImg == nil {
+			continue
+		}
+		if req.cropBox != nil {
+			vImg = cropImageInMemory(vImg, req.cropBox)
+			vMod = true
+		}
+		if vMod || len(vPNG) == 0 {
+			var encErr error
+			vPNG, encErr = encodePNGFast(vImg)
+			if encErr != nil {
+				logMsg("[multi-cap] encode PNG failed for %s: %v", vName, encErr)
+				continue
+			}
+		}
+		vFinalPNG := ""
+		if req.ext != "png" {
+			vFinalPNG = filepath.Join(req.tmpWorkDir, "final_"+vName+".png")
+			if wErr := os.WriteFile(vFinalPNG, vPNG, 0644); wErr != nil {
+				logMsg("[multi-cap] write temp PNG failed for %s: %v", vName, wErr)
+				continue
+			}
+		}
+		vBurnSub := vName == "sub" || vName == "sub_nico"
+		vw, vh := vImg.Bounds().Dx(), vImg.Bounds().Dy()
+		var vSyncMeta *StillMetadata
+		if req.useEmbed && !req.queuedMeta {
+			vScene := AnalyzeStillScene(image.Image(vImg), req.cropBox != nil, req.preset, vBurnSub, req.event, "通常カット")
+			m := BuildStillMetadata(req.channel, req.event, req.dtCap, vw, vh, &vScene, "", nil, nil, true, "")
+			vSyncMeta = &m
+		}
+		vPath := buildVariantStillPath(req.outPath, "_"+vName)
+		if wErr := writeStillOutputFile(vPath, req.ext, vFinalPNG, vPNG, req.encArgs, vSyncMeta); wErr != nil {
+			logMsg("[multi-cap] write failed for %s (%s): %v", vName, vPath, wErr)
+			continue
+		}
+		if vSyncMeta == nil && req.useEmbed {
+			_ = os.Chtimes(vPath, req.dtCap, req.dtCap)
+		}
+		savedPaths = append(savedPaths, vPath)
+		savedVariants = append(savedVariants, vName)
+		if req.queuedMeta {
+			existingJobs, _ := req.res["_metaJobs"].([]MetaWriteJob)
+			req.res["_metaJobs"] = append(existingJobs, MetaWriteJob{
+				FilePath:      vPath,
+				Ext:           req.ext,
+				Channel:       req.channel,
+				Event:         req.event,
+				DT:            req.dtCap,
+				Width:         vw,
+				Height:        vh,
+				HasCrop:       req.cropBox != nil,
+				BurnSubtitles: vBurnSub,
+				IsLive:        true,
+				Preset:        req.preset,
+			})
+		}
+	}
+	req.res["paths"] = savedPaths
+	req.res["variants"] = savedVariants
+	req.res["count"] = len(savedPaths)
 }
 
 func ExportStill(

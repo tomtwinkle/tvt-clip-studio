@@ -1066,10 +1066,6 @@ func (s *StudioServer) resolveSessionState(instanceID int, reqPath string) (*Ses
 	return nil, nil
 }
 
-func (s *StudioServer) loadMedia(instanceID int, path, channel, event string, serviceID, videoPID int, mode string, focusWindow bool, trimInOff, trimOutOff *float64) (*SessionState, error) {
-	return s.loadMediaWithEventText(instanceID, path, channel, event, "", serviceID, videoPID, mode, focusWindow, trimInOff, trimOutOff)
-}
-
 func (s *StudioServer) loadMediaWithEventText(instanceID int, path, channel, event, eventText string, serviceID, videoPID int, mode string, focusWindow bool, trimInOff, trimOutOff *float64) (*SessionState, error) {
 	existing := s.resolveExistingPath(path)
 	if existing == "" {

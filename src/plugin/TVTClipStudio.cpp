@@ -38,7 +38,6 @@ constexpr UINT CMD_QUICK_CLIP = 5;
 constexpr UINT CMD_TOGGLE_MARK = 6;
 constexpr UINT CMD_TOGGLE_AUTO_CAPTURE = 7;
 constexpr UINT CMD_TOGGLE_AUTO_SCENE = 8;
-constexpr UINT CMD_INSTANT_CAPTURE_SUBTITLE = 9;
 
 struct PluginConfig {
     int ringBufferMB = 6144;
@@ -99,7 +98,6 @@ enum class JobKind {
     LoadStudio,
     LoadPicker,
     InstantCapture,
-    InstantCaptureSubtitle,
     QuickClip,
     LoadMarked,
     AutoCapture,
@@ -369,24 +367,14 @@ void LoadConfig() {
     size_t slash = fullPath.find_last_of(L"\\/");
     g_dllDir = (slash != std::wstring::npos) ? fullPath.substr(0, slash) : L".";
 
+    ReloadDynamicConfig();
+
     std::wstring iniPath = g_dllDir + L"\\TVTClipStudio.ini";
-    g_cfg.ringBufferMB = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"RingBufferMB", 6144, iniPath.c_str()), 64, 8192);
-    g_cfg.maxRewindMinutes = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"MaxRewindMinutes", 30, iniPath.c_str()), 1, 30);
-    g_cfg.defaultDumpSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"DefaultDumpSeconds", 300, iniPath.c_str()), 5, 1800);
-    g_cfg.quickClipSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"QuickClipSeconds", 30, iniPath.c_str()), 3, 1800);
-    g_cfg.instantCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"InstantCaptureSeconds", 2, iniPath.c_str()), 1, 30);
-    g_cfg.subtitleCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"SubtitleCaptureSeconds", 12, iniPath.c_str()), 2, 30);
-    g_cfg.burstCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"BurstCaptureSeconds", 3, iniPath.c_str()), 1, 30);
     g_cfg.serverPort = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"ServerPort", 48099, iniPath.c_str()), 1024, 65535);
     g_cfg.autoStartServer = GetPrivateProfileIntW(L"Settings", L"AutoStartServer", 1, iniPath.c_str()) != 0 ? 1 : 0;
-    g_cfg.maxTempFiles = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"MaxTempFiles", 10, iniPath.c_str()), 2, 100);
-    g_cfg.autoCaptureIntervalMs = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"AutoCaptureIntervalMs", 2000, iniPath.c_str()), 500, 60000);
     g_cfg.autoCaptureStopOnChannelChange = GetPrivateProfileIntW(L"Settings", L"AutoCaptureStopOnChannelChange", 0, iniPath.c_str()) != 0 ? 1 : 0;
 
     wchar_t buf[MAX_PATH]{};
-    GetPrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"single", buf, MAX_PATH, iniPath.c_str());
-    g_cfg.instantCaptureMode = buf;
-    ApplyConfigToAtomics();
     GetPrivateProfileStringW(L"Settings", L"AutoCaptureMode", L"interval", buf, MAX_PATH, iniPath.c_str());
     g_cfg.autoCaptureMode = buf;
 
@@ -1056,7 +1044,9 @@ DumpMetadata GetCachedMetadata() {
 }
 
 std::string BuildMetaJson(const DumpMetadata& m, bool isAuto, const std::string& autoMode, bool burnSubtitles = false) {
-    std::string j = "{";
+    std::string j;
+    j.reserve(256);
+    j += "{";
     j += "\"instanceId\":" + std::to_string(g_instanceId) + ",";
     j += "\"channelName\":\"" + JsonEscape(WideToUtf8(m.channelName)) + "\",";
     j += "\"eventName\":\"" + JsonEscape(WideToUtf8(m.eventName)) + "\",";
@@ -1099,24 +1089,21 @@ void WorkerMain() {
             continue;
         }
 
-        if (job.kind == JobKind::InstantCapture || job.kind == JobKind::InstantCaptureSubtitle || job.kind == JobKind::AutoCapture) {
+        if (job.kind == JobKind::InstantCapture || job.kind == JobKind::AutoCapture) {
             bool isAuto = (job.kind == JobKind::AutoCapture);
-            bool burnSub = (job.kind == JobKind::InstantCaptureSubtitle);
             if (!EnsureServerRunning()) {
                 if (isAuto) g_autoInFlight.store(false);
                 continue;
             }
             std::vector<uint8_t> flatData = FlattenSlice(job.tsSlice);
-            std::string metaJson = BuildMetaJson(job.meta, isAuto, job.autoMode, burnSub);
-            const wchar_t* endpoint = burnSub ? L"/api/capture_subtitle_bytes" : L"/api/capture_bytes";
-            DWORD timeoutMs = (burnSub || (!isAuto && g_instantCaptureMulti.load())) ? 25000 : 15000;
-            bool ok = HttpPostBinary(endpoint, flatData, metaJson, timeoutMs);
+            std::string metaJson = BuildMetaJson(job.meta, isAuto, job.autoMode);
+            DWORD timeoutMs = (!isAuto && g_instantCaptureMulti.load()) ? 25000 : 15000;
+            bool ok = HttpPostBinary(L"/api/capture_bytes", flatData, metaJson, timeoutMs);
             if (isAuto) {
                 g_autoInFlight.store(false);
             } else {
-                std::wstring label = burnSub ? L"capture_subtitle_bytes" : L"capture_bytes";
                 WriteLog(ok ? L"INFO" : L"ERROR",
-                         std::wstring(L"Zero-disk ") + label + (ok ? L" OK (" : L" FAILED (") +
+                         std::wstring(L"Zero-disk capture_bytes") + (ok ? L" OK (" : L" FAILED (") +
                          std::to_wstring(flatData.size()) + L" bytes)");
             }
             continue;
@@ -1335,8 +1322,7 @@ void RegisterCommands() {
     const CmdDef cmds[] = {
         {CMD_OPEN_STUDIO,      L"OpenStudio",      L"TVT Clip Studio を開く (設定秒数)",         L"設定時間分 (初期5分) のTSから静止画/GIF/パノラマ/動画切り出しスタジオを開く"},
         {CMD_OPEN_STUDIO_FULL, L"OpenStudioFull",  L"TVT Clip Studio を開く (全バッファ・最大30分)", L"リングバッファ全体 (最大30分) のTSからスタジオを開く"},
-        {CMD_INSTANT_CAPTURE,          L"InstantCapture",         L"即座に最高画質PNG保存",                 L"最新最良フレームを無劣化PNG保存 (オプションで字幕/コメント同時保存可・クリップボード非保存)"},
-        {CMD_INSTANT_CAPTURE_SUBTITLE, L"InstantCaptureSubtitle", L"即座にARIB字幕付きPNG保存",           L"直近12秒のTSから最新フレームにARIB字幕を焼き付けて無劣化PNG保存 (クリップボード非保存)"},
+        {CMD_INSTANT_CAPTURE,          L"InstantCapture",         L"即座に画像保存",                       L"最新最良フレームを無劣化PNG保存 (オプションで字幕/コメント同時保存可・クリップボード非保存)"},
         {CMD_BURST_CAPTURE,    L"BurstCapture",    L"ベストフレーム連続ピッカーを開く",         L"直近3秒を60fps連写展開してベストショットを選択"},
         {CMD_QUICK_CLIP,       L"QuickClip",       L"クイック動画切り出し (直近30秒 NVENC)",      L"直近30秒をGPU超高速NVENC 60fps MP4で保存"},
         {CMD_TOGGLE_MARK,         L"ToggleMark",           L"リアルタイム区間マーク開始/終了",           L"1回目でIN点、2回目でOUT点を記録してStudioへ送る"},
@@ -1395,7 +1381,6 @@ LRESULT CALLBACK EventCallback(TVTest::EventCode Event, LPARAM lParam1, LPARAM /
                 case CMD_OPEN_STUDIO:         EnqueueDump(JobKind::LoadStudio, g_cfg.defaultDumpSeconds); return TRUE;
                 case CMD_OPEN_STUDIO_FULL:    EnqueueDump(JobKind::LoadStudio, 0); return TRUE;
                 case CMD_INSTANT_CAPTURE:          EnqueueDump(JobKind::InstantCapture, EffectiveInstantCaptureSeconds(g_cfg)); return TRUE;
-                case CMD_INSTANT_CAPTURE_SUBTITLE: EnqueueDump(JobKind::InstantCaptureSubtitle, g_cfg.subtitleCaptureSeconds); return TRUE;
                 case CMD_BURST_CAPTURE:       EnqueueDump(JobKind::LoadPicker, g_cfg.burstCaptureSeconds); return TRUE;
                 case CMD_QUICK_CLIP:          EnqueueDump(JobKind::QuickClip, g_cfg.quickClipSeconds); return TRUE;
                 case CMD_TOGGLE_MARK:         HandleToggleMark(); return TRUE;

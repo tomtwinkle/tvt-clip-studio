@@ -121,9 +121,13 @@
     } catch (_) {}
   }
 
+  function normalizeEnum(val, allowed, fallback) {
+    const s = String(val || "").trim().toLowerCase();
+    return allowed.includes(s) ? s : fallback;
+  }
+
   function getCKeyCaptureMode() {
-    const raw = (el("cfgCKeyCaptureMode")?.value || state.settings?.cKeyCaptureMode || "nico_arib").toLowerCase();
-    return (raw === "arib" || raw === "nico" || raw === "nico_arib") ? raw : "nico_arib";
+    return normalizeEnum(el("cfgCKeyCaptureMode")?.value || state.settings?.cKeyCaptureMode, ["arib", "nico", "nico_arib"], "nico_arib");
   }
 
   function syncCKeyActionLabels() {
@@ -136,26 +140,19 @@
       nico: "ニコニコ字幕付き静止画を保存 (オプションで変更可・クリップボード非保存)",
       nico_arib: "字幕+ニコニコ字幕付き静止画を保存 (オプションで変更可・クリップボード非保存)",
     };
-    const tvtDescMap = {
-      arib: "字幕付き高画質キャプチャ (オプションで変更可・クリップボード非保存)",
-      nico: "ニコニコ字幕付き高画質キャプチャ (オプションで変更可・クリップボード非保存)",
-      nico_arib: "字幕+ニコニコ字幕付き高画質キャプチャ (オプションで変更可・クリップボード非保存)",
-    };
     if (el("shortcutDescStudioC")) el("shortcutDescStudioC").textContent = studioDescMap[mode];
-    if (el("shortcutDescTvtC")) el("shortcutDescTvtC").textContent = tvtDescMap[mode];
   }
 
   function getInstantCaptureMode() {
-    const raw = (el("cfgInstantCaptureMode")?.value || state.settings?.instantCaptureMode || "single").toLowerCase();
-    return (raw === "single" || raw === "with_sub" || raw === "with_sub_nico") ? raw : "single";
+    return normalizeEnum(el("cfgInstantCaptureMode")?.value || state.settings?.instantCaptureMode, ["single", "with_sub", "with_sub_nico"], "single");
   }
 
   function syncInstantCaptureLabels() {
     const mode = getInstantCaptureMode();
     const descMap = {
-      single: "通常PNGを1枚保存 (オプションで同時保存可・クリップボード非保存)",
-      with_sub: "通常・字幕付きPNGを同時保存 (字幕なしは1枚・クリップボード非保存)",
-      with_sub_nico: "通常・字幕付き・字幕+ニコニココメント付きPNGを同時保存 (なし時は自動省略・クリップボード非保存)",
+      single: "即座に画像保存: 通常1枚 (オプションで同時保存可・クリップボード非保存)",
+      with_sub: "即座に画像保存: 通常・字幕付きを同時保存 (字幕なしは1枚・クリップボード非保存)",
+      with_sub_nico: "即座に画像保存: 通常・字幕付き・字幕+ニコニココメント付きを同時保存 (なし時は自動省略・クリップボード非保存)",
     };
     if (el("shortcutDescTvtV")) el("shortcutDescTvtV").textContent = descMap[mode];
   }
@@ -2111,12 +2108,10 @@
     if (el("cfgSubtitleFontColor")) el("cfgSubtitleFontColor").value = (settings.subtitleFontColor || "#ffffff").toLowerCase();
     if (el("cfgSubtitleBgOpacity")) el("cfgSubtitleBgOpacity").value = String(Math.round((settings.subtitleBgOpacity ?? 0.68) * 100));
     if (el("cfgCKeyCaptureMode")) {
-      const m = String(settings.cKeyCaptureMode || "nico_arib").toLowerCase();
-      el("cfgCKeyCaptureMode").value = (m === "arib" || m === "nico" || m === "nico_arib") ? m : "nico_arib";
+      el("cfgCKeyCaptureMode").value = normalizeEnum(settings.cKeyCaptureMode, ["arib", "nico", "nico_arib"], "nico_arib");
     }
     if (el("cfgInstantCaptureMode")) {
-      const im = String(settings.instantCaptureMode || "single").toLowerCase();
-      el("cfgInstantCaptureMode").value = (im === "single" || im === "with_sub" || im === "with_sub_nico") ? im : "single";
+      el("cfgInstantCaptureMode").value = normalizeEnum(settings.instantCaptureMode, ["single", "with_sub", "with_sub_nico"], "single");
     }
     syncCKeyActionLabels();
     syncInstantCaptureLabels();

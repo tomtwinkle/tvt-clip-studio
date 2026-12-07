@@ -335,15 +335,6 @@ func encodeUTF16LE(s string) []byte {
 	return out
 }
 
-func encodeUTF16BE(s string) []byte {
-	u := utf16.Encode([]rune(s))
-	out := make([]byte, len(u)*2)
-	for i, c := range u {
-		binary.BigEndian.PutUint16(out[i*2:], c)
-	}
-	return out
-}
-
 type tiffEntry struct {
 	tag   uint16
 	typ   uint16 // 1=BYTE, 2=ASCII, 4=LONG, 7=UNDEFINED

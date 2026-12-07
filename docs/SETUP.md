@@ -148,7 +148,7 @@ TVTest の **「設定」→「プラグイン」** で `TVTClipStudio.tvtp` に
 
 | コマンド ID (`TVTClipStudio.tvtp:<ID>`) | 日本語メニュー名 | 推奨キー | 動作 |
 | --- | --- | --- | --- |
-| `InstantCapture` | 即座に最高画質PNG保存+コピー | `V` | 直近 `InstantCaptureSeconds` 秒の最良フレームを無劣化 PNG 保存＆クリップボードへコピー |
+| `InstantCapture` | 即座に画像保存 | `V` | 直近 `InstantCaptureSeconds` 秒（2〜3枚同時保存時は `SubtitleCaptureSeconds` 秒）の最良フレームを無劣化 PNG 保存 (クリップボード非保存) |
 | `OpenStudio` | TVT Clip Studio を開く (設定秒数) | `X` | 直近 `DefaultDumpSeconds` 秒の TS をダンプし Studio UI を開く |
 | `OpenStudioFull` | TVT Clip Studio を開く (全バッファ) | `Shift+X` | `RingBufferMB` / `MaxRewindMinutes` の範囲で保持中のリングバッファ全体を Studio UI で開く |
 | `QuickClip` | クイック動画切り出し (NVENC) | `Ctrl+X` | 直近 `QuickClipSeconds` 秒を MP4 で即保存 |

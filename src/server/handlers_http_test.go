@@ -164,25 +164,32 @@ func TestHTTPRoutes_StaticHealthStateAndClients(t *testing.T) {
 func TestHTTPRoutes_CaptureBytesValidationAndMeta(t *testing.T) {
 	_, h, _ := setupHTTPTestServer(t, false)
 
-	for _, ep := range []string{"/api/capture_bytes", "/api/capture_subtitle_bytes"} {
-		// Empty body -> 400
-		req := httptest.NewRequest(http.MethodPost, ep, bytes.NewReader(nil))
-		req.Header.Set("X-TVT-Meta", "!!!not-valid-base64!!!")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != 400 {
-			t.Errorf("%s empty body: status=%d, want 400", ep, rec.Code)
-		}
+	ep := "/api/capture_bytes"
+	// Empty body -> 400
+	req := httptest.NewRequest(http.MethodPost, ep, bytes.NewReader(nil))
+	req.Header.Set("X-TVT-Meta", "!!!not-valid-base64!!!")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Errorf("%s empty body: status=%d, want 400", ep, rec.Code)
+	}
 
-		// Valid base64 header, too-small TS payload -> 400 without panic
-		hdr := base64.StdEncoding.EncodeToString([]byte(`{"channelName":"CH"}`))
-		req2 := httptest.NewRequest(http.MethodPost, ep, bytes.NewReader(make([]byte, 100)))
-		req2.Header.Set("X-TVT-Meta", hdr)
-		rec2 := httptest.NewRecorder()
-		h.ServeHTTP(rec2, req2)
-		if rec2.Code != 400 {
-			t.Errorf("%s tiny body: status=%d, want 400", ep, rec2.Code)
-		}
+	// Valid base64 header, too-small TS payload -> 400 without panic
+	hdr := base64.StdEncoding.EncodeToString([]byte(`{"channelName":"CH"}`))
+	req2 := httptest.NewRequest(http.MethodPost, ep, bytes.NewReader(make([]byte, 100)))
+	req2.Header.Set("X-TVT-Meta", hdr)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != 400 {
+		t.Errorf("%s tiny body: status=%d, want 400", ep, rec2.Code)
+	}
+
+	// Removed legacy endpoint /api/capture_subtitle_bytes should not route
+	reqRem := httptest.NewRequest(http.MethodPost, "/api/capture_subtitle_bytes", bytes.NewReader(nil))
+	recRem := httptest.NewRecorder()
+	h.ServeHTTP(recRem, reqRem)
+	if recRem.Code != http.StatusNotFound {
+		t.Errorf("removed /api/capture_subtitle_bytes: status=%d, want 404", recRem.Code)
 	}
 }
 

@@ -319,7 +319,7 @@ void test_tvtest_abi_exports() {
     TEST_ASSERT_EQ(TVTGetPluginInfo(&info), TRUE);
     TEST_ASSERT_EQ(info.Type, static_cast<DWORD>(TVTest::PLUGIN_TYPE_NORMAL));
     TEST_ASSERT_EQ(wcscmp(info.pszPluginName, L"TVT Clip Studio"), 0);
-    TEST_ASSERT_EQ(CMD_INSTANT_CAPTURE_SUBTITLE, static_cast<UINT>(9));
+    TEST_ASSERT_EQ(CMD_INSTANT_CAPTURE, static_cast<UINT>(3));
 }
 
 } // namespace

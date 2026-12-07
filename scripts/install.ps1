@@ -38,7 +38,6 @@ $RepoRoot = Split-Path -Parent $ScriptDir
 
 $RecommendedAccelerators = @(
     @{ Cmd = "TVTClipStudio.tvtp:InstantCapture";         Key = 86;  Mod = 0; Label = "V" },
-    @{ Cmd = "TVTClipStudio.tvtp:InstantCaptureSubtitle"; Key = 67;  Mod = 0; Label = "C" },
     @{ Cmd = "TVTClipStudio.tvtp:OpenStudio";             Key = 88;  Mod = 0; Label = "X" },
     @{ Cmd = "TVTClipStudio.tvtp:OpenStudioFull";         Key = 88;  Mod = 4; Label = "Shift+X" },
     @{ Cmd = "TVTClipStudio.tvtp:QuickClip";              Key = 88;  Mod = 2; Label = "Ctrl+X" },

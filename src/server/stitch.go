@@ -1105,13 +1105,6 @@ func extractFullResKeyframesPPM(
 	return frames, nil
 }
 
-func boolInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
 func rgbToDownsampledGray(f rgbFrame, step int) grayFrame {
 	gw := f.W / step
 	gh := f.H / step

@@ -30,10 +30,6 @@ func loadLiveLocalNicoCommentsAt(baseDir string, cfg StudioConfig, channel, even
 	return list
 }
 
-func loadLiveLocalNicoComments(cfg StudioConfig, channel, event string) []NicoComment {
-	return loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, nicoNowFunc(), 10.0)
-}
-
 func decodeTVTMetaHeader(r *http.Request) map[string]any {
 	meta := map[string]any{}
 	if hdr := r.Header.Get("X-TVT-Meta"); hdr != "" {
@@ -73,21 +69,15 @@ func extractResultPaths(res map[string]any) []string {
 	return nil
 }
 
-func formatVariantSummaryLabel(variants []string) string {
-	var labels []string
-	for _, v := range variants {
-		switch v {
-		case "clean":
-			labels = append(labels, "通常")
-		case "sub":
-			labels = append(labels, "字幕")
-		case "nico":
-			labels = append(labels, "コメント")
-		case "sub_nico":
-			labels = append(labels, "字幕+コメント")
+func formatCaptureToast(prefix string, res map[string]any, paths []string) string {
+	if len(paths) > 1 {
+		variants, _ := res["variants"].([]string)
+		if vLabel := formatVariantSummaryLabel(variants); vLabel != "" {
+			return fmt.Sprintf("%s (%d枚: %s, %vs): %s", prefix, len(paths), vLabel, res["elapsedSec"], res["path"])
 		}
+		return fmt.Sprintf("%s (%d枚, %vs): %s", prefix, len(paths), res["elapsedSec"], res["path"])
 	}
-	return strings.Join(labels, "/")
+	return fmt.Sprintf("%s (%vs): %s", prefix, res["elapsedSec"], res["path"])
 }
 
 func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
@@ -160,32 +150,16 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		}
 		s.enqueueMetadataAndAI(res, instID, false)
 		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
-		msg := fmt.Sprintf("静止画保存 (%vs): %s", res["elapsedSec"], res["path"])
-		if len(savedPaths) > 1 {
-			variants, _ := res["variants"].([]string)
-			if vLabel := formatVariantSummaryLabel(variants); vLabel != "" {
-				msg = fmt.Sprintf("静止画保存 (%d枚: %s, %vs): %s", len(savedPaths), vLabel, res["elapsedSec"], res["path"])
-			} else {
-				msg = fmt.Sprintf("静止画保存 (%d枚, %vs): %s", len(savedPaths), res["elapsedSec"], res["path"])
-			}
-		}
 		s.broadcast(instID, map[string]any{
 			"type":    "toast",
 			"source":  "instant",
-			"message": msg,
+			"message": formatCaptureToast("静止画保存", res, savedPaths),
 			"result":  res,
 		})
 		writeJSON(w, 200, res)
 	})
 
-	mux.HandleFunc("/api/capture_bytes", func(w http.ResponseWriter, r *http.Request) {
-		s.handleCaptureBytes(w, r, false)
-	})
-
-	mux.HandleFunc("/api/capture_subtitle_bytes", func(w http.ResponseWriter, r *http.Request) {
-		// Dedicated endpoint for TVTest [C] key: captures with configured overlay mode (ARIB/Nico/Both), without touching clipboard.
-		s.handleCaptureBytes(w, r, true)
-	})
+	mux.HandleFunc("/api/capture_bytes", s.handleCaptureBytes)
 
 	mux.HandleFunc("/api/auto_status", func(w http.ResponseWriter, r *http.Request) {
 		body := readJSONBody(r)
@@ -569,7 +543,24 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 	})
 }
 
-func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request, isCKey bool) {
+func formatVariantSummaryLabel(variants []string) string {
+	var labels []string
+	for _, v := range variants {
+		switch v {
+		case "clean":
+			labels = append(labels, "通常")
+		case "sub":
+			labels = append(labels, "字幕")
+		case "nico":
+			labels = append(labels, "コメント")
+		case "sub_nico":
+			labels = append(labels, "字幕+コメント")
+		}
+	}
+	return strings.Join(labels, "/")
+}
+
+func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request) {
 	meta := decodeTVTMetaHeader(r)
 	tsBytes, err := io.ReadAll(io.LimitReader(r.Body, 96*1024*1024))
 	if err != nil || len(tsBytes) < 188*10 {
@@ -583,11 +574,8 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	s.mu.RUnlock()
 	captureAt := nicoNowFunc()
 
-	isAuto := !isCKey && jsonBool(meta, "isAuto", false)
-	autoMode := "interval"
-	if !isCKey {
-		autoMode = jsonStr(meta, "autoMode", cfg.AutoCaptureMode)
-	}
+	isAuto := jsonBool(meta, "isAuto", false)
+	autoMode := jsonStr(meta, "autoMode", cfg.AutoCaptureMode)
 	preset := jsonStr(meta, "preset", "")
 	if preset == "" {
 		if isAuto {
@@ -596,17 +584,13 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 			preset = cfg.CapturePreset
 		}
 	}
-	// Pressing V/C alone must NOT copy to clipboard; require explicitClipboard=true
+	// Pressing instant capture alone must NOT copy to clipboard; require explicitClipboard=true
 	copyClip := false
 	if !isAuto {
 		copyClip = jsonBool(meta, "explicitClipboard", false)
 	}
 	burnSub := jsonBool(meta, "burnSubtitles", false)
 	burnNico := jsonBool(meta, "burnNicoComments", false)
-	cKeyMode := ""
-	if isCKey {
-		burnSub, burnNico, cKeyMode = ResolveCKeyCaptureMode(cfg.CKeyCaptureMode)
-	}
 	suppressLogos := jsonBool(meta, "suppressLogos", cfg.SuppressLogos)
 	var orgPtr *bool
 	if v, ok := meta["organizeByProgram"]; ok && v != nil {
@@ -624,7 +608,7 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	if burnNico {
 		t := captureAt
 		liveNicoAt = &t
-	} else if !isAuto && !isCKey && !burnSub {
+	} else if !isAuto && !burnSub {
 		multiMode = NormalizeInstantCaptureMode(cfg.InstantCaptureMode)
 		if multiMode == "with_sub_nico" {
 			t := captureAt
@@ -680,28 +664,14 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 		return
 	}
 	res["previewUrl"] = s.registerOutputToken(res["path"].(string))
-	toastPrefix := "高画質キャプチャ"
-	switch cKeyMode {
-	case "arib":
+	toastPrefix := "即座に画像保存"
+	if burnSub {
 		toastPrefix = "字幕付きキャプチャ"
-	case "nico":
-		toastPrefix = "ニコニコ字幕付きキャプチャ"
-	case "nico_arib":
-		toastPrefix = "字幕+ニコニコ字幕付きキャプチャ"
-	}
-	msg := fmt.Sprintf("%s (%vs): %s", toastPrefix, res["elapsedSec"], res["path"])
-	if len(savedPaths) > 1 {
-		variants, _ := res["variants"].([]string)
-		if vLabel := formatVariantSummaryLabel(variants); vLabel != "" {
-			msg = fmt.Sprintf("%s (%d枚: %s, %vs): %s", toastPrefix, len(savedPaths), vLabel, res["elapsedSec"], res["path"])
-		} else {
-			msg = fmt.Sprintf("%s (%d枚, %vs): %s", toastPrefix, len(savedPaths), res["elapsedSec"], res["path"])
-		}
 	}
 	s.broadcast(instID, map[string]any{
 		"type":    "toast",
 		"source":  "instant",
-		"message": msg,
+		"message": formatCaptureToast(toastPrefix, res, savedPaths),
 		"result":  res,
 	})
 	writeJSON(w, 200, res)

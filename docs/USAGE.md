@@ -7,7 +7,7 @@ TVT Clip Studio の各機能（スタジオ編集・パノラマ結合・アニ�
 ## 1. 基本ワークフロー（TVTest 連携・単体起動）
 
 1. **TVTest から呼び出す**
-   - 視聴中に `V`（即座に高画質 PNG 保存＋クリップボードコピー）、`X`（設定秒数分の直近 TS を Studio で開く）、`Shift+X`（リングバッファ全体を Studio で開く）、`Z`（IN→OUT 区間マーク）などを押します。
+   - 視聴中に `V`（即座に画像保存）、`X`（設定秒数分の直近 TS を Studio で開く）、`Shift+X`（リングバッファ全体を Studio で開く）、`Z`（IN→OUT 区間マーク）などを押します。
    - 初回呼び出し時に `Studio\tvtclipstudio.exe` がバックグラウンドで自動起動し、既定ブラウザ（または Microsoft Edge アプリウィンドウ）で Studio UI が開きます。
 2. **録画済み TS / MP4 ファイルを直接開く**
    - TVTest 無しで `Launch_ClipStudio_Only.bat` を起動し、ヘッダーの **「ファイルを開く」**（または画面へのファイル指定）から TS / M2TS / MP4 / MKV を読み込めます。

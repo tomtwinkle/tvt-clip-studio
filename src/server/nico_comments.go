@@ -1118,7 +1118,25 @@ func buildNicoEmptyHint(baseDir string, cfg StudioConfig, jkID string, endUnix i
 
 const nicoLocalTailRefreshWindowSec int64 = 15
 
+var reSavedNicoSource = regexp.MustCompile(`"source"\s*:\s*"([^"]+)"`)
+
 func readSavedNicoSource(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	var headBuf [1024]byte
+	n, rErr := io.ReadFull(f, headBuf[:])
+	_ = f.Close()
+	if rErr == nil || rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
+		head := headBuf[:n]
+		if m := reSavedNicoSource.FindSubmatch(head); len(m) >= 2 {
+			return strings.TrimSpace(string(m[1]))
+		}
+		if n < len(headBuf) {
+			return ""
+		}
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return ""
