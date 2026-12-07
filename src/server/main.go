@@ -295,7 +295,7 @@ func (s *StudioServer) resolveNicoCommentsDetailedForSession(cfg StudioConfig, s
 	if jkID == "" {
 		jkID = ResolveJikkyoChannelID(st.EventName)
 	}
-	if p, c := LoadNicoCommentsForMedia(cfg, st.Path); len(c) > 0 {
+	if p, c := LoadNicoCommentsForMedia(cfg, st.Path); len(c) > 0 && !shouldRefreshRecentLocalNicoCache(p, st.CapturedAt, st.Probe.Duration) {
 		return NicoResolveResult{SavedPath: p, Source: "cached", Comments: c, JKID: jkID}
 	}
 

@@ -1116,6 +1116,82 @@ func buildNicoEmptyHint(baseDir string, cfg StudioConfig, jkID string, endUnix i
 	return jkID + " ローカルログ未検出 (自動取得OFF)"
 }
 
+const nicoLocalTailRefreshWindowSec int64 = 15
+
+func readSavedNicoSource(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.Source)
+}
+
+func resolveNicoLocalWindow(capturedAt string, durationSec float64) (int64, int64, bool) {
+	s := strings.TrimSpace(capturedAt)
+	if s == "" || durationSec <= 0 {
+		return 0, 0, false
+	}
+	validFormat := false
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006/01/02 15:04:05", "2006-01-02T15:04:05", time.RFC3339} {
+		if _, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			validFormat = true
+			break
+		}
+	}
+	if !validFormat {
+		return 0, 0, false
+	}
+	zeroT := 0.0
+	startDT := ResolveCaptureDateTime(s, &zeroT, durationSec)
+	endDT := startDT.Add(time.Duration(durationSec * float64(time.Second)))
+	return startDT.Unix(), endDT.Unix(), true
+}
+
+func shouldRefreshRecentLocalNicoCache(savedPath, capturedAt string, durationSec float64) bool {
+	if strings.TrimSpace(savedPath) == "" {
+		return false
+	}
+	_, endUnix, ok := resolveNicoLocalWindow(capturedAt, durationSec)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(savedPath)
+	if err != nil {
+		return false
+	}
+	if readSavedNicoSource(savedPath) != "nicojk_local" {
+		return false
+	}
+	modUnix := info.ModTime().Unix()
+	return modUnix <= endUnix+nicoLocalTailRefreshWindowSec && nicoNowFunc().Unix() > modUnix
+}
+
+func maxNicoTimeSec(list []NicoComment) float64 {
+	if len(list) == 0 {
+		return -1
+	}
+	maxT := list[0].TimeSec
+	for _, c := range list[1:] {
+		if c.TimeSec > maxT {
+			maxT = c.TimeSec
+		}
+	}
+	return maxT
+}
+
+func isNicoCommentListFresher(candidate, existing []NicoComment) bool {
+	if len(candidate) > len(existing) {
+		return true
+	}
+	return len(candidate) == len(existing) && len(candidate) > 0 && maxNicoTimeSec(candidate) > maxNicoTimeSec(existing)+0.001
+}
+
 // AutoSaveNicoCommentsDetailed locates/fetches and persists NicoNico comments for a session,
 // returning structured diagnostics on empty/error cases (cached -> sidecar -> local NicoJK -> KakoLog API -> NX-Jikkyo API).
 func AutoSaveNicoCommentsDetailed(baseDir string, cfg StudioConfig, mediaPath, channel, event, capturedAt string, durationSec float64) NicoResolveResult {
@@ -1138,6 +1214,17 @@ func AutoSaveNicoCommentsDetailed(baseDir string, cfg StudioConfig, mediaPath, c
 		if !strings.EqualFold(filepath.Clean(existingPath), filepath.Clean(persistedPath)) {
 			if sp, err := saveNicoCommentsStruct(cfg, mediaPath, channel, event, "sidecar", existing); err == nil {
 				return NicoResolveResult{SavedPath: sp, Source: "sidecar", Comments: existing, JKID: jkID}
+			}
+		} else if jkID != "" && shouldRefreshRecentLocalNicoCache(existingPath, capturedAt, durationSec) {
+			if startUnix, endUnix, ok := resolveNicoLocalWindow(capturedAt, durationSec); ok {
+				if _, localC := FindLocalNicoJKComments(baseDir, cfg, jkID, startUnix, endUnix); isNicoCommentListFresher(localC, existing) {
+					if sp, err := saveNicoCommentsStruct(cfg, mediaPath, channel, event, "nicojk_local", localC); err == nil {
+						return NicoResolveResult{SavedPath: sp, Source: "nicojk_local", Comments: localC, JKID: jkID}
+					}
+					return NicoResolveResult{SavedPath: existingPath, Source: "nicojk_local", Comments: localC, JKID: jkID}
+				} else if now := nicoNowFunc(); now.Unix() > endUnix+nicoLocalTailRefreshWindowSec {
+					_ = os.Chtimes(existingPath, now, now)
+				}
 			}
 		}
 		return NicoResolveResult{SavedPath: existingPath, Source: "cached", Comments: existing, JKID: jkID}

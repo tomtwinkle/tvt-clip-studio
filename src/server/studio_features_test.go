@@ -861,3 +861,117 @@ func TestInferCapturedAtForMedia(t *testing.T) {
 		t.Fatalf("inferCapturedAtForMedia(rec ModTime) = %q, want 2026-12-06 01:23:45", got)
 	}
 }
+
+func TestAutoSaveNicoComments_RefreshesRecentLocalTailCache(t *testing.T) {
+	stubNicoHooks(t)
+	tmpDir := t.TempDir()
+	jkDir := filepath.Join(tmpDir, "NicoJK", "jk9")
+	if err := mkdirAllTest(jkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	startDT := time.Date(2026, 12, 7, 22, 0, 0, 0, time.Local)
+	startUnix := startDT.Unix()
+	const durSec = 60.0
+	endDT := startDT.Add(time.Duration(durSec * float64(time.Second)))
+	endUnix := endDT.Unix()
+	capturedAt := endDT.Format("2006-01-02 15:04:05")
+
+	logPath := filepath.Join(jkDir, itoa64(startUnix)+".txt")
+	initialLog := `<chat date="` + itoa64(startUnix+10) + `" date_usec="0" mail="184">hello</chat>` + "\n" +
+		`<chat date="` + itoa64(startUnix+54) + `" date_usec="0" mail="184">nice</chat>` + "\n"
+	if err := writeFileTest(logPath, []byte(initialLog)); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig(tmpDir)
+	cfg.NicoCommentsDir = filepath.Join(tmpDir, "NicoComments")
+	cfg.NicoJKLogDir = filepath.Join(tmpDir, "NicoJK")
+	cfg.AutoFetchNicoComments = false
+	mediaPath := filepath.Join(tmpDir, "snap_20261207_220100_000.ts")
+
+	now1 := time.Unix(endUnix+1, 0)
+	nicoNowFunc = func() time.Time { return now1 }
+	res1 := AutoSaveNicoCommentsDetailed(tmpDir, cfg, mediaPath, "TOKYO MX", "テストアニメ", capturedAt, durSec)
+	if res1.Source != "nicojk_local" || len(res1.Comments) != 2 || res1.SavedPath == "" {
+		t.Fatalf("expected initial nicojk_local save with 2 comments, got %+v", res1)
+	}
+	if err := os.Chtimes(res1.SavedPath, now1, now1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate delayed NicoJK flush of trailing comment at duration - 1s
+	appendedLog := initialLog + `<chat date="` + itoa64(endUnix-1) + `" date_usec="250000" mail="184">tail</chat>` + "\n"
+	if err := writeFileTest(logPath, []byte(appendedLog)); err != nil {
+		t.Fatal(err)
+	}
+
+	now2 := time.Unix(endUnix+6, 0)
+	nicoNowFunc = func() time.Time { return now2 }
+
+	origBaseDir := baseDir
+	baseDir = tmpDir
+	t.Cleanup(func() { baseDir = origBaseDir })
+
+	srv := &StudioServer{cfg: cfg}
+	st := &SessionState{
+		Path:        mediaPath,
+		ChannelName: "TOKYO MX",
+		EventName:   "テストアニメ",
+		CapturedAt:  capturedAt,
+		Probe:       MediaProbe{Duration: durSec},
+	}
+	res2 := srv.resolveNicoCommentsDetailedForSession(cfg, st)
+	if res2.Source != "nicojk_local" || len(res2.Comments) != 3 || res2.Comments[2].Text != "tail" {
+		t.Fatalf("expected refreshed local tail comment, got src=%q count=%d comments=%+v", res2.Source, len(res2.Comments), res2.Comments)
+	}
+	if err := os.Chtimes(res2.SavedPath, now2, now2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Past the tail refresh window with no new comments -> returns cached and stamps mtime finalized
+	now3 := time.Unix(endUnix+30, 0)
+	nicoNowFunc = func() time.Time { return now3 }
+	res3 := AutoSaveNicoCommentsDetailed(tmpDir, cfg, mediaPath, "TOKYO MX", "テストアニメ", capturedAt, durSec)
+	if res3.Source != "cached" || len(res3.Comments) != 3 {
+		t.Fatalf("expected finalized cached result with 3 comments, got src=%q count=%d", res3.Source, len(res3.Comments))
+	}
+	info, err := os.Stat(res3.SavedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.ModTime().Unix() < now3.Unix() {
+		t.Fatalf("expected finalized mtime >= %d, got %d", now3.Unix(), info.ModTime().Unix())
+	}
+	if shouldRefreshRecentLocalNicoCache(res3.SavedPath, capturedAt, durSec) {
+		t.Fatalf("expected finalized cache not to trigger refresh")
+	}
+
+	// Empty/malformed capturedAt or non-local sources ("sidecar", manual without source) must not trigger refresh
+	if shouldRefreshRecentLocalNicoCache(res3.SavedPath, "", durSec) {
+		t.Fatalf("expected empty capturedAt not to trigger refresh")
+	}
+	sidecarMedia := filepath.Join(tmpDir, "sidecar_clip.ts")
+	spSidecar, err := saveNicoCommentsStruct(cfg, sidecarMedia, "TOKYO MX", "テストアニメ", "sidecar", res1.Comments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(spSidecar, now1, now1); err != nil {
+		t.Fatal(err)
+	}
+	nicoNowFunc = func() time.Time { return now2 }
+	if shouldRefreshRecentLocalNicoCache(spSidecar, capturedAt, durSec) {
+		t.Fatalf("expected sidecar cache not to trigger refresh")
+	}
+	manualMedia := filepath.Join(tmpDir, "manual_clip.ts")
+	spManual, _, err := SaveNicoCommentsForMedia(cfg, manualMedia, "TOKYO MX", "テストアニメ", []byte(`[{"timeSec":5,"text":"manual"}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(spManual, now1, now1); err != nil {
+		t.Fatal(err)
+	}
+	if shouldRefreshRecentLocalNicoCache(spManual, capturedAt, durSec) {
+		t.Fatalf("expected manual cache not to trigger refresh")
+	}
+}

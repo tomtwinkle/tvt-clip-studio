@@ -78,6 +78,14 @@ func TestEmbeddedStaticFS(t *testing.T) {
 	if strings.Contains(css, "linear-gradient") {
 		t.Errorf("embedded style.css must not use linear-gradient")
 	}
+
+	jsBytes, _ := fs.ReadFile(sub, "app.js")
+	js := string(jsBytes)
+	for _, wantJS := range []string{"previewNico: true", "syncPreviewNicoBounds", "getPreviewNicoTime", "translateX(-"} {
+		if !strings.Contains(js, wantJS) {
+			t.Errorf("embedded app.js missing expected token %q", wantJS)
+		}
+	}
 }
 
 func TestResolveOutputPreview_AndSSEHub(t *testing.T) {

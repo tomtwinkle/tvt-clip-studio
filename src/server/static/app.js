@@ -62,7 +62,8 @@
     activeView: "studio",
     activeOptSec: "paths",
     previewSub: false,
-    previewNico: false,
+    previewNico: true,
+    nicoTailTimer: null,
     optionsDirty: false,
   };
 
@@ -98,7 +99,12 @@
       if (el("deintSelect")) state.deint = el("deintSelect").value;
       if (el("gifQualityVal") && el("gifQuality")) el("gifQualityVal").textContent = el("gifQuality").value;
       if (el("clipCqVal") && el("clipCq")) el("clipCqVal").textContent = el("clipCq").value;
-    } catch (_) {}
+      if (typeof raw.previewSub === "boolean") state.previewSub = raw.previewSub;
+      if (typeof raw.previewNico === "boolean") state.previewNico = raw.previewNico;
+    } catch (_) {
+    } finally {
+      if (typeof syncPreviewOverlayToggles === "function") syncPreviewOverlayToggles();
+    }
   }
 
   function saveUiPrefs() {
@@ -109,6 +115,8 @@
         if (!node) continue;
         out[key] = prop === "checked" ? !!node.checked : node.value;
       }
+      out.previewSub = !!state.previewSub;
+      out.previewNico = !!state.previewNico;
       localStorage.setItem(UI_PREFS_KEY, JSON.stringify(out));
     } catch (_) {}
   }
@@ -405,7 +413,54 @@
     el("hudTime").textContent = `${fmtTime(showT)} / ${fmtTime(dur)}`;
     updatePreviewSubtitleOverlay(showT);
     syncAutoDialogue(showT);
-    updatePreviewNicoOverlay(showT);
+    updatePreviewNicoOverlay(getPreviewNicoTime());
+  }
+
+  function getPreviewNicoTime() {
+    if (state.playing || state.playingSegments) return state.t;
+    return state.displayedTime !== null ? state.displayedTime : state.t;
+  }
+
+  function syncPreviewNicoBounds() {
+    const ov = el("previewNicoOverlay");
+    const canvas = el("previewCanvas");
+    if (!ov || !canvas || canvas.clientWidth <= 0 || canvas.clientHeight <= 0) {
+      if (ov) {
+        ov.style.left = "";
+        ov.style.top = "";
+        ov.style.width = "";
+        ov.style.height = "";
+        ov.style.right = "";
+        ov.style.bottom = "";
+      }
+      return null;
+    }
+    let left = canvas.offsetLeft;
+    let top = canvas.offsetTop;
+    let width = canvas.clientWidth;
+    let height = canvas.clientHeight;
+    if (canvas.width > 0 && canvas.height > 0 && width > 0 && height > 0) {
+      const srcRatio = canvas.width / canvas.height;
+      const boxRatio = width / height;
+      if (Math.abs(srcRatio - boxRatio) > 0.002) {
+        if (srcRatio > boxRatio) {
+          const renderedH = width / srcRatio;
+          top += (height - renderedH) / 2;
+          height = renderedH;
+        } else {
+          const renderedW = height * srcRatio;
+          left += (width - renderedW) / 2;
+          width = renderedW;
+        }
+      }
+    }
+    ov.style.left = `${left.toFixed(1)}px`;
+    ov.style.top = `${top.toFixed(1)}px`;
+    ov.style.width = `${width.toFixed(1)}px`;
+    ov.style.height = `${height.toFixed(1)}px`;
+    ov.style.right = "auto";
+    ov.style.bottom = "auto";
+    return { width, height };
   }
 
   function updatePlayheadAndHud() {
@@ -424,7 +479,7 @@
     el("hudTime").textContent = `${fmtTime(showT)} / ${fmtTime(dur)}`;
     updatePreviewSubtitleOverlay(showT);
     syncAutoDialogue(showT);
-    updatePreviewNicoOverlay(showT);
+    updatePreviewNicoOverlay(getPreviewNicoTime());
   }
 
   function drawCanvas() {
@@ -457,6 +512,7 @@
     } else {
       el("hudCrop").style.display = "none";
     }
+    syncPreviewNicoBounds();
   }
 
   async function fetchFrame(t) {
@@ -488,15 +544,17 @@
         URL.revokeObjectURL(state.lastImage.src);
       }
       state.lastImage = img;
+      drawCanvas();
       if (Number.isFinite(actHdr)) {
         state.displayedTime = actHdr;
         const dur = state.probe ? Math.max(0.01, state.probe.duration) : 1.0;
         el("hudTime").textContent = `${fmtTime(actHdr)} / ${fmtTime(dur)}`;
         updatePreviewSubtitleOverlay(actHdr);
         syncAutoDialogue(actHdr);
-        updatePreviewNicoOverlay(actHdr);
+        updatePreviewNicoOverlay(getPreviewNicoTime());
+      } else {
+        updatePreviewNicoOverlay(getPreviewNicoTime());
       }
-      drawCanvas();
     } finally {
       state.frameInFlight = false;
       if (state.pendingTime !== null) {
@@ -758,6 +816,10 @@
     state.zoomAnchorT = state.t;
     state.aiAnalyzedKey = "";
     state.nicoComments = [];
+    if (state.nicoTailTimer) {
+      clearTimeout(state.nicoTailTimer);
+      state.nicoTailTimer = null;
+    }
     state.subtitleCues = [];
     state.dialogueSpans = [];
     state.dialogueManual = false;
@@ -770,6 +832,24 @@
       if (typeof refreshNicoComments === "function") refreshNicoComments();
       if (typeof refreshSubtitleCues === "function") refreshSubtitleCues();
     }, 100);
+    const parseCapMs = (str) => {
+      const s = String(str || "").trim();
+      if (!s) return NaN;
+      const m = s.match(/^(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/);
+      if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])).getTime();
+      return Date.parse(s);
+    };
+    const capMs = parseCapMs(st.capturedAt);
+    const capAgeMs = Number.isFinite(capMs) ? (Date.now() - capMs) : NaN;
+    if (Number.isFinite(capAgeMs) && capAgeMs >= -5000 && capAgeMs <= 20000) {
+      const tailPath = st.path;
+      state.nicoTailTimer = setTimeout(() => {
+        state.nicoTailTimer = null;
+        if (state.path === tailPath && typeof refreshNicoComments === "function") {
+          refreshNicoComments();
+        }
+      }, 5000);
+    }
     document.querySelectorAll(".zoom-btn").forEach((b) => {
       const active = b.dataset.zoom === "all";
       b.classList.toggle("active", active);
@@ -2240,14 +2320,22 @@
   el("btnPreviewSub")?.addEventListener("click", () => {
     state.previewSub = !state.previewSub;
     syncPreviewOverlayToggles();
+    saveUiPrefs();
     if (state.previewSub && state.subtitleCues.length === 0) refreshSubtitleCues();
     updatePreviewSubtitleOverlay(state.displayedTime !== null ? state.displayedTime : state.t);
   });
   el("btnPreviewNico")?.addEventListener("click", () => {
     state.previewNico = !state.previewNico;
     syncPreviewOverlayToggles();
-    if (state.previewNico && state.nicoComments.length === 0) refreshNicoComments();
-    updatePreviewNicoOverlay(state.displayedTime !== null ? state.displayedTime : state.t);
+    saveUiPrefs();
+    if (state.previewNico) {
+      const dur = state.probe ? Number(state.probe.duration || 0) : 0;
+      const lastT = state.nicoComments.length > 0 ? Number(state.nicoComments[state.nicoComments.length - 1]?.timeSec || 0) : -1;
+      if (state.nicoComments.length === 0 || (dur > 0 && lastT < dur - 2.0)) {
+        refreshNicoComments();
+      }
+    }
+    updatePreviewNicoOverlay(getPreviewNicoTime());
   });
   ["cfgSubtitleFontName", "cfgSubtitleFontSize", "cfgSubtitleFontColor", "cfgSubtitleBgOpacity"].forEach((id) => {
     el(id)?.addEventListener("input", () => updatePreviewSubtitleOverlay());
@@ -2464,7 +2552,11 @@
       ov.innerHTML = "";
       return;
     }
-    const t = typeof tSec === "number" ? tSec : (state.displayedTime !== null ? state.displayedTime : state.t);
+    const bounds = syncPreviewNicoBounds();
+    const canvas = el("previewCanvas");
+    const boxH = Math.max(180, (bounds && bounds.height) || (canvas && canvas.clientHeight) || 540);
+    const basePx = Math.max(12, boxH / 16.5);
+    const t = typeof tSec === "number" ? tSec : getPreviewNicoTime();
     const scrollDur = 4.2;
     const fixedDur = 3.0;
     const lanes = 11;
@@ -2477,7 +2569,7 @@
     for (const c of list) {
       const ct = Number(c.timeSec || 0);
       if (ct < t - scrollDur - 1.0) continue;
-      if (ct > t) break;
+      if (ct > t + 0.01) break;
       const pos = c.pos || "naka";
       const dur = (pos === "ue" || pos === "shita") ? fixedDur : scrollDur;
       if (t > ct + dur) continue;
@@ -2487,7 +2579,7 @@
       elLine.textContent = String(c.text || "");
       elLine.style.color = c.color || "#FFFFFF";
       const szScale = c.size === "big" ? 1.28 : (c.size === "small" ? 0.76 : 1.0);
-      elLine.style.fontSize = `clamp(13px, ${(2.1 * szScale).toFixed(2)}vw, ${Math.round(28 * szScale)}px)`;
+      elLine.style.fontSize = `${Math.max(11, Math.round(basePx * szScale))}px`;
 
       if (pos === "ue") {
         let lane = 0;
@@ -2516,9 +2608,9 @@
           if (nakaFree[i] < nakaFree[lane]) lane = i;
         }
         nakaFree[lane] = ct + scrollDur * 0.42;
-        const frac = (t - ct) / dur;
-        const leftPct = 100 - frac * 135;
-        elLine.style.left = `${leftPct.toFixed(1)}%`;
+        const frac = Math.max(0, Math.min(1, (t - ct) / dur));
+        elLine.style.left = `${(100 - frac * 100).toFixed(2)}%`;
+        elLine.style.transform = `translateX(-${(frac * 100).toFixed(2)}%)`;
         elLine.style.top = `${(2 + lane * 8.2).toFixed(1)}%`;
       }
       frag.appendChild(elLine);
@@ -2555,15 +2647,19 @@
 
   async function refreshNicoComments() {
     if (!state.path) return;
+    const reqPath = state.path;
     try {
       const res = await fetch("/api/nico_comments/get", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instanceId: INSTANCE_ID, path: state.path }),
+        body: JSON.stringify({ instanceId: INSTANCE_ID, path: reqPath }),
       });
       const d = await res.json();
+      if (state.path !== reqPath) return;
       if (res.ok && d.ok) {
-        state.nicoComments = Array.isArray(d.comments) ? d.comments : [];
+        const list = Array.isArray(d.comments) ? d.comments.slice() : [];
+        list.sort((a, b) => Number(a?.timeSec || 0) - Number(b?.timeSec || 0));
+        state.nicoComments = list;
         if (el("nicoStatusText")) {
           el("nicoStatusText").textContent = d.count > 0 ? `(${d.count}件保存済)` : (d.hint ? `(${d.hint})` : "");
         }
@@ -2588,10 +2684,13 @@
       });
       const d = await res.json();
       if (!res.ok || !d.ok) throw new Error(d.error || "ニコニコ字幕の保存に失敗しました");
-      state.nicoComments = Array.isArray(d.comments) ? d.comments : [];
+      const list = Array.isArray(d.comments) ? d.comments.slice() : [];
+      list.sort((a, b) => Number(a?.timeSec || 0) - Number(b?.timeSec || 0));
+      state.nicoComments = list;
       if (el("nicoStatusText")) el("nicoStatusText").textContent = `(${d.count}件保存済)`;
       state.previewNico = true;
       syncPreviewOverlayToggles();
+      saveUiPrefs();
       updatePreviewNicoOverlay();
       showToast(`ニコニココメントを保存しました (${d.count}件)`);
     } catch (e) {
@@ -3706,5 +3805,11 @@
     }
     connectSSE();
   }
+  window.addEventListener("resize", () => {
+    if (state.loaded) {
+      syncPreviewNicoBounds();
+      if (state.previewNico) updatePreviewNicoOverlay(getPreviewNicoTime());
+    }
+  });
   init();
 })();
