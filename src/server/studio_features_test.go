@@ -2,15 +2,20 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -592,5 +597,267 @@ func TestSakugaDHashAndMotionContactSheet(t *testing.T) {
 	}
 	if dec.Bounds().Dx() < 1000 || dec.Bounds().Dy() < 400 {
 		t.Fatalf("unexpected 3x2 motion sheet bounds: %v", dec.Bounds())
+	}
+}
+
+func stubNicoHooks(t *testing.T) {
+	t.Helper()
+	origKako := kakoLogBaseURL
+	origNX := nxJikkyoBaseURL
+	origNow := nicoNowFunc
+	origClient := nicoHTTPClient
+	t.Cleanup(func() {
+		kakoLogBaseURL = origKako
+		nxJikkyoBaseURL = origNX
+		nicoNowFunc = origNow
+		nicoHTTPClient = origClient
+	})
+}
+
+func TestNicoChannelResolutionAndMultilineChat(t *testing.T) {
+	cases := map[string]string{
+		"ＢＳ１０":          "jk200",
+		"ＢＳ１０スターチャンネル":  "jk201",
+		"BSJapanext":    "jk263",
+		"Ｊ：ＣＯＭ　ＢＳ":      "jk260",
+		"ＮＨＫ　ＢＳプレミアム４Ｋ": "jk103",
+		"ＮＨＫ　ＢＳ":        "jk101",
+		"ＷＯＷＯＷプライム":     "jk191",
+		"ＢＳアニマックス":      "jk236",
+		"サンテレビ":         "jk13",
+		"ＫＢＳ京都":         "jk14",
+	}
+	for ch, want := range cases {
+		if got := ResolveJikkyoChannelID(ch); got != want {
+			t.Errorf("ResolveJikkyoChannelID(%q) = %q, want %q", ch, got, want)
+		}
+	}
+
+	raw := `<chat thread="1" date="1796560010" date_usec="0" mail="184">1行目` + "\n" + `2行目</chat>`
+	cs := ParseNicoCommentsWindow([]byte(raw), 1796560000, 1796560030)
+	if len(cs) != 1 || !strings.Contains(cs[0].Text, "2行目") {
+		t.Fatalf("expected multiline chat to parse, got %+v", cs)
+	}
+}
+
+func TestFetchKakoLogClampErrorRetryAndEmpty(t *testing.T) {
+	stubNicoHooks(t)
+	fakeNow := time.Date(2026, 12, 6, 22, 0, 0, 0, jstLocation)
+	nicoNowFunc = func() time.Time { return fakeNow }
+
+	startUnix := fakeNow.Add(-120 * time.Second).Unix()
+	endUnix := fakeNow.Unix() // right up to now -> must clamp endtime to fakeNow-15
+
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		q := r.URL.Query()
+		gotStart, _ := strconv.ParseInt(q.Get("starttime"), 10, 64)
+		gotEnd, _ := strconv.ParseInt(q.Get("endtime"), 10, 64)
+		if gotStart != startUnix-5 {
+			t.Errorf("starttime = %d, want %d", gotStart, startUnix-5)
+		}
+		if n == 1 {
+			if gotEnd != fakeNow.Unix()-15 {
+				t.Errorf("attempt 1 endtime = %d, want clamped %d", gotEnd, fakeNow.Unix()-15)
+			}
+			// Simulate server clock 60s behind fakeNow -> Date = fakeNow - 60s -> retry with fakeNow - 65s
+			w.Header().Set("Date", fakeNow.Add(-60*time.Second).UTC().Format(http.TimeFormat))
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><error>取得開始時刻または取得終了時刻が不正です。</error>`))
+			return
+		}
+		if gotEnd != fakeNow.Unix()-65 {
+			t.Errorf("attempt 2 endtime = %d, want srvSafe %d", gotEnd, fakeNow.Unix()-65)
+		}
+		_, _ = fmt.Fprintf(w, `<packet><chat date="%d" date_usec="0" mail="184 ue">修正後の取得</chat></packet>`, startUnix+10)
+	}))
+	defer srv.Close()
+	kakoLogBaseURL = srv.URL
+	nicoHTTPClient = srv.Client()
+
+	cs, err := FetchKakoLogNicoComments("jk9", startUnix, endUnix)
+	if err != nil {
+		t.Fatalf("FetchKakoLogNicoComments failed: %v", err)
+	}
+	if len(cs) != 1 || cs[0].Text != "修正後の取得" || atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("unexpected retry result calls=%d cs=%+v", calls, cs)
+	}
+
+	// Too recent window (within last 15s) returns errKakoLogTooRecent immediately without HTTP request
+	beforeCalls := atomic.LoadInt32(&calls)
+	_, errRecent := FetchKakoLogNicoComments("jk9", fakeNow.Add(-8*time.Second).Unix(), fakeNow.Unix())
+	if !errors.Is(errRecent, errKakoLogTooRecent) {
+		t.Fatalf("expected errKakoLogTooRecent, got %v", errRecent)
+	}
+	if atomic.LoadInt32(&calls) != beforeCalls {
+		t.Fatalf("expected zero HTTP calls for too-recent window")
+	}
+
+	// Persistent <error> returns error, whereas empty <packet></packet> returns (nil, nil)
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "jk8") {
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><error>server err</error>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><packet></packet>`))
+	}))
+	defer srv2.Close()
+	kakoLogBaseURL = srv2.URL
+	if _, err := FetchKakoLogNicoComments("jk8", startUnix, endUnix-30); err == nil {
+		t.Fatalf("expected error on persistent <error> XML")
+	}
+	emptyC, emptyErr := FetchKakoLogNicoComments("jk9", startUnix, endUnix-30)
+	if emptyErr != nil || len(emptyC) != 0 {
+		t.Fatalf("expected (nil, nil) on empty packet, got (%+v, %v)", emptyC, emptyErr)
+	}
+}
+
+func TestFetchNXJikkyoThreadsAndCrossDayRollover(t *testing.T) {
+	stubNicoHooks(t)
+	// Window spans 03:59:50 .. 04:00:10 JST -> overlaps both PAST thread 101 and ACTIVE thread 102, ignores UPCOMING 103
+	winStart := time.Date(2026, 12, 6, 3, 59, 50, 0, jstLocation).Unix()
+	winEnd := time.Date(2026, 12, 6, 4, 0, 10, 0, jstLocation).Unix()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/channels/jk9/threads":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 103, "start_at": "2026-12-07T04:00:00", "end_at": "2026-12-08T04:00:00", "status": "UPCOMING"},
+				{"id": 102, "start_at": "2026-12-06T04:00:00", "end_at": "2026-12-07T04:00:00", "status": "ACTIVE"},
+				{"id": 101, "start_at": "2026-12-05T04:00:00", "end_at": "2026-12-06T04:00:00", "status": "PAST"},
+			})
+		case "/api/v1/threads/102":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 102,
+				"comments": []map[string]any{
+					{"date": "2026-12-06T04:00:04.250000+09:00", "mail": "ue yellow big", "content": "またいだ！"},
+					{"date": "2026-12-06T04:05:00.000000+09:00", "mail": "184", "content": "範囲外"},
+				},
+			})
+		case "/api/v1/threads/101":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 101,
+				"comments": []map[string]any{
+					{"date": "2026-12-06T03:59:55.500000+09:00", "mail": "184", "content": "直前のコメント"},
+				},
+			})
+		case "/api/v1/threads/104":
+			_, _ = w.Write([]byte(`{"id":104,"comments":null}`))
+		case "/api/v1/channels/jk333/threads":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 104, "start_at": "2026-12-06T04:00:00", "end_at": "2026-12-07T04:00:00", "status": "ACTIVE"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	nxJikkyoBaseURL = srv.URL
+	nicoHTTPClient = srv.Client()
+
+	cs, err := FetchNXJikkyoNicoComments("jk9", winStart, winEnd)
+	if err != nil {
+		t.Fatalf("FetchNXJikkyoNicoComments failed: %v", err)
+	}
+	if len(cs) != 2 || cs[0].Text != "直前のコメント" || cs[1].Text != "またいだ！" {
+		t.Fatalf("unexpected NX comments across 04:00 rollover: %+v", cs)
+	}
+	if cs[1].Pos != "ue" || cs[1].Color != "#FFFF00" || cs[1].Size != "big" {
+		t.Fatalf("unexpected mail parsing on NX comment: %+v", cs[1])
+	}
+
+	emptyNull, errNull := FetchNXJikkyoNicoComments("jk333", winStart+300, winEnd+300)
+	if errNull != nil || len(emptyNull) != 0 {
+		t.Fatalf("expected (nil, nil) for comments:null, got (%+v, %v)", emptyNull, errNull)
+	}
+}
+
+func TestAutoSaveNicoCommentsDetailedFallbackAndHints(t *testing.T) {
+	stubNicoHooks(t)
+	now := time.Date(2026, 12, 6, 22, 0, 0, 0, jstLocation)
+	nicoNowFunc = func() time.Time { return now }
+
+	tmpDir := t.TempDir()
+	cfg := defaultConfig(tmpDir)
+	cfg.NicoCommentsDir = filepath.Join(tmpDir, "NicoComments")
+	cfg.NicoJKLogDir = filepath.Join(tmpDir, "NicoJK")
+	cfg.AutoFetchNicoComments = true
+
+	// 1. KakoLog too-recent -> NX-Jikkyo fallback succeeds & persists
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/channels/jk9/threads":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 201, "start_at": "2026-12-06T04:00:00", "end_at": "2026-12-07T04:00:00", "status": "ACTIVE"},
+			})
+		case "/api/v1/threads/201":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 201,
+				"comments": []map[string]any{
+					{"date": now.Add(-4 * time.Second).Format(time.RFC3339Nano), "mail": "184", "content": "リアルタイム取得"},
+				},
+			})
+		case "/api/v1/channels/jk333/threads":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			_, _ = w.Write([]byte(`<packet></packet>`))
+		}
+	}))
+	defer srv.Close()
+	kakoLogBaseURL = srv.URL
+	nxJikkyoBaseURL = srv.URL
+	nicoHTTPClient = srv.Client()
+
+	mediaPath := filepath.Join(tmpDir, "snap_20261206_220000_000.ts")
+	res := AutoSaveNicoCommentsDetailed(tmpDir, cfg, mediaPath, "TOKYO MX1", "テストアニメ", now.Format("2006-01-02 15:04:05"), 8.0)
+	if res.Source != "nx_jikkyo_api" || len(res.Comments) != 1 || res.Comments[0].Text != "リアルタイム取得" || res.SavedPath == "" {
+		t.Fatalf("expected nx_jikkyo_api fallback save, got %+v", res)
+	}
+
+	// 2. Hints: (a) local jk9 dir exists & empty window -> "この時間帯の投稿なし", NOT "logfileMode=1"
+	if err := os.MkdirAll(filepath.Join(cfg.NicoJKLogDir, "jk9"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	resEmptyLocal := AutoSaveNicoCommentsDetailed(tmpDir, cfg, filepath.Join(tmpDir, "m2.ts"), "TOKYO MX1", "テストアニメ", now.Add(-1*time.Hour).Format("2006-01-02 15:04:05"), 10.0)
+	if !strings.Contains(resEmptyLocal.Hint, "この時間帯の投稿なし") || strings.Contains(resEmptyLocal.Hint, "logfileMode=1") {
+		t.Fatalf("unexpected hint when local jk9 dir exists: %q", resEmptyLocal.Hint)
+	}
+
+	// 3. Hints: (b) no local jk333 dir & both APIs empty -> "過去ログ/NXとも0件"
+	resEmptyBoth := AutoSaveNicoCommentsDetailed(tmpDir, cfg, filepath.Join(tmpDir, "m3.ts"), "AT-X", "テストアニメ", now.Add(-1*time.Hour).Format("2006-01-02 15:04:05"), 10.0)
+	if !strings.Contains(resEmptyBoth.Hint, "過去ログ/NXとも0件") {
+		t.Fatalf("expected 過去ログ/NXとも0件 hint, got %q", resEmptyBoth.Hint)
+	}
+
+	// 4. Hints: (c) both APIs fail -> "取得エラー"
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusBadGateway)
+	}))
+	defer errSrv.Close()
+	kakoLogBaseURL = errSrv.URL
+	nxJikkyoBaseURL = errSrv.URL
+	nicoHTTPClient = errSrv.Client()
+	resAPIErr := AutoSaveNicoCommentsDetailed(tmpDir, cfg, filepath.Join(tmpDir, "m4.ts"), "AT-X", "テストアニメ", now.Add(-1*time.Hour).Format("2006-01-02 15:04:05"), 10.0)
+	if !strings.Contains(resAPIErr.Hint, "取得エラー") {
+		t.Fatalf("expected 取得エラー hint, got %q", resAPIErr.Hint)
+	}
+}
+
+func TestInferCapturedAtForMedia(t *testing.T) {
+	tmpDir := t.TempDir()
+	snapPath := filepath.Join(tmpDir, "snap_20261206_215958_378_p11364.ts")
+	if got := inferCapturedAtForMedia(snapPath); got != "2026-12-06 21:59:58" {
+		t.Fatalf("inferCapturedAtForMedia(snap) = %q, want 2026-12-06 21:59:58", got)
+	}
+	recPath := filepath.Join(tmpDir, "20261205_0000_recording.ts")
+	if err := os.WriteFile(recPath, []byte("ts"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	modTime := time.Date(2026, 12, 6, 1, 23, 45, 0, time.Local)
+	if err := os.Chtimes(recPath, modTime, modTime); err != nil {
+		t.Fatal(err)
+	}
+	if got := inferCapturedAtForMedia(recPath); got != "2026-12-06 01:23:45" {
+		t.Fatalf("inferCapturedAtForMedia(rec ModTime) = %q, want 2026-12-06 01:23:45", got)
 	}
 }

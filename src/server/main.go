@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -136,28 +137,58 @@ type ClientInfo struct {
 	InstanceID int
 }
 
+type nicoInflightCall struct {
+	done chan struct{}
+	res  NicoResolveResult
+}
+
+type nicoEmptyCacheEntry struct {
+	at  time.Time
+	res NicoResolveResult
+}
+
 type StudioServer struct {
-	mu           sync.RWMutex
-	cfg          StudioConfig
-	port         int
-	standalone   bool
-	sessionsDir  string
-	frameCache   *FrameCache
-	subCache     *SubtitleCache
-	sessions     map[int]*InstanceSession
-	outputTokens map[string]string
-	tokenOrder   []string
-	audioJobs    map[string]chan struct{}
-	clients      map[uint32]ClientInfo
-	localAI      *LocalAIManager
-	metaQueue    *MetaWriteQueue
-	enhanceQueue *EnhanceQueue
-	catalog      *CatalogManager
-	shutdownCh   chan struct{}
-	shutdownOnce sync.Once
+	mu             sync.RWMutex
+	cfg            StudioConfig
+	port           int
+	standalone     bool
+	sessionsDir    string
+	frameCache     *FrameCache
+	subCache       *SubtitleCache
+	sessions       map[int]*InstanceSession
+	outputTokens   map[string]string
+	tokenOrder     []string
+	audioJobs      map[string]chan struct{}
+	clients        map[uint32]ClientInfo
+	nicoMu         sync.Mutex
+	nicoInflight   map[string]*nicoInflightCall
+	nicoEmptyCache map[string]nicoEmptyCacheEntry
+	localAI        *LocalAIManager
+	metaQueue      *MetaWriteQueue
+	enhanceQueue   *EnhanceQueue
+	catalog        *CatalogManager
+	shutdownCh     chan struct{}
+	shutdownOnce   sync.Once
 	// Automatic AI metadata backfill for library items (see ai_backfill.go)
 	aiBackfillKick   chan struct{}
 	aiBackfillActive atomic.Bool
+}
+
+var reSnapFilenameTime = regexp.MustCompile(`^snap_(20\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})`)
+
+func inferCapturedAtForMedia(mediaPath string) string {
+	base := filepath.Base(strings.TrimSpace(mediaPath))
+	if m := reSnapFilenameTime.FindStringSubmatch(base); len(m) == 7 {
+		if dt, err := time.ParseInLocation("20060102150405", m[1]+m[2]+m[3]+m[4]+m[5]+m[6], time.Local); err == nil {
+			return dt.Format("2006-01-02 15:04:05")
+		}
+	}
+	if strings.TrimSpace(mediaPath) != "" {
+		if fi, err := os.Stat(mediaPath); err == nil && !fi.ModTime().IsZero() {
+			return fi.ModTime().In(time.Local).Format("2006-01-02 15:04:05")
+		}
+	}
+	return time.Now().Format("2006-01-02 15:04:05")
 }
 
 func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string) *StudioServer {
@@ -179,6 +210,8 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 		outputTokens:   make(map[string]string),
 		audioJobs:      make(map[string]chan struct{}),
 		clients:        make(map[uint32]ClientInfo),
+		nicoInflight:   make(map[string]*nicoInflightCall),
+		nicoEmptyCache: make(map[string]nicoEmptyCacheEntry),
 		shutdownCh:     make(chan struct{}),
 		aiBackfillKick: make(chan struct{}, 1),
 	}
@@ -244,15 +277,78 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 	return s
 }
 
-func (s *StudioServer) resolveNicoCommentsForSession(cfg StudioConfig, st *SessionState) (string, []NicoComment) {
+func (s *StudioServer) invalidateNicoEmptyCache(mediaPath string) {
+	if strings.TrimSpace(mediaPath) == "" {
+		return
+	}
+	key := strings.ToLower(filepath.Clean(mediaPath))
+	s.nicoMu.Lock()
+	delete(s.nicoEmptyCache, key)
+	s.nicoMu.Unlock()
+}
+
+func (s *StudioServer) resolveNicoCommentsDetailedForSession(cfg StudioConfig, st *SessionState) NicoResolveResult {
 	if st == nil || strings.TrimSpace(st.Path) == "" {
-		return "", nil
+		return NicoResolveResult{}
+	}
+	jkID := ResolveJikkyoChannelID(st.ChannelName)
+	if jkID == "" {
+		jkID = ResolveJikkyoChannelID(st.EventName)
 	}
 	if p, c := LoadNicoCommentsForMedia(cfg, st.Path); len(c) > 0 {
-		return p, c
+		return NicoResolveResult{SavedPath: p, Source: "cached", Comments: c, JKID: jkID}
 	}
-	sp, _, c := AutoSaveNicoCommentsForSession(baseDir, cfg, st.Path, st.ChannelName, st.EventName, st.CapturedAt, st.Probe.Duration)
-	return sp, c
+
+	key := strings.ToLower(filepath.Clean(st.Path))
+	s.nicoMu.Lock()
+	if s.nicoInflight == nil {
+		s.nicoInflight = make(map[string]*nicoInflightCall)
+	}
+	if s.nicoEmptyCache == nil {
+		s.nicoEmptyCache = make(map[string]nicoEmptyCacheEntry)
+	}
+	if call, ok := s.nicoInflight[key]; ok {
+		s.nicoMu.Unlock()
+		<-call.done
+		return call.res
+	}
+	if ent, ok := s.nicoEmptyCache[key]; ok && nicoNowFunc().Sub(ent.at) < 10*time.Second {
+		s.nicoMu.Unlock()
+		return ent.res
+	}
+	call := &nicoInflightCall{done: make(chan struct{})}
+	s.nicoInflight[key] = call
+	s.nicoMu.Unlock()
+
+	res := AutoSaveNicoCommentsDetailed(baseDir, cfg, st.Path, st.ChannelName, st.EventName, st.CapturedAt, st.Probe.Duration)
+
+	s.nicoMu.Lock()
+	delete(s.nicoInflight, key)
+	if len(res.Comments) == 0 {
+		now := nicoNowFunc()
+		if len(s.nicoEmptyCache) >= 64 {
+			for k, v := range s.nicoEmptyCache {
+				if now.Sub(v.at) >= 10*time.Second {
+					delete(s.nicoEmptyCache, k)
+				}
+			}
+			if len(s.nicoEmptyCache) >= 64 {
+				s.nicoEmptyCache = make(map[string]nicoEmptyCacheEntry)
+			}
+		}
+		s.nicoEmptyCache[key] = nicoEmptyCacheEntry{at: now, res: res}
+	} else {
+		delete(s.nicoEmptyCache, key)
+	}
+	call.res = res
+	close(call.done)
+	s.nicoMu.Unlock()
+	return res
+}
+
+func (s *StudioServer) resolveNicoCommentsForSession(cfg StudioConfig, st *SessionState) (string, []NicoComment) {
+	res := s.resolveNicoCommentsDetailedForSession(cfg, st)
+	return res.SavedPath, res.Comments
 }
 
 func (s *StudioServer) resolveDialogueAt(probe MediaProbe, t float64, explicit string) (string, string) {
@@ -951,6 +1047,7 @@ func (s *StudioServer) resolveSessionState(instanceID int, reqPath string) (*Ses
 			ChannelName: strings.TrimSuffix(filepath.Base(resolved), filepath.Ext(resolved)),
 			ServiceID:   probe.ProgramID,
 			VideoPID:    probe.VideoPID,
+			CapturedAt:  inferCapturedAtForMedia(resolved),
 			Probe:       probe,
 		}, nil
 	}
@@ -991,7 +1088,7 @@ func (s *StudioServer) loadMediaWithEventText(instanceID int, path, channel, eve
 		capturedAt = sc.CapturedAt
 	}
 	if capturedAt == "" {
-		capturedAt = time.Now().Format("2006-01-02 15:04:05")
+		capturedAt = inferCapturedAtForMedia(preserved)
 	}
 
 	var probe MediaProbe
@@ -1117,17 +1214,18 @@ func (s *StudioServer) loadMediaWithEventText(instanceID int, path, channel, eve
 			}(st.Probe, st.ChannelName)
 		}
 	}
-	go func(inst int, cfgCopy StudioConfig, mediaPath, ch, ev, capAt string, dur float64) {
-		if sp, src, comments := AutoSaveNicoCommentsForSession(baseDir, cfgCopy, mediaPath, ch, ev, capAt, dur); len(comments) > 0 {
-			logMsg("[nico] Auto-saved %d comments for %s (source=%s -> %s)", len(comments), filepath.Base(mediaPath), src, filepath.Base(sp))
+	go func(inst int, cfgCopy StudioConfig, sess *SessionState) {
+		res := s.resolveNicoCommentsDetailedForSession(cfgCopy, sess)
+		if len(res.Comments) > 0 {
+			logMsg("[nico] Auto-saved %d comments for %s (source=%s -> %s)", len(res.Comments), filepath.Base(sess.Path), res.Source, filepath.Base(res.SavedPath))
 			s.broadcast(inst, map[string]any{
 				"type":   "nico_comments_ready",
-				"path":   mediaPath,
-				"count":  len(comments),
-				"source": src,
+				"path":   sess.Path,
+				"count":  len(res.Comments),
+				"source": res.Source,
 			})
 		}
-	}(instanceID, cfgSnap, st.Path, st.ChannelName, st.EventName, st.CapturedAt, st.Probe.Duration)
+	}(instanceID, cfgSnap, st)
 	s.broadcast(instanceID, map[string]any{
 		"type":      "loaded",
 		"state":     st,

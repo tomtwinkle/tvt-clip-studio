@@ -46,7 +46,7 @@ struct PluginConfig {
     int defaultDumpSeconds = 300;
     int quickClipSeconds = 30;
     int instantCaptureSeconds = 2;
-    int subtitleCaptureSeconds = 6;
+    int subtitleCaptureSeconds = 12;
     int burstCaptureSeconds = 3;
     int serverPort = 48099;
     int autoStartServer = 1;
@@ -327,7 +327,7 @@ void ReloadDynamicConfig() {
     g_cfg.defaultDumpSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"DefaultDumpSeconds", 300, iniPath.c_str()), 5, 1800);
     g_cfg.quickClipSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"QuickClipSeconds", 30, iniPath.c_str()), 3, 1800);
     g_cfg.instantCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"InstantCaptureSeconds", 2, iniPath.c_str()), 1, 30);
-    g_cfg.subtitleCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"SubtitleCaptureSeconds", 6, iniPath.c_str()), 2, 30);
+    g_cfg.subtitleCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"SubtitleCaptureSeconds", 12, iniPath.c_str()), 2, 30);
     g_cfg.burstCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"BurstCaptureSeconds", 3, iniPath.c_str()), 1, 30);
     g_cfg.maxTempFiles = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"MaxTempFiles", 10, iniPath.c_str()), 2, 100);
     g_cfg.autoCaptureIntervalMs = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"AutoCaptureIntervalMs", 2000, iniPath.c_str()), 500, 60000);
@@ -347,7 +347,7 @@ void LoadConfig() {
     g_cfg.defaultDumpSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"DefaultDumpSeconds", 300, iniPath.c_str()), 5, 1800);
     g_cfg.quickClipSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"QuickClipSeconds", 30, iniPath.c_str()), 3, 1800);
     g_cfg.instantCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"InstantCaptureSeconds", 2, iniPath.c_str()), 1, 30);
-    g_cfg.subtitleCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"SubtitleCaptureSeconds", 6, iniPath.c_str()), 2, 30);
+    g_cfg.subtitleCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"SubtitleCaptureSeconds", 12, iniPath.c_str()), 2, 30);
     g_cfg.burstCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"BurstCaptureSeconds", 3, iniPath.c_str()), 1, 30);
     g_cfg.serverPort = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"ServerPort", 48099, iniPath.c_str()), 1024, 65535);
     g_cfg.autoStartServer = GetPrivateProfileIntW(L"Settings", L"AutoStartServer", 1, iniPath.c_str()) != 0 ? 1 : 0;
@@ -1079,7 +1079,7 @@ void WorkerMain() {
             std::vector<uint8_t> flatData = FlattenSlice(job.tsSlice);
             std::string metaJson = BuildMetaJson(job.meta, isAuto, job.autoMode, burnSub);
             const wchar_t* endpoint = burnSub ? L"/api/capture_subtitle_bytes" : L"/api/capture_bytes";
-            DWORD timeoutMs = burnSub ? 20000 : 15000;
+            DWORD timeoutMs = burnSub ? 25000 : 15000;
             bool ok = HttpPostBinary(endpoint, flatData, metaJson, timeoutMs);
             if (isAuto) {
                 g_autoInFlight.store(false);
@@ -1306,7 +1306,7 @@ void RegisterCommands() {
         {CMD_OPEN_STUDIO,      L"OpenStudio",      L"TVT Clip Studio を開く (設定秒数)",         L"設定時間分 (初期5分) のTSから静止画/GIF/パノラマ/動画切り出しスタジオを開く"},
         {CMD_OPEN_STUDIO_FULL, L"OpenStudioFull",  L"TVT Clip Studio を開く (全バッファ・最大30分)", L"リングバッファ全体 (最大30分) のTSからスタジオを開く"},
         {CMD_INSTANT_CAPTURE,          L"InstantCapture",         L"即座に最高画質PNG保存 (字幕なし)",      L"直近2秒の最新最良フレームを字幕なしで無劣化PNG保存 (クリップボード非保存)"},
-        {CMD_INSTANT_CAPTURE_SUBTITLE, L"InstantCaptureSubtitle", L"即座にARIB字幕付きPNG保存",           L"直近6秒のTSから最新フレームにARIB字幕を焼き付けて無劣化PNG保存 (クリップボード非保存)"},
+        {CMD_INSTANT_CAPTURE_SUBTITLE, L"InstantCaptureSubtitle", L"即座にARIB字幕付きPNG保存",           L"直近12秒のTSから最新フレームにARIB字幕を焼き付けて無劣化PNG保存 (クリップボード非保存)"},
         {CMD_BURST_CAPTURE,    L"BurstCapture",    L"ベストフレーム連続ピッカーを開く",         L"直近3秒を60fps連写展開してベストショットを選択"},
         {CMD_QUICK_CLIP,       L"QuickClip",       L"クイック動画切り出し (直近30秒 NVENC)",      L"直近30秒をGPU超高速NVENC 60fps MP4で保存"},
         {CMD_TOGGLE_MARK,         L"ToggleMark",           L"リアルタイム区間マーク開始/終了",           L"1回目でIN点、2回目でOUT点を記録してStudioへ送る"},

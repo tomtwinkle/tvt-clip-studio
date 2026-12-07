@@ -130,34 +130,41 @@ func (sc *SubtitleCache) GetCues(probe MediaProbe) ([]SubtitleCue, error) {
 }
 
 func ExtractARIBSubtitles(probe MediaProbe) ([]SubtitleCue, error) {
-	if !probe.HasSubtitles || strings.TrimSpace(probe.Path) == "" {
+	if (!probe.HasSubtitles && probe.SubtitleStreamIndex == nil && probe.SubtitlePID <= 0) || strings.TrimSpace(probe.Path) == "" {
 		return nil, nil
 	}
 	sSpec := ffmpegStreamSpec(probe, "subtitle")
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(
-		ctx,
-		"ffmpeg",
-		"-hide_banner",
-		"-loglevel", "quiet",
-		"-analyzeduration", "8000000",
-		"-probesize", "10000000",
-		"-c:s", "libaribb24",
-		"-i", probe.Path,
-		"-vn", "-an",
-		"-map", sSpec,
-		"-f", "srt",
-		"-",
-	)
-	hideCmdWindow(cmd)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil && out.Len() == 0 {
-		return nil, err
+	runSRT := func(extraPre ...string) ([]SubtitleCue, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		args := []string{
+			"-hide_banner", "-loglevel", "quiet",
+			"-analyzeduration", "8000000", "-probesize", "10000000",
+		}
+		args = append(args, extraPre...)
+		args = append(args,
+			"-c:s", "libaribb24",
+			"-i", probe.Path,
+			"-vn", "-an",
+			"-map", sSpec,
+			"-f", "srt",
+			"-",
+		)
+		cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+		hideCmdWindow(cmd)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		if err := cmd.Run(); err != nil && out.Len() == 0 {
+			return nil, err
+		}
+		return parseSRTCues(out.String()), nil
 	}
-	return parseSRTCues(out.String()), nil
+	if ptsBase := probeSubtitlePTSBase(probe); ptsBase > 0.001 {
+		if cues, err := runSRT("-itsoffset", fmt.Sprintf("-%.6f", ptsBase), "-copyts"); err == nil && len(cues) > 0 {
+			return cues, nil
+		}
+	}
+	return runSRT()
 }
 
 func ExtractARIBDialogueFromTSBytes(tsBytes []byte, tempDir string, subtitlePID int) string {
@@ -239,6 +246,7 @@ func parseSRTCues(raw string) []SubtitleCue {
 	raw = strings.ReplaceAll(strings.TrimPrefix(raw, "\xef\xbb\xbf"), "\r\n", "\n")
 	blocks := strings.Split(strings.TrimSpace(raw), "\n\n")
 	cues := make([]SubtitleCue, 0, len(blocks))
+	var clearStarts []float64
 	for _, blk := range blocks {
 		lines := strings.Split(strings.TrimSpace(blk), "\n")
 		if len(lines) < 2 {
@@ -254,10 +262,13 @@ func parseSRTCues(raw string) []SubtitleCue {
 				break
 			}
 		}
-		if tsIdx < 0 || tsIdx+1 >= len(lines) {
+		if tsIdx < 0 {
 			continue
 		}
-		textRaw := strings.Join(lines[tsIdx+1:], "\n")
+		textRaw := ""
+		if tsIdx+1 < len(lines) {
+			textRaw = strings.Join(lines[tsIdx+1:], "\n")
+		}
 		textRaw = reHTMLTag.ReplaceAllString(textRaw, "")
 		textRaw = html.UnescapeString(textRaw)
 		var cleanLines []string
@@ -269,18 +280,41 @@ func parseSRTCues(raw string) []SubtitleCue {
 		}
 		txt := strings.Join(cleanLines, " / ")
 		if txt == "" {
+			clearStarts = append(clearStarts, startSec)
 			continue
 		}
 		cues = append(cues, SubtitleCue{Start: startSec, End: endSec, Text: txt})
 	}
 	sort.Slice(cues, func(i, j int) bool { return cues[i].Start < cues[j].Start })
+	allEvents := make([]float64, 0, len(cues)+len(clearStarts))
+	for _, c := range cues {
+		allEvents = append(allEvents, c.Start)
+	}
+	allEvents = append(allEvents, clearStarts...)
+	sort.Float64s(allEvents)
+	sort.Float64s(clearStarts)
 	for i := range cues {
-		if cues[i].End <= cues[i].Start || cues[i].End-cues[i].Start > 15.0 {
-			capEnd := cues[i].Start + 4.5
-			if i+1 < len(cues) && cues[i+1].Start > cues[i].Start+0.2 && cues[i+1].Start < capEnd {
-				capEnd = cues[i+1].Start
+		isOpenEnded := cues[i].End <= cues[i].Start || cues[i].End-cues[i].Start > 60.0
+		if isOpenEnded {
+			nextS := -1.0
+			for _, es := range allEvents {
+				if es > cues[i].Start+0.05 {
+					nextS = es
+					break
+				}
 			}
-			cues[i].End = capEnd
+			if nextS > 0 {
+				cues[i].End = nextS
+			} else {
+				cues[i].End = cues[i].Start + 60.0
+			}
+		} else {
+			for _, cs := range clearStarts {
+				if cs > cues[i].Start+0.05 && cs < cues[i].End {
+					cues[i].End = cs
+					break
+				}
+			}
 		}
 	}
 	return cues
@@ -774,7 +808,139 @@ func LoadSavedARIBSubtitles(cfg StudioConfig, mediaPath string) (string, []Subti
 	return "", nil
 }
 
-var reASSDialogue = regexp.MustCompile(`^(Dialogue:\s*\d+,)(\d+:\d{2}:\d{2}\.\d{2}),(\d+:\d{2}:\d{2}\.\d{2})(,.*)$`)
+const aribASSCacheMarker = "; tvt-sub-sync: v2"
+
+var (
+	reASSDialogue   = regexp.MustCompile(`^(Dialogue:\s*\d+,)(\d+:\d{2}:\d{2}\.\d{2}),(\d+:\d{2}:\d{2}\.\d{2})(,.*)$`)
+	reASSInlineTags = regexp.MustCompile(`\{[^}]*\}`)
+)
+
+func isEphemeralMediaPath(p string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(p)))
+	return strings.HasPrefix(base, "tvtlive_") || strings.HasPrefix(base, "tvtsub_")
+}
+
+func hasCurrentASSCacheMarker(raw string) bool {
+	return strings.Contains(raw, aribASSCacheMarker)
+}
+
+func stampASSCacheMarker(raw string) string {
+	if raw == "" || hasCurrentASSCacheMarker(raw) {
+		return raw
+	}
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	if idx := strings.Index(norm, "[Script Info]\n"); idx >= 0 {
+		ins := idx + len("[Script Info]\n")
+		return norm[:ins] + aribASSCacheMarker + "\n" + norm[ins:]
+	}
+	return aribASSCacheMarker + "\n" + norm
+}
+
+func probeSubtitlePTSBase(probe MediaProbe) float64 {
+	if probe.FormatStartTime > 0.001 {
+		return probe.FormatStartTime
+	}
+	if strings.Contains(strings.ToLower(probe.FormatName), "mpegts") && probe.StartTime > 0.001 {
+		return probe.StartTime
+	}
+	return 0
+}
+
+func extractASSDialogueText(rest string) string {
+	parts := strings.SplitN(strings.TrimPrefix(rest, ","), ",", 7)
+	rawTxt := rest
+	if len(parts) >= 7 {
+		rawTxt = parts[6]
+	}
+	clean := reASSInlineTags.ReplaceAllString(rawTxt, "")
+	clean = strings.ReplaceAll(clean, `\N`, "\n")
+	clean = strings.ReplaceAll(clean, `\n`, "\n")
+	clean = strings.ReplaceAll(clean, `\h`, " ")
+	return strings.Trim(clean, " \t\r\n\u3000")
+}
+
+type parsedASSDialogue struct {
+	prefix string
+	s0     float64
+	e0     float64
+	rest   string
+}
+
+func parseAndResolveASSDialogues(assRaw string) (headerLines []string, resolved []parsedASSDialogue) {
+	lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(assRaw, "\xef\xbb\xbf"), "\r\n", "\n"), "\n")
+	type rawASSItem struct {
+		prefix  string
+		s0      float64
+		e0      float64
+		rest    string
+		isClear bool
+	}
+	var items []rawASSItem
+	var allStarts []float64
+	var clearStarts []float64
+	for _, ln := range lines {
+		if m := reASSDialogue.FindStringSubmatch(ln); len(m) == 5 {
+			s0 := parseASSTime(m[2])
+			e0 := parseASSTime(m[3])
+			isClear := extractASSDialogueText(m[4]) == ""
+			items = append(items, rawASSItem{prefix: m[1], s0: s0, e0: e0, rest: m[4], isClear: isClear})
+			allStarts = append(allStarts, s0)
+			if isClear {
+				clearStarts = append(clearStarts, s0)
+			}
+		} else {
+			headerLines = append(headerLines, ln)
+		}
+	}
+	sort.Float64s(allStarts)
+	sort.Float64s(clearStarts)
+	for _, it := range items {
+		if it.isClear {
+			continue
+		}
+		e0 := it.e0
+		isOpenEnded := e0 <= it.s0 || e0 >= 32400.0
+		if isOpenEnded {
+			nextS := -1.0
+			for _, st := range allStarts {
+				if st > it.s0+0.05 {
+					nextS = st
+					break
+				}
+			}
+			if nextS > 0 {
+				e0 = nextS
+			} else {
+				e0 = it.s0 + 60.0
+			}
+		} else {
+			for _, cs := range clearStarts {
+				if cs > it.s0+0.05 && cs < e0 {
+					e0 = cs
+					break
+				}
+			}
+		}
+		if e0 > it.s0 {
+			resolved = append(resolved, parsedASSDialogue{prefix: it.prefix, s0: it.s0, e0: e0, rest: it.rest})
+		}
+	}
+	return headerLines, resolved
+}
+
+func assHasValidOffsetTimings(assRaw string) bool {
+	lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(assRaw, "\xef\xbb\xbf"), "\r\n", "\n"), "\n")
+	for _, ln := range lines {
+		if m := reASSDialogue.FindStringSubmatch(ln); len(m) == 5 {
+			s0 := parseASSTime(m[2])
+			e0 := parseASSTime(m[3])
+			if s0 >= 0 && s0 < 32400.0 && e0 > s0 {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func parseASSTime(s string) float64 {
 	parts := strings.Split(strings.TrimSpace(s), ":")
@@ -804,28 +970,7 @@ func ShiftASSToWindow(assRaw string, startSec, endSec float64) string {
 		endSec = startSec
 	}
 	isStill := (endSec - startSec) <= 0.05
-	lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(assRaw, "\xef\xbb\xbf"), "\r\n", "\n"), "\n")
-
-	type dlgItem struct {
-		prefix string
-		s0     float64
-		e0     float64
-		rest   string
-	}
-	var headerLines []string
-	var dlgs []dlgItem
-	for _, ln := range lines {
-		if m := reASSDialogue.FindStringSubmatch(ln); len(m) == 5 {
-			s0 := parseASSTime(m[2])
-			e0 := parseASSTime(m[3])
-			if e0 <= s0 || e0-s0 > 20.0 {
-				e0 = s0 + 4.5
-			}
-			dlgs = append(dlgs, dlgItem{prefix: m[1], s0: s0, e0: e0, rest: m[4]})
-		} else {
-			headerLines = append(headerLines, ln)
-		}
-	}
+	headerLines, dlgs := parseAndResolveASSDialogues(assRaw)
 
 	var out []string
 	out = append(out, headerLines...)
@@ -833,10 +978,10 @@ func ShiftASSToWindow(assRaw string, startSec, endSec float64) string {
 
 	if isStill {
 		// Strictly select events active at exact timestamp startSec (s0 <= startSec < e0)
-		var active []dlgItem
+		var active []parsedASSDialogue
 		maxStart := -1.0
 		for _, d := range dlgs {
-			if d.s0 <= startSec+0.05 && startSec < d.e0-0.02 {
+			if d.s0 <= startSec+0.05 && startSec < d.e0-0.01 {
 				active = append(active, d)
 				if d.s0 > maxStart {
 					maxStart = d.s0
@@ -869,21 +1014,24 @@ func ShiftASSToWindow(assRaw string, startSec, endSec float64) string {
 }
 
 // ExtractARIBSubtitlesASS extracts native ASS with exact ARIB positioning (\pos) and per-speaker colors.
-// Tries libaribcaption (-sub_type ass -ass_single_rect 0) first for true ARIB X/Y layout, falling back to libaribb24.
+// Aligns subtitle timestamps to format.start_time (matching video -ss) via -itsoffset -<formatStartTime> -copyts,
+// preserving full-width Japanese glyphs and leaving ARIB clear-screen (CS) events intact for Go end-time resolution.
 func ExtractARIBSubtitlesASS(probe MediaProbe) (string, error) {
 	if (!probe.HasSubtitles && probe.SubtitleStreamIndex == nil && probe.SubtitlePID <= 0) || strings.TrimSpace(probe.Path) == "" {
 		return "", nil
 	}
 	sSpec := ffmpegStreamSpec(probe, "subtitle")
-	runDec := func(decArgs ...string) (string, error) {
+	runDec := func(preArgs []string, decArgs []string, postArgs []string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		args := []string{
 			"-hide_banner", "-loglevel", "quiet",
 			"-analyzeduration", "8000000", "-probesize", "10000000",
 		}
+		args = append(args, preArgs...)
 		args = append(args, decArgs...)
-		args = append(args, "-i", probe.Path, "-vn", "-an", "-map", sSpec, "-f", "ass", "-")
+		args = append(args, "-i", probe.Path, "-map", sSpec, "-f", "ass", "-")
+		args = append(args, postArgs...)
 		cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 		hideCmdWindow(cmd)
 		var out bytes.Buffer
@@ -894,12 +1042,32 @@ func ExtractARIBSubtitlesASS(probe MediaProbe) (string, error) {
 		}
 		return out.String(), nil
 	}
-	// 1. libaribcaption preserves exact ARIB \pos(x,y) coordinates and multi-rect layout
-	if s, err := runDec("-c:s", "libaribcaption", "-sub_type", "ass", "-ass_single_rect", "0"); err == nil && strings.Contains(s, "Dialogue:") {
+
+	aribCapArgs := []string{"-c:s", "libaribcaption", "-sub_type", "ass", "-ass_single_rect", "0", "-replace_msz_japanese", "0"}
+	if ptsBase := probeSubtitlePTSBase(probe); ptsBase > 0.001 {
+		offArgs := []string{"-itsoffset", fmt.Sprintf("-%.6f", ptsBase), "-copyts"}
+		if s, err := runDec(offArgs, aribCapArgs, []string{"-vn", "-an"}); err == nil && strings.Contains(s, "Dialogue:") && assHasValidOffsetTimings(s) {
+			return s, nil
+		}
+	}
+	// Fallback: anchor muxer start_time via video stream if available (handles rare 33-bit PTS wraps)
+	if vSpec := ffmpegStreamSpec(probe, "video"); vSpec != "" {
+		if s, err := runDec(nil, aribCapArgs, []string{"-map", vSpec, "-t", "0.05", "-c", "copy", "-f", "null", "-"}); err == nil && strings.Contains(s, "Dialogue:") {
+			return s, nil
+		}
+	}
+	if s, err := runDec(nil, aribCapArgs, []string{"-vn", "-an"}); err == nil && strings.Contains(s, "Dialogue:") {
 		return s, nil
 	}
-	// 2. Fallback: libaribb24
-	return runDec("-c:s", "libaribb24")
+
+	// Fallback: libaribb24
+	if ptsBase := probeSubtitlePTSBase(probe); ptsBase > 0.001 {
+		offArgs := []string{"-itsoffset", fmt.Sprintf("-%.6f", ptsBase), "-copyts"}
+		if s, err := runDec(offArgs, []string{"-c:s", "libaribb24"}, []string{"-vn", "-an"}); err == nil && strings.Contains(s, "Dialogue:") && assHasValidOffsetTimings(s) {
+			return s, nil
+		}
+	}
+	return runDec(nil, []string{"-c:s", "libaribb24"}, []string{"-vn", "-an"})
 }
 
 // GenerateARIBFallbackASS renders SubtitleCues with default ARIB subtitle style.
@@ -1096,12 +1264,10 @@ func ExtractARIBCuesWithColors(rawASS string) []SubtitleCue {
 	if strings.TrimSpace(rawASS) == "" {
 		return nil
 	}
-	lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(rawASS, "\xef\xbb\xbf"), "\r\n", "\n"), "\n")
+	headerLines, dlgs := parseAndResolveASSDialogues(rawASS)
 	playResX, playResY := 960.0, 540.0
 	defaultFS := 0.0
-	reStripTags := regexp.MustCompile(`\{[^}]*\}`)
-	var cues []SubtitleCue
-	for _, ln := range lines {
+	for _, ln := range headerLines {
 		trimLn := strings.TrimSpace(ln)
 		if strings.HasPrefix(trimLn, "PlayResX:") {
 			if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(trimLn, "PlayResX:")), 64); err == nil && v > 0 {
@@ -1122,21 +1288,14 @@ func ExtractARIBCuesWithColors(rawASS string) []SubtitleCue {
 					defaultFS = v
 				}
 			}
-			continue
 		}
-		m := reASSDialogue.FindStringSubmatch(ln)
-		if len(m) != 5 {
-			continue
-		}
-		if defaultFS <= 0 {
-			defaultFS = playResY / 15.0
-		}
-		s0 := parseASSTime(m[2])
-		e0 := parseASSTime(m[3])
-		if e0 <= s0 || e0-s0 > 20.0 {
-			e0 = s0 + 4.5
-		}
-		parts := strings.SplitN(strings.TrimPrefix(m[4], ","), ",", 7)
+	}
+	if defaultFS <= 0 {
+		defaultFS = playResY / 15.0
+	}
+	var cues []SubtitleCue
+	for _, d := range dlgs {
+		parts := strings.SplitN(strings.TrimPrefix(d.rest, ","), ",", 7)
 		if len(parts) < 7 {
 			continue
 		}
@@ -1172,14 +1331,14 @@ func ExtractARIBCuesWithColors(rawASS string) []SubtitleCue {
 			}
 		}
 		fontScale := math.Round(math.Max(0.30, math.Min(2.0, (cueFS/defaultFS)*(fscy/100.0)))*100.0) / 100.0
-		clean := reStripTags.ReplaceAllString(rawTxt, "")
+		clean := reASSInlineTags.ReplaceAllString(rawTxt, "")
 		clean = strings.ReplaceAll(clean, `\N`, "\n")
 		clean = strings.ReplaceAll(clean, `\n`, "\n")
 		clean = strings.TrimSpace(clean)
 		if clean == "" {
 			continue
 		}
-		cues = append(cues, SubtitleCue{Start: s0, End: e0, Text: clean, Color: colHex, PosX: posX, PosY: posY, FontScale: fontScale, Align: align})
+		cues = append(cues, SubtitleCue{Start: d.s0, End: d.e0, Text: clean, Color: colHex, PosX: posX, PosY: posY, FontScale: fontScale, Align: align})
 	}
 	sort.Slice(cues, func(i, j int) bool { return cues[i].Start < cues[j].Start })
 	return cues
@@ -1192,30 +1351,48 @@ func BuildShiftedARIBASS(probe MediaProbe, cfg StudioConfig, startSec, endSec fl
 	if strings.TrimSpace(probe.Path) == "" {
 		return ""
 	}
-	dir := strings.TrimSpace(cfg.SubtitlesDir)
-	if dir == "" {
-		dir = filepath.Join(cfg.TempDir, "Subtitles")
+	ephemeral := isEphemeralMediaPath(probe.Path)
+	var assCachePath string
+	if !ephemeral {
+		dir := strings.TrimSpace(cfg.SubtitlesDir)
+		if dir == "" {
+			dir = filepath.Join(cfg.TempDir, "Subtitles")
+		}
+		assCachePath = filepath.Join(dir, subtitleMediaKey(probe.Path)+".ass")
 	}
-	assCachePath := filepath.Join(dir, subtitleMediaKey(probe.Path)+".ass")
 	var rawASS string
-	if b, err := os.ReadFile(assCachePath); err == nil && len(b) > 0 {
-		rawASS = string(b)
-	} else if probe.HasSubtitles || probe.SubtitleStreamIndex != nil || probe.SubtitlePID > 0 {
-		if ex, err := ExtractARIBSubtitlesASS(probe); err == nil && strings.Contains(ex, "Dialogue:") {
-			rawASS = ex
-			_ = atomicWriteFile(assCachePath, []byte(ex), 0644)
+	if assCachePath != "" {
+		if b, err := os.ReadFile(assCachePath); err == nil && len(b) > 0 && hasCurrentASSCacheMarker(string(b)) {
+			rawASS = string(b)
 		}
 	}
-	if shifted := ShiftASSToWindow(rawASS, startSec, endSec); shifted != "" {
-		return ApplyUserStyleToNativeASS(shifted, cfg)
+	if rawASS == "" && (probe.HasSubtitles || probe.SubtitleStreamIndex != nil || probe.SubtitlePID > 0) {
+		if ex, err := ExtractARIBSubtitlesASS(probe); err == nil && strings.Contains(ex, "Dialogue:") {
+			rawASS = stampASSCacheMarker(ex)
+			if assCachePath != "" {
+				_ = atomicWriteFile(assCachePath, []byte(rawASS), 0644)
+			}
+		}
+	}
+	if rawASS != "" {
+		if shifted := ShiftASSToWindow(rawASS, startSec, endSec); shifted != "" {
+			return ApplyUserStyleToNativeASS(shifted, cfg)
+		}
+		// Native ASS decoded cleanly and confirmed no subtitle is active in this window (e.g. cleared by CS).
+		return ""
 	}
 
 	// Fallback: saved or freshly extracted SRT cues
-	_, cues := LoadSavedARIBSubtitles(cfg, probe.Path)
+	var cues []SubtitleCue
+	if !ephemeral {
+		_, cues = LoadSavedARIBSubtitles(cfg, probe.Path)
+	}
 	if len(cues) == 0 && (probe.HasSubtitles || probe.SubtitleStreamIndex != nil || probe.SubtitlePID > 0) {
 		if exCues, err := ExtractARIBSubtitles(probe); err == nil && len(exCues) > 0 {
 			cues = exCues
-			_, _, _ = SaveARIBSubtitlesForMedia(cfg, probe.Path, "", "", cues)
+			if !ephemeral {
+				_, _, _ = SaveARIBSubtitlesForMedia(cfg, probe.Path, "", "", cues)
+			}
 		}
 	}
 	if len(cues) > 0 {

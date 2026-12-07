@@ -213,3 +213,89 @@ func TestBuildCrossProgramMotifs(t *testing.T) {
 		}
 	}
 }
+
+func TestARIBOpenEndedClearScreenSRTAndPTSHelpers(t *testing.T) {
+	// 1. Live 6s/12s capture pattern: open-ended caption starting at 0.13s must remain visible at t=5.7s!
+	assOpen := `[Script Info]
+ScriptType: v4.00+
+PlayResX: 960
+PlayResY: 540
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.13,9:59:59.99,Default,,0,0,0,,{\pos(170,449)\1c&H00FFFF&}最初のセリフ`
+
+	if got := ShiftASSToWindow(assOpen, 5.7, 5.7); !strings.Contains(got, "最初のセリフ") {
+		t.Fatalf("open-ended ARIB caption must remain active at t=5.7s (must NOT clamp to 4.5s), got:\n%s", got)
+	}
+	openCues := ExtractARIBCuesWithColors(assOpen)
+	if len(openCues) != 1 || openCues[0].End <= 5.7 {
+		t.Fatalf("expected open-ended cue End > 5.7, got %+v", openCues)
+	}
+
+	// 2. Long open-ended caption terminated by next statement, plus empty Clear Screen (CS) packet!
+	assClear := `[Script Info]
+ScriptType: v4.00+
+PlayResX: 960
+PlayResY: 540
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:02.00,9:59:59.99,Default,,0,0,0,,消える予定の字幕
+Dialogue: 0,0:00:03.50,9:59:59.99,Default,,0,0,0,,
+Dialogue: 0,0:00:10.00,9:59:59.99,Default,,0,0,0,,次のセリフ
+Dialogue: 0,0:00:16.50,9:59:59.99,Default,,0,0,0,,別のセリフ`
+
+	if got := ShiftASSToWindow(assClear, 3.0, 3.0); !strings.Contains(got, "消える予定の字幕") {
+		t.Fatalf("expected caption active at t=3.0s before CS, got:\n%s", got)
+	}
+	if got := ShiftASSToWindow(assClear, 3.6, 3.6); got != "" {
+		t.Fatalf("expected empty output after Clear Screen at t=3.6s, got:\n%s", got)
+	}
+	if got := ShiftASSToWindow(assClear, 15.8, 15.8); !strings.Contains(got, "次のセリフ") {
+		t.Fatalf("expected open-ended caption active at t=15.8s before next caption at 16.5s, got:\n%s", got)
+	}
+	if got := ShiftASSToWindow(assClear, 16.6, 16.6); !strings.Contains(got, "別のセリフ") || strings.Contains(got, "次のセリフ") {
+		t.Fatalf("expected replacement caption at t=16.6s, got:\n%s", got)
+	}
+	cuesClear := ExtractARIBCuesWithColors(assClear)
+	if len(cuesClear) != 3 {
+		t.Fatalf("expected 3 non-empty cues (CS dropped), got %d: %+v", len(cuesClear), cuesClear)
+	}
+	if cuesClear[0].End != 3.50 {
+		t.Fatalf("expected cue[0] End=3.50 from empty CS event, got %v", cuesClear[0].End)
+	}
+
+	// 3. Open-ended libaribb24 SRT (1193:02:53,229) must remain active past 4.5s and stop at next cue
+	rawSRT := "1\n00:00:00,133 --> 1193:02:53,229\n長い字幕\n\n2\n00:00:08,000 --> 00:00:10,500\n次\n"
+	srtCues := parseSRTCues(rawSRT)
+	if len(srtCues) != 2 || srtCues[0].End != 8.0 {
+		t.Fatalf("expected SRT cue[0].End=8.0, got %+v", srtCues)
+	}
+	if got := LookupDialogueAt(srtCues, 5.7); !strings.Contains(got, "長い字幕") {
+		t.Fatalf("expected open-ended SRT cue active at 5.7s, got %q", got)
+	}
+
+	// 4. Ephemeral path & ASS sync marker helpers
+	if !isEphemeralMediaPath(`C:\temp\tvtlive_12345.ts`) || !isEphemeralMediaPath(`C:\temp\tvtsub_99.ts`) {
+		t.Errorf("expected tvtlive_/tvtsub_ paths to be treated as ephemeral")
+	}
+	if isEphemeralMediaPath(`C:\temp\Sessions\snap_20261206_215958.ts`) {
+		t.Errorf("snapshot path should NOT be treated as ephemeral")
+	}
+	stamped := stampASSCacheMarker("[Script Info]\nScriptType: v4.00+\n")
+	if !hasCurrentASSCacheMarker(stamped) {
+		t.Errorf("expected stamped ASS to have current cache marker: %q", stamped)
+	}
+
+	// 5. parseShowinfoFramePTS picks exact decoded frame PTS near targetT and handles EOF fallback
+	stderrSample := "[Parsed_showinfo_0 @ 000] n:0 pts:100 pts_time:0.500\n[Parsed_showinfo_0 @ 000] n:1 pts:200 pts_time:0.749\n[Parsed_showinfo_0 @ 000] n:2 pts:300 pts_time:0.782\n"
+	gotPTS := parseShowinfoFramePTS(stderrSample, 4.75, 0.75, 5.50)
+	if gotPTS < 5.498 || gotPTS > 5.501 {
+		t.Errorf("expected 4.75 + 0.749 = 5.499, got %v", gotPTS)
+	}
+	stderrShort := "[Parsed_showinfo_0 @ 000] n:0 pts:100 pts_time:0.620\n"
+	if gotShort := parseShowinfoFramePTS(stderrShort, 4.75, 0.75, 5.50); gotShort < 5.369 || gotShort > 5.371 {
+		t.Errorf("expected fallback last frame PTS 4.75 + 0.620 = 5.370, got %v", gotShort)
+	}
+}

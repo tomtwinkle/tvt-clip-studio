@@ -10,6 +10,19 @@ import (
 	"strings"
 )
 
+func loadLiveLocalNicoComments(cfg StudioConfig, channel, event string) []NicoComment {
+	jkID := ResolveJikkyoChannelID(channel)
+	if jkID == "" {
+		jkID = ResolveJikkyoChannelID(event)
+	}
+	if jkID == "" {
+		return nil
+	}
+	now := nicoNowFunc().Unix()
+	_, list := FindLocalNicoJKComments(baseDir, cfg, jkID, now-10, now)
+	return list
+}
+
 func decodeTVTMetaHeader(r *http.Request) map[string]any {
 	meta := map[string]any{}
 	if hdr := r.Header.Get("X-TVT-Meta"); hdr != "" {
@@ -63,6 +76,9 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		var nicoList []NicoComment
 		if jsonBool(body, "burnNicoComments", false) {
 			_, nicoList = LoadNicoCommentsForMedia(cfg, tsPath)
+			if len(nicoList) == 0 {
+				nicoList = loadLiveLocalNicoComments(cfg, chName, evName)
+			}
 		}
 		svcID := jsonInt(body, "serviceId", 0)
 		vidPID := jsonInt(body, "videoPid", 0)
@@ -488,7 +504,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 
 func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request, forceBurnSub bool) {
 	meta := decodeTVTMetaHeader(r)
-	tsBytes, err := io.ReadAll(io.LimitReader(r.Body, 48*1024*1024))
+	tsBytes, err := io.ReadAll(io.LimitReader(r.Body, 96*1024*1024))
 	if err != nil || len(tsBytes) < 188*10 {
 		writeJSON(w, 400, map[string]any{"ok": false, "error": "Empty or too-small TS payload"})
 		return
@@ -530,6 +546,10 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	svcID := jsonInt(meta, "serviceId", 0)
 	vidPID := jsonInt(meta, "videoPid", 0)
 	subPID := jsonInt(meta, "subtitlePid", 0)
+	var nicoList []NicoComment
+	if jsonBool(meta, "burnNicoComments", false) {
+		nicoList = loadLiveLocalNicoComments(cfg, chName, evName)
+	}
 	evName = enrichEventNameWithEpisode(evName, evText, "", tsBytes, svcID)
 	res, err := captureFromTSBytesInternal(
 		baseDir, tsBytes, cfg,
@@ -537,7 +557,7 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 		svcID, vidPID, subPID, preset, "bwdif", "png", nil,
 		burnSub, suppressLogos, copyClip, isAuto, autoMode,
 		jsonStr(meta, "outputDir", ""), orgPtr, jsonStr(meta, "folderStructure", ""),
-		nil, true,
+		nicoList, true,
 	)
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})

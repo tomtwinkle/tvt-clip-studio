@@ -31,6 +31,7 @@ type MediaProbe struct {
 	DisplayHeight       int     `json:"displayHeight"`
 	FPS                 float64 `json:"fps"`
 	Duration            float64 `json:"duration"`
+	FormatStartTime     float64 `json:"formatStartTime,omitempty"`
 	StartTime           float64 `json:"startTime"`
 	AudioStartTime      float64 `json:"audioStartTime"`
 	HasAudio            bool    `json:"hasAudio"`
@@ -318,8 +319,12 @@ func probeMediaWithLimits(path string, serviceID int, videoPID int, analyzeDur, 
 	}
 
 	startTime, _ := strconv.ParseFloat(vStream.StartTime, 64)
+	formatStartTime, fErr := strconv.ParseFloat(data.Format.StartTime, 64)
 	if vStream.StartTime == "" {
-		startTime, _ = strconv.ParseFloat(data.Format.StartTime, 64)
+		startTime = formatStartTime
+	}
+	if fErr != nil || data.Format.StartTime == "" || data.Format.StartTime == "N/A" {
+		formatStartTime = startTime
 	}
 	audioStartTime := startTime
 	if aStream != nil && aStream.StartTime != "" && aStream.StartTime != "N/A" {
@@ -370,6 +375,7 @@ func probeMediaWithLimits(path string, serviceID int, videoPID int, analyzeDur, 
 		DisplayHeight:       dispH,
 		FPS:                 math.Round(fps*1000) / 1000,
 		Duration:            math.Round(dur*1000) / 1000,
+		FormatStartTime:     formatStartTime,
 		StartTime:           startTime,
 		AudioStartTime:      audioStartTime,
 		HasAudio:            aStream != nil,

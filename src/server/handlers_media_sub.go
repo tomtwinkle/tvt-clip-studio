@@ -320,6 +320,7 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]any{"ok": false, "error": sErr.Error()})
 			return
 		}
+		s.invalidateNicoEmptyCache(st.Path)
 		writeJSON(w, 200, map[string]any{
 			"ok":       true,
 			"path":     savedPath,
@@ -339,28 +340,18 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 		s.mu.RLock()
 		cfg := s.cfg
 		s.mu.RUnlock()
-		savedPath, comments := s.resolveNicoCommentsForSession(cfg, st)
+		res := s.resolveNicoCommentsDetailedForSession(cfg, st)
+		comments := res.Comments
 		if comments == nil {
 			comments = []NicoComment{}
 		}
-		jkID := ResolveJikkyoChannelID(st.ChannelName)
-		if jkID == "" {
-			jkID = ResolveJikkyoChannelID(st.EventName)
-		}
-		hint := ""
-		if len(comments) == 0 {
-			if jkID == "" {
-				hint = "実況ID不明"
-			} else {
-				hint = jkID + " ログ未検出 (NicoJK.iniのlogfileMode=1 / フォルダ設定を確認)"
-			}
-		}
 		writeJSON(w, 200, map[string]any{
 			"ok":       true,
-			"path":     savedPath,
+			"path":     res.SavedPath,
+			"source":   res.Source,
 			"count":    len(comments),
-			"jkId":     jkID,
-			"hint":     hint,
+			"jkId":     res.JKID,
+			"hint":     res.Hint,
 			"comments": comments,
 		})
 	})
@@ -386,15 +377,16 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 			subDir = filepath.Join(cfgSnap.TempDir, "Subtitles")
 		}
 		assCachePath := filepath.Join(subDir, subtitleMediaKey(st.Path)+".ass")
-		if rawASS, rErr := os.ReadFile(assCachePath); rErr == nil && len(rawASS) > 0 {
+		if rawASS, rErr := os.ReadFile(assCachePath); rErr == nil && len(rawASS) > 0 && hasCurrentASSCacheMarker(string(rawASS)) {
 			if colorCues := ExtractARIBCuesWithColors(string(rawASS)); len(colorCues) > 0 {
 				s.subCache.SetCues(st.Probe, colorCues)
 				writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": colorCues, "count": len(colorCues), "dialogues": BuildDialogueSpans(colorCues)})
 				return
 			}
 		} else if exASS, aErr := ExtractARIBSubtitlesASS(st.Probe); aErr == nil && strings.Contains(exASS, "Dialogue:") {
-			_ = atomicWriteFile(assCachePath, []byte(exASS), 0644)
-			if colorCues := ExtractARIBCuesWithColors(exASS); len(colorCues) > 0 {
+			markedASS := stampASSCacheMarker(exASS)
+			_ = atomicWriteFile(assCachePath, []byte(markedASS), 0644)
+			if colorCues := ExtractARIBCuesWithColors(markedASS); len(colorCues) > 0 {
 				s.subCache.SetCues(st.Probe, colorCues)
 				writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": colorCues, "count": len(colorCues), "dialogues": BuildDialogueSpans(colorCues)})
 				return

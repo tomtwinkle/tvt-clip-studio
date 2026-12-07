@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -17,6 +18,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+)
+
+var (
+	kakoLogBaseURL      = "https://jikkyo.tsukumijima.net"
+	nxJikkyoBaseURL     = "https://nx-jikkyo.tsukumijima.net"
+	nicoNowFunc         = time.Now
+	nicoHTTPClient      = &http.Client{Timeout: 12 * time.Second}
+	jstLocation         = time.FixedZone("JST", 9*3600)
+	errKakoLogTooRecent = errors.New("kakolog window too recent")
 )
 
 type NicoComment struct {
@@ -526,15 +536,23 @@ func ResolveJikkyoChannelID(channelName string) string {
 	}{
 		{[]string{"bs11", "bsイレブン"}, "jk211"},
 		{[]string{"bs12", "トゥエルビ", "twellv"}, "jk222"},
+		{[]string{"bsアニマックス", "アニマックス"}, "jk236"},
+		{[]string{"wowowprime", "wowowプライム"}, "jk191"},
+		{[]string{"wowowlive", "wowowライブ"}, "jk192"},
+		{[]string{"wowowcinema", "wowowシネマ"}, "jk193"},
+		{[]string{"wowowplus", "wowowプラス"}, "jk252"},
 		{[]string{"bs日テレ"}, "jk141"},
 		{[]string{"bs朝日"}, "jk151"},
 		{[]string{"bs-tbs", "bstbs"}, "jk161"},
 		{[]string{"bsテレ東", "bsジャパン"}, "jk171"},
 		{[]string{"bsフジ"}, "jk181"},
-		{[]string{"bs松竹東急"}, "jk260"},
+		{[]string{"j:combs", "j：combs", "jcombs", "bs松竹東急"}, "jk260"},
 		{[]string{"bsよしもと"}, "jk265"},
-		{[]string{"bs10", "bsjapanext"}, "jk263"},
-		{[]string{"nhkbs", "nhk-bs"}, "jk101"},
+		{[]string{"nhkbsプレミアム4k", "nhkbsp4k", "bsp4k", "bsプレミアム", "bs103"}, "jk103"},
+		{[]string{"nhkbs", "nhk-bs", "bs101"}, "jk101"},
+		{[]string{"bs10スタ-", "スタ-チャンネル"}, "jk201"},
+		{[]string{"bs10"}, "jk200"},
+		{[]string{"bsjapanext"}, "jk263"},
 		{[]string{"at-x", "atx"}, "jk333"},
 		{[]string{"tokyomx", "東京mx", "mx1", "mx2"}, "jk9"},
 		{[]string{"nhk総合", "nhkg"}, "jk1"},
@@ -547,6 +565,8 @@ func ResolveJikkyoChannelID(channelName string) string {
 		{[]string{"テレ玉", "テレビ埼玉"}, "jk10"},
 		{[]string{"tvk", "テレビ神奈川"}, "jk11"},
 		{[]string{"チバテレ", "千葉テレビ"}, "jk12"},
+		{[]string{"サンテレビ", "suntv"}, "jk13"},
+		{[]string{"kbs京都"}, "jk14"},
 	}
 	for _, r := range rules {
 		for _, k := range r.keys {
@@ -559,7 +579,8 @@ func ResolveJikkyoChannelID(channelName string) string {
 }
 
 var (
-	reChatElem     = regexp.MustCompile(`<chat\s+([^>]+)>(.*?)</chat>`)
+	reChatElem     = regexp.MustCompile(`(?s)<chat\s+([^>]+)>(.*?)</chat>`)
+	reXMLError     = regexp.MustCompile(`(?s)<error>(.*?)</error>`)
 	reAttrDate     = regexp.MustCompile(`\bdate="([0-9]+)"`)
 	reAttrDateUsec = regexp.MustCompile(`\bdate_usec="([0-9]+)"`)
 	reAttrMail     = regexp.MustCompile(`\bmail="([^"]*)"`)
@@ -654,17 +675,13 @@ func saveNicoCommentsStruct(cfg StudioConfig, mediaPath, channel, event, source 
 	return outPath, nil
 }
 
-// FindLocalNicoJKComments searches local TVTest NicoJK log folders for jk<id> logs overlapping [startUnix, endUnix].
-func FindLocalNicoJKComments(baseDir string, cfg StudioConfig, jkID string, startUnix, endUnix int64) (string, []NicoComment) {
-	if jkID == "" || startUnix <= 0 || endUnix <= startUnix {
-		return "", nil
-	}
-	var roots []string
+func collectNicoJKRoots(baseDir string, cfg StudioConfig) []string {
+	var rawRoots []string
 	if d := strings.TrimSpace(cfg.NicoJKLogDir); d != "" {
-		roots = append(roots, d)
+		rawRoots = append(rawRoots, d)
 	}
 	parentDir := filepath.Dir(filepath.Clean(baseDir))
-	roots = append(roots,
+	rawRoots = append(rawRoots,
 		filepath.Join(baseDir, "Plugins", "NicoJK"),
 		filepath.Join(parentDir, "TVTest64", "Plugins", "NicoJK"),
 		filepath.Join(parentDir, "TVTest", "Plugins", "NicoJK"),
@@ -677,7 +694,7 @@ func FindLocalNicoJKComments(baseDir string, cfg StudioConfig, jkID string, star
 				continue
 			}
 			tvtDir := filepath.Join(parentDir, sib.Name())
-			roots = append(roots, filepath.Join(tvtDir, "Plugins", "NicoJK"))
+			rawRoots = append(rawRoots, filepath.Join(tvtDir, "Plugins", "NicoJK"))
 			iniP := filepath.Join(tvtDir, "Plugins", "NicoJK.ini")
 			if rawIni, iErr := os.ReadFile(iniP); iErr == nil {
 				for _, ln := range strings.Split(strings.ReplaceAll(string(rawIni), "\r\n", "\n"), "\n") {
@@ -689,9 +706,9 @@ func FindLocalNicoJKComments(baseDir string, cfg StudioConfig, jkID string, star
 						v := strings.TrimSpace(ln[eq+1:])
 						if v != "" {
 							if filepath.IsAbs(v) {
-								roots = append(roots, v)
+								rawRoots = append(rawRoots, v)
 							} else {
-								roots = append(roots, filepath.Join(tvtDir, v))
+								rawRoots = append(rawRoots, filepath.Join(tvtDir, v))
 							}
 						}
 					}
@@ -699,14 +716,43 @@ func FindLocalNicoJKComments(baseDir string, cfg StudioConfig, jkID string, star
 			}
 		}
 	}
-	seenRoot := make(map[string]bool)
-	for _, root := range roots {
+	seenRoot := make(map[string]bool, len(rawRoots))
+	out := make([]string, 0, len(rawRoots))
+	for _, root := range rawRoots {
 		cleanRoot := filepath.Clean(root)
 		key := strings.ToLower(cleanRoot)
 		if seenRoot[key] {
 			continue
 		}
 		seenRoot[key] = true
+		out = append(out, cleanRoot)
+	}
+	return out
+}
+
+// HasLocalNicoJKLogDir checks whether any configured/auto-detected NicoJK root exists and whether jkID subdir exists.
+func HasLocalNicoJKLogDir(baseDir string, cfg StudioConfig, jkID string) (hasRoot bool, hasChannelDir bool) {
+	for _, cleanRoot := range collectNicoJKRoots(baseDir, cfg) {
+		info, err := os.Stat(cleanRoot)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		hasRoot = true
+		if jkID != "" {
+			if cInfo, cErr := os.Stat(filepath.Join(cleanRoot, jkID)); cErr == nil && cInfo.IsDir() {
+				return true, true
+			}
+		}
+	}
+	return hasRoot, false
+}
+
+// FindLocalNicoJKComments searches local TVTest NicoJK log folders for jk<id> logs overlapping [startUnix, endUnix].
+func FindLocalNicoJKComments(baseDir string, cfg StudioConfig, jkID string, startUnix, endUnix int64) (string, []NicoComment) {
+	if jkID == "" || startUnix <= 0 || endUnix <= startUnix {
+		return "", nil
+	}
+	for _, cleanRoot := range collectNicoJKRoots(baseDir, cfg) {
 		chDir := filepath.Join(cleanRoot, jkID)
 		entries, err := os.ReadDir(chDir)
 		if err != nil {
@@ -754,39 +800,334 @@ func FetchKakoLogNicoComments(jkID string, startUnix, endUnix int64) ([]NicoComm
 	if jkID == "" || startUnix <= 0 || endUnix <= startUnix {
 		return nil, fmt.Errorf("invalid jikkyo range")
 	}
-	u := fmt.Sprintf("https://jikkyo.tsukumijima.net/api/kakolog/%s?starttime=%d&endtime=%d&format=xml", jkID, startUnix, endUnix)
-	client := &http.Client{Timeout: 8 * time.Second}
+	const (
+		marginSec      int64 = 5
+		clockSafetySec int64 = 15
+		maxSpanSec     int64 = 3*86400 - 60
+	)
+	reqStart := startUnix - marginSec
+	if reqStart < 1 {
+		reqStart = 1
+	}
+	reqEnd := endUnix + marginSec
+	maxAllowedEnd := nicoNowFunc().Unix() - clockSafetySec
+	if reqEnd > maxAllowedEnd {
+		reqEnd = maxAllowedEnd
+	}
+	if reqEnd <= reqStart {
+		return nil, errKakoLogTooRecent
+	}
+	if reqEnd-reqStart > maxSpanSec {
+		reqEnd = reqStart + maxSpanSec
+	}
+
+	base := strings.TrimRight(kakoLogBaseURL, "/")
+	fetchRange := func(qStart, qEnd int64) ([]byte, string, error) {
+		u := fmt.Sprintf("%s/api/kakolog/%s?starttime=%d&endtime=%d&format=xml", base, jkID, qStart, qEnd)
+		req, err := http.NewRequest("GET", u, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		req.Header.Set("User-Agent", "TVTClipStudio/1.0")
+		resp, err := nicoHTTPClient.Do(req)
+		if err != nil {
+			return nil, "", err
+		}
+		defer resp.Body.Close()
+		dateHdr := resp.Header.Get("Date")
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, dateHdr, fmt.Errorf("kakolog HTTP %d", resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+		return body, dateHdr, err
+	}
+
+	body, dateHdr, err := fetchRange(reqStart, reqEnd)
+	if err != nil {
+		return nil, err
+	}
+	if m := reXMLError.FindSubmatch(body); len(m) >= 2 {
+		errMsg := strings.TrimSpace(html.UnescapeString(string(m[1])))
+		if srvTime, pErr := http.ParseTime(dateHdr); pErr == nil {
+			srvSafe := srvTime.Unix() - 5
+			if srvSafe <= reqStart {
+				return nil, errKakoLogTooRecent
+			}
+			if srvSafe < reqEnd {
+				body2, _, err2 := fetchRange(reqStart, srvSafe)
+				if err2 != nil {
+					return nil, err2
+				}
+				if m2 := reXMLError.FindSubmatch(body2); len(m2) >= 2 {
+					errMsg2 := strings.TrimSpace(html.UnescapeString(string(m2[1])))
+					return nil, fmt.Errorf("kakolog error: %s", errMsg2)
+				}
+				body = body2
+			} else {
+				return nil, fmt.Errorf("kakolog error: %s", errMsg)
+			}
+		} else {
+			return nil, fmt.Errorf("kakolog error: %s", errMsg)
+		}
+	}
+
+	comments := ParseNicoCommentsWindow(body, startUnix, endUnix)
+	if len(comments) == 0 {
+		return nil, nil
+	}
+	return comments, nil
+}
+
+func parseNXJikkyoTime(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05.999999999", "2006-01-02T15:04:05.999999", "2006-01-02T15:04:05"} {
+		if t, err := time.ParseInLocation(layout, s, jstLocation); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func fetchNXThreadComments(base, threadID string, startUnix, endUnix int64) ([]NicoComment, error) {
+	u := fmt.Sprintf("%s/api/v1/threads/%s", base, threadID)
 	req, err := http.NewRequest("GET", u, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "TVTClipStudio/1.0")
-	resp, err := client.Do(req)
+	resp, err := nicoHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("kakolog HTTP %d", resp.StatusCode)
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("nx-jikkyo thread HTTP %d", resp.StatusCode)
+	}
+
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 48*1024*1024))
+	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
 	}
-	comments := ParseNicoCommentsWindow(body, startUnix, endUnix)
-	if len(comments) == 0 {
-		return nil, fmt.Errorf("no comments in kakolog response")
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, fmt.Errorf("unexpected nx-jikkyo response shape")
 	}
-	return comments, nil
+
+	minT := float64(startUnix) - 5.0
+	maxT := float64(endUnix) + 5.0
+	type nxComment struct {
+		Date    string `json:"date"`
+		Mail    string `json:"mail"`
+		Content string `json:"content"`
+	}
+	var out []NicoComment
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, _ := kTok.(string)
+		if key != "comments" {
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		valTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if valTok == nil {
+			continue
+		}
+		delim, ok := valTok.(json.Delim)
+		if !ok || delim != '[' {
+			continue
+		}
+		for dec.More() {
+			var c nxComment
+			if err := dec.Decode(&c); err != nil {
+				return nil, err
+			}
+			txt := strings.TrimSpace(c.Content)
+			if txt == "" {
+				continue
+			}
+			dt, ok := parseNXJikkyoTime(c.Date)
+			if !ok {
+				continue
+			}
+			absSec := float64(dt.UnixNano()) / 1e9
+			if absSec < minT || absSec > maxT {
+				continue
+			}
+			rel := math.Max(0, absSec-float64(startUnix))
+			pos, col, sz := parseNicoMail(c.Mail)
+			out = append(out, NicoComment{
+				TimeSec: rel,
+				Text:    txt,
+				Pos:     pos,
+				Color:   col,
+				Size:    sz,
+				Mail:    strings.TrimSpace(c.Mail),
+			})
+		}
+		if _, err := dec.Token(); err != nil { // closing ']'
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
-// AutoSaveNicoCommentsForSession automatically locates/fetches and persists NicoNico comments
-// when a media session is loaded in Studio (saved cache -> sidecar -> local NicoJK -> KakoLog API).
-func AutoSaveNicoCommentsForSession(baseDir string, cfg StudioConfig, mediaPath, channel, event, capturedAt string, durationSec float64) (string, string, []NicoComment) {
-	mediaPath = strings.TrimSpace(mediaPath)
-	if mediaPath == "" {
-		return "", "", nil
+// FetchNXJikkyoNicoComments fetches real-time/recent Jikkyo comments from NX-Jikkyo thread API.
+func FetchNXJikkyoNicoComments(jkID string, startUnix, endUnix int64) ([]NicoComment, error) {
+	if jkID == "" || startUnix <= 0 || endUnix <= startUnix {
+		return nil, fmt.Errorf("invalid jikkyo range")
 	}
+	base := strings.TrimRight(nxJikkyoBaseURL, "/")
+	u := fmt.Sprintf("%s/api/v1/channels/%s/threads", base, jkID)
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "TVTClipStudio/1.0")
+	resp, err := nicoHTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	body, rErr := func() ([]byte, error) {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, nil
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("nx-jikkyo threads HTTP %d", resp.StatusCode)
+		}
+		return io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	}()
+	if rErr != nil {
+		return nil, rErr
+	}
+	if len(body) == 0 {
+		return nil, nil
+	}
+
+	type nxThread struct {
+		ID      int64  `json:"id"`
+		StartAt string `json:"start_at"`
+		EndAt   string `json:"end_at"`
+		Status  string `json:"status"`
+	}
+	var threads []nxThread
+	if err := json.Unmarshal(body, &threads); err != nil {
+		return nil, err
+	}
+
+	winStart := startUnix - 5
+	winEnd := endUnix + 5
+	var targetIDs []string
+	for _, th := range threads {
+		if strings.EqualFold(th.Status, "UPCOMING") || th.ID <= 0 {
+			continue
+		}
+		ts, ok1 := parseNXJikkyoTime(th.StartAt)
+		te, ok2 := parseNXJikkyoTime(th.EndAt)
+		if !ok1 || !ok2 {
+			continue
+		}
+		if te.Unix() < winStart || ts.Unix() > winEnd {
+			continue
+		}
+		targetIDs = append(targetIDs, strconv.FormatInt(th.ID, 10))
+		if len(targetIDs) >= 2 {
+			break
+		}
+	}
+	if len(targetIDs) == 0 {
+		return nil, nil
+	}
+
+	var all []NicoComment
+	var lastErr error
+	for _, tid := range targetIDs {
+		cs, err := fetchNXThreadComments(base, tid, startUnix, endUnix)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		all = append(all, cs...)
+	}
+	if len(all) == 0 {
+		return nil, lastErr
+	}
+	return normalizeNicoComments(all), nil
+}
+
+type NicoResolveResult struct {
+	SavedPath string
+	Source    string
+	Comments  []NicoComment
+	JKID      string
+	Hint      string
+	APIError  string
+}
+
+func buildNicoEmptyHint(baseDir string, cfg StudioConfig, jkID string, endUnix int64, kakoTooRecent bool, kakoErr, nxErr string) string {
+	hasRoot, hasChDir := HasLocalNicoJKLogDir(baseDir, cfg, jkID)
+	isRecent := nicoNowFunc().Unix()-endUnix < 360
+	if cfg.AutoFetchNicoComments {
+		switch {
+		case hasChDir && isRecent:
+			return jkID + " この時間帯の投稿なし (過去ログ反映待ちの場合あり)"
+		case hasChDir:
+			return jkID + " この時間帯の投稿なし"
+		case kakoErr != "" && nxErr != "":
+			return jkID + " 取得エラー (API応答失敗 / ローカルログ未検出)"
+		case kakoErr == "" && nxErr == "" && (isRecent || kakoTooRecent):
+			return jkID + " この時間帯の投稿なし (過去ログ反映は約5分後)"
+		case kakoErr == "" && nxErr == "":
+			return jkID + " この時間帯の投稿なし (過去ログ/NXとも0件)"
+		case kakoErr != "":
+			return jkID + " この時間帯の投稿なし (過去ログ取得失敗)"
+		case nxErr != "" && (kakoTooRecent || isRecent):
+			return jkID + " 過去ログ反映待ち (約5分後 / NX取得失敗)"
+		default:
+			return jkID + " この時間帯の投稿なし (NX取得失敗)"
+		}
+	}
+	if hasChDir {
+		return jkID + " この時間帯の投稿なし"
+	}
+	if !hasRoot {
+		return jkID + " ログ未検出 (NicoJK.iniのlogfileMode=1または2 / フォルダ設定を確認)"
+	}
+	return jkID + " ローカルログ未検出 (自動取得OFF)"
+}
+
+// AutoSaveNicoCommentsDetailed locates/fetches and persists NicoNico comments for a session,
+// returning structured diagnostics on empty/error cases (cached -> sidecar -> local NicoJK -> KakoLog API -> NX-Jikkyo API).
+func AutoSaveNicoCommentsDetailed(baseDir string, cfg StudioConfig, mediaPath, channel, event, capturedAt string, durationSec float64) NicoResolveResult {
+	mediaPath = strings.TrimSpace(mediaPath)
+	jkID := ResolveJikkyoChannelID(channel)
+	if jkID == "" {
+		jkID = ResolveJikkyoChannelID(event)
+	}
+	if mediaPath == "" {
+		return NicoResolveResult{JKID: jkID}
+	}
+
 	// 1. Check already persisted JSON or sidecar (.jkl/.xml/.jkc)
 	if existingPath, existing := LoadNicoCommentsForMedia(cfg, mediaPath); len(existing) > 0 {
 		dir := strings.TrimSpace(cfg.NicoCommentsDir)
@@ -796,19 +1137,19 @@ func AutoSaveNicoCommentsForSession(baseDir string, cfg StudioConfig, mediaPath,
 		persistedPath := filepath.Join(dir, nicoCommentKey(mediaPath)+".json")
 		if !strings.EqualFold(filepath.Clean(existingPath), filepath.Clean(persistedPath)) {
 			if sp, err := saveNicoCommentsStruct(cfg, mediaPath, channel, event, "sidecar", existing); err == nil {
-				return sp, "sidecar", existing
+				return NicoResolveResult{SavedPath: sp, Source: "sidecar", Comments: existing, JKID: jkID}
 			}
 		}
-		return existingPath, "cached", existing
+		return NicoResolveResult{SavedPath: existingPath, Source: "cached", Comments: existing, JKID: jkID}
 	}
 
-	jkID := ResolveJikkyoChannelID(channel)
 	if jkID == "" {
-		jkID = ResolveJikkyoChannelID(event)
+		return NicoResolveResult{Hint: "実況ID不明"}
 	}
-	if jkID == "" || durationSec <= 0 {
-		return "", "", nil
+	if durationSec <= 0 {
+		return NicoResolveResult{JKID: jkID, Hint: jkID + " 動画長不明"}
 	}
+
 	zeroT := 0.0
 	startDT := ResolveCaptureDateTime(capturedAt, &zeroT, durationSec)
 	endDT := startDT.Add(time.Duration(durationSec * float64(time.Second)))
@@ -818,17 +1159,54 @@ func AutoSaveNicoCommentsForSession(baseDir string, cfg StudioConfig, mediaPath,
 	// 2. Local TVTest NicoJK log folder
 	if _, localC := FindLocalNicoJKComments(baseDir, cfg, jkID, startUnix, endUnix); len(localC) > 0 {
 		if sp, err := saveNicoCommentsStruct(cfg, mediaPath, channel, event, "nicojk_local", localC); err == nil {
-			return sp, "nicojk_local", localC
+			return NicoResolveResult{SavedPath: sp, Source: "nicojk_local", Comments: localC, JKID: jkID}
+		}
+		return NicoResolveResult{Source: "nicojk_local", Comments: localC, JKID: jkID}
+	}
+
+	// 3. Public Jikkyo KakoLog API + NX-Jikkyo fallback (when enabled)
+	kakoTooRecent := false
+	var kakoErr, nxErr string
+	if cfg.AutoFetchNicoComments {
+		apiC, err := FetchKakoLogNicoComments(jkID, startUnix, endUnix)
+		if err == nil && len(apiC) > 0 {
+			if sp, sErr := saveNicoCommentsStruct(cfg, mediaPath, channel, event, "kakolog_api", apiC); sErr == nil {
+				return NicoResolveResult{SavedPath: sp, Source: "kakolog_api", Comments: apiC, JKID: jkID}
+			}
+			return NicoResolveResult{Source: "kakolog_api", Comments: apiC, JKID: jkID}
+		}
+		if errors.Is(err, errKakoLogTooRecent) {
+			kakoTooRecent = true
+		} else if err != nil {
+			kakoErr = err.Error()
+			logMsg("[nico] KakoLog fetch failed for %s (%d..%d): %v", jkID, startUnix, endUnix, err)
+		}
+
+		nxC, nxFetchErr := FetchNXJikkyoNicoComments(jkID, startUnix, endUnix)
+		if nxFetchErr == nil && len(nxC) > 0 {
+			if sp, sErr := saveNicoCommentsStruct(cfg, mediaPath, channel, event, "nx_jikkyo_api", nxC); sErr == nil {
+				return NicoResolveResult{SavedPath: sp, Source: "nx_jikkyo_api", Comments: nxC, JKID: jkID}
+			}
+			return NicoResolveResult{Source: "nx_jikkyo_api", Comments: nxC, JKID: jkID}
+		}
+		if nxFetchErr != nil {
+			nxErr = nxFetchErr.Error()
+			logMsg("[nico] NX-Jikkyo fetch failed for %s (%d..%d): %v", jkID, startUnix, endUnix, nxFetchErr)
 		}
 	}
 
-	// 3. Public Jikkyo KakoLog API (when enabled)
-	if cfg.AutoFetchNicoComments {
-		if apiC, err := FetchKakoLogNicoComments(jkID, startUnix, endUnix); err == nil && len(apiC) > 0 {
-			if sp, sErr := saveNicoCommentsStruct(cfg, mediaPath, channel, event, "kakolog_api", apiC); sErr == nil {
-				return sp, "kakolog_api", apiC
-			}
-		}
+	apiErr := strings.TrimSpace(strings.Trim(strings.Join([]string{kakoErr, nxErr}, "; "), "; "))
+	hint := buildNicoEmptyHint(baseDir, cfg, jkID, endUnix, kakoTooRecent, kakoErr, nxErr)
+	return NicoResolveResult{
+		JKID:     jkID,
+		Hint:     hint,
+		APIError: apiErr,
 	}
-	return "", "", nil
+}
+
+// AutoSaveNicoCommentsForSession automatically locates/fetches and persists NicoNico comments
+// when a media session is loaded in Studio (saved cache -> sidecar -> local NicoJK -> KakoLog/NX-Jikkyo API).
+func AutoSaveNicoCommentsForSession(baseDir string, cfg StudioConfig, mediaPath, channel, event, capturedAt string, durationSec float64) (string, string, []NicoComment) {
+	res := AutoSaveNicoCommentsDetailed(baseDir, cfg, mediaPath, channel, event, capturedAt, durationSec)
+	return res.SavedPath, res.Source, res.Comments
 }

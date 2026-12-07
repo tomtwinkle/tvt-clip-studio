@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -374,6 +375,51 @@ func resizeNRGBABilinear(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
 	return dst
 }
 
+func burnActiveASSOrDrawtextOnStill(
+	tmpWorkDir string,
+	workImg *image.NRGBA,
+	rawPNG []byte,
+	modified bool,
+	aribASS, nicoASS string,
+	burnSubtitles bool,
+	dispH int,
+	cfg StudioConfig,
+) (*image.NRGBA, []byte, bool) {
+	if workImg == nil || (aribASS == "" && nicoASS == "") {
+		return workImg, rawPNG, modified
+	}
+	var aribBurned, nicoBurned bool
+	workImg, rawPNG, modified, aribBurned, nicoBurned = burnASSOverlaysOnStill(tmpWorkDir, workImg, rawPNG, modified, aribASS, nicoASS)
+	if burnSubtitles && aribASS != "" && !aribBurned && workImg != nil {
+		subTxt := strings.TrimSpace(FormatCuesAsDialogue(ExtractARIBCuesWithColors(aribASS)))
+		if subTxt != "" {
+			dtIn := filepath.Join(tmpWorkDir, "arib_dt_in.png")
+			dtOut := filepath.Join(tmpWorkDir, "arib_dt.png")
+			inBytes := rawPNG
+			if modified || len(inBytes) == 0 {
+				inBytes, _ = encodePNGFast(workImg)
+			}
+			if len(inBytes) > 0 && os.WriteFile(dtIn, inBytes, 0644) == nil {
+				if dtErr := burnSubtitleTextWithDrawtext(tmpWorkDir, dtIn, dtOut, subTxt, dispH, cfg); dtErr == nil {
+					if sb, rErr := os.ReadFile(dtOut); rErr == nil {
+						if sim, _, dErr := image.Decode(bytes.NewReader(sb)); dErr == nil && imagesVisiblyDiffer(workImg, sim) {
+							workImg = toNRGBA(sim)
+							rawPNG = sb
+							modified = false
+						}
+					}
+				} else {
+					logMsg("[arib-burn] drawtext fallback failed: %v", dtErr)
+				}
+			}
+		}
+		if nicoASS != "" && !nicoBurned && workImg != nil {
+			workImg, rawPNG, modified, _, _ = burnASSOverlaysOnStill(tmpWorkDir, workImg, rawPNG, modified, "", nicoASS)
+		}
+	}
+	return workImg, rawPNG, modified
+}
+
 // burnASSOverlaysOnStill burns ARIB and/or Nico ASS subtitle filters onto a still image
 // in a single FFmpeg invocation to avoid redundant PNG encode/decode/process round-trips.
 func burnASSOverlaysOnStill(
@@ -520,6 +566,125 @@ func buildStillFilterChain(preset, deintMode string, dispW, dispH int, forAI boo
 		)
 	}
 	return strings.Join(parts, ",")
+}
+
+var reShowinfoPTS = regexp.MustCompile(`\bpts_time:\s*(-?[0-9]+(?:\.[0-9]+)?)`)
+
+func parseShowinfoFramePTS(stderrText string, usedPreSS, relSS, targetT float64) float64 {
+	var parsed []float64
+	for _, m := range reShowinfoPTS.FindAllStringSubmatch(stderrText, -1) {
+		if len(m) >= 2 {
+			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+				parsed = append(parsed, v)
+			}
+		}
+	}
+	if len(parsed) == 0 {
+		return targetT
+	}
+	chosen := parsed[len(parsed)-1]
+	for _, v := range parsed {
+		if v >= relSS-0.005 {
+			chosen = v
+			break
+		}
+	}
+	if chosen < 0 || chosen > (targetT-usedPreSS)+4.0 {
+		return targetT
+	}
+	return usedPreSS + chosen
+}
+
+func runFFmpegCaptureStderr(args ...string) (string, error) {
+	full := append([]string{"-y", "-hide_banner", "-loglevel", "info"}, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffmpeg", full...)
+	hideCmdWindow(cmd)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return stderr.String(), fmt.Errorf("ffmpeg timed out after %v", defaultCmdTimeout)
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 350 {
+			msg = msg[:350]
+		}
+		return stderr.String(), fmt.Errorf("ffmpeg failed (%w): %s", err, msg)
+	}
+	return stderr.String(), nil
+}
+
+func extractFrameToPNGWithPTS(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string) (float64, error) {
+	vSpec := ffmpegStreamSpec(probe, "video")
+	preSS := math.Max(0, targetT-preMargin)
+	relSS := math.Max(0, targetT-preSS)
+	vf := filterChain + ",showinfo,format=rgb24"
+
+	stderrText, err := runFFmpegCaptureStderr(
+		"-analyzeduration", "2000000", "-probesize", "3000000",
+		"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
+		"-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn",
+		"-c:v", "png", "-compression_level", "1", outPNG,
+	)
+	if err == nil {
+		if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
+			return parseShowinfoFramePTS(stderrText, preSS, relSS, targetT), nil
+		}
+	}
+	if err != nil {
+		stderrFull, errFull := runFFmpegCaptureStderr(
+			"-analyzeduration", "8000000", "-probesize", "10000000",
+			"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
+			"-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn",
+			"-c:v", "png", "-compression_level", "1", outPNG,
+		)
+		if errFull == nil {
+			if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
+				return parseShowinfoFramePTS(stderrFull, preSS, relSS, targetT), nil
+			}
+		}
+	}
+	fallbackSS := math.Max(0, preSS-1.5)
+	if fallbackSS == preSS && targetT > 0 {
+		fallbackSS = 0
+	}
+	stderr2, err2 := runFFmpegCaptureStderr(
+		"-analyzeduration", "8000000", "-probesize", "10000000",
+		"-ss", fmt.Sprintf("%.3f", fallbackSS), "-i", probe.Path,
+		"-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn",
+		"-c:v", "png", "-compression_level", "1", outPNG,
+	)
+	if err2 == nil {
+		if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
+			return parseShowinfoFramePTS(stderr2, fallbackSS, 0, targetT), nil
+		}
+	}
+	if fallbackSS > 0 {
+		fallbackSS2 := math.Max(0, preSS-4.5)
+		if fallbackSS2 == fallbackSS {
+			fallbackSS2 = 0
+		}
+		stderr3, err3 := runFFmpegCaptureStderr(
+			"-analyzeduration", "8000000", "-probesize", "10000000",
+			"-ss", fmt.Sprintf("%.3f", fallbackSS2), "-i", probe.Path,
+			"-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn",
+			"-c:v", "png", "-compression_level", "1", outPNG,
+		)
+		if err3 == nil {
+			if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
+				return parseShowinfoFramePTS(stderr3, fallbackSS2, 0, targetT), nil
+			}
+		} else {
+			err2 = err3
+		}
+	}
+	if err2 != nil {
+		return targetT, err2
+	}
+	return targetT, fmt.Errorf("ffmpeg produced no frame for %s at %.3fs", filepath.Base(probe.Path), targetT)
 }
 
 func extractFrameToPNG(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string) error {
@@ -868,10 +1033,13 @@ func captureFromTSBytesInternal(
 	var workImg *image.NRGBA
 	var rawPNG []byte
 	modified := false
+	actualSubT := targetT
 	if burnSubtitles && sSpec != "" {
 		chainCPU := buildStillFilterChain(preset, deintMode, dispW, dispH, false)
-		if err := extractFrameToPNG(probe, targetT, 0.75, chainCPU, basePNG); err != nil {
-			return nil, err
+		var exErr error
+		actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
+		if exErr != nil {
+			return nil, exErr
 		}
 		rb, rErr := os.ReadFile(basePNG)
 		if rErr != nil {
@@ -941,15 +1109,13 @@ func captureFromTSBytesInternal(
 
 	aribASS := ""
 	if burnSubtitles && sSpec != "" {
-		aribASS = BuildShiftedARIBASS(probe, cfg, targetT, targetT, dispW, dispH)
+		aribASS = BuildShiftedARIBASS(probe, cfg, actualSubT, actualSubT, dispW, dispH)
 	}
 	nicoASS := ""
 	if hasNico {
-		nicoASS = GenerateNicoASS(nicoComments, dispW, dispH, targetT, targetT+1.0, 0.85)
+		nicoASS = GenerateNicoASS(nicoComments, dispW, dispH, actualSubT, actualSubT+1.0, 0.85)
 	}
-	if (aribASS != "" || nicoASS != "") && workImg != nil {
-		workImg, rawPNG, modified, _, _ = burnASSOverlaysOnStill(tmpWorkDir, workImg, rawPNG, modified, aribASS, nicoASS)
-	}
+	workImg, rawPNG, modified = burnActiveASSOrDrawtextOnStill(tmpWorkDir, workImg, rawPNG, modified, aribASS, nicoASS, burnSubtitles, dispH, cfg)
 
 	if cropBox != nil && workImg != nil {
 		workImg = cropImageInMemory(workImg, cropBox)
@@ -1270,11 +1436,18 @@ func exportStillInternal(
 		basePNG := filepath.Join(tmpWorkDir, "base.png")
 		var workImg *image.NRGBA
 		var rawPNG []byte
+		actualSubT := t
 
 		syncAI := useAI && !asyncEnhance
 		if syncAI {
 			chainAI := buildStillFilterChain(preset, deint, probe.SrcWidth, probe.SrcHeight, true)
-			if err := extractFrameToPNG(probe, t, 0.75, chainAI, basePNG); err != nil {
+			if burnSubtitles {
+				var exErr error
+				actualSubT, exErr = extractFrameToPNGWithPTS(probe, t, 0.75, chainAI, basePNG)
+				if exErr != nil {
+					return nil, exErr
+				}
+			} else if err := extractFrameToPNG(probe, t, 0.75, chainAI, basePNG); err != nil {
 				return nil, err
 			}
 			if aiImg, ok := runVulkanESRGANImage(baseDir, basePNG, preset, dispW, dispH); ok && aiImg != nil {
@@ -1282,6 +1455,7 @@ func exportStillInternal(
 			} else {
 				syncAI = false
 				useAI = false
+				actualSubT = t
 			}
 		}
 		if !syncAI {
@@ -1290,7 +1464,13 @@ func exportStillInternal(
 				cpuPreset = "pure"
 			}
 			chainCPU := buildStillFilterChain(cpuPreset, deint, dispW, dispH, false)
-			if err := extractFrameToPNG(probe, t, 0.75, chainCPU, basePNG); err != nil {
+			if burnSubtitles {
+				var exErr error
+				actualSubT, exErr = extractFrameToPNGWithPTS(probe, t, 0.75, chainCPU, basePNG)
+				if exErr != nil {
+					return nil, exErr
+				}
+			} else if err := extractFrameToPNG(probe, t, 0.75, chainCPU, basePNG); err != nil {
 				return nil, err
 			}
 			rb, rErr := os.ReadFile(basePNG)
@@ -1325,46 +1505,13 @@ func exportStillInternal(
 		}
 		aribASS := ""
 		if burnSubtitles {
-			aribASS = BuildShiftedARIBASS(probe, cfg, t, t, dispW, dispH)
+			aribASS = BuildShiftedARIBASS(probe, cfg, actualSubT, actualSubT, dispW, dispH)
 		}
 		nicoASS := ""
 		if hasNico {
-			nicoASS = GenerateNicoASS(nicoComments, dispW, dispH, t, t+1.0, 0.85)
+			nicoASS = GenerateNicoASS(nicoComments, dispW, dispH, actualSubT, actualSubT+1.0, 0.85)
 		}
-		aribBurned := false
-		nicoBurned := false
-		if (aribASS != "" || nicoASS != "") && workImg != nil {
-			workImg, rawPNG, modified, aribBurned, nicoBurned = burnASSOverlaysOnStill(tmpWorkDir, workImg, rawPNG, modified, aribASS, nicoASS)
-		}
-		// Fallback: drawtext with Windows system Japanese font if ARIB ASS failed or produced no visible text
-		if burnSubtitles && !aribBurned && workImg != nil {
-			subTxt := ResolveSubtitleTextAt(probe, cfg, t, sceneNote)
-			if subTxt != "" {
-				dtIn := filepath.Join(tmpWorkDir, "arib_dt_in.png")
-				dtOut := filepath.Join(tmpWorkDir, "arib_dt.png")
-				inBytes := rawPNG
-				if modified || len(inBytes) == 0 {
-					inBytes, _ = encodePNGFast(workImg)
-				}
-				if len(inBytes) > 0 && os.WriteFile(dtIn, inBytes, 0644) == nil {
-					if dtErr := burnSubtitleTextWithDrawtext(tmpWorkDir, dtIn, dtOut, subTxt, dispH, cfg); dtErr == nil {
-						if sb, rErr := os.ReadFile(dtOut); rErr == nil {
-							if sim, _, dErr := image.Decode(bytes.NewReader(sb)); dErr == nil && imagesVisiblyDiffer(workImg, sim) {
-								workImg = toNRGBA(sim)
-								rawPNG = sb
-								modified = false
-								aribBurned = true
-							}
-						}
-					} else {
-						logMsg("[arib-burn] drawtext fallback failed: %v", dtErr)
-					}
-				}
-			}
-			if hasNico && nicoASS != "" && !nicoBurned && workImg != nil {
-				workImg, rawPNG, modified, _, _ = burnASSOverlaysOnStill(tmpWorkDir, workImg, rawPNG, modified, "", nicoASS)
-			}
-		}
+		workImg, rawPNG, modified = burnActiveASSOrDrawtextOnStill(tmpWorkDir, workImg, rawPNG, modified, aribASS, nicoASS, burnSubtitles, dispH, cfg)
 		if cropBox != nil && workImg != nil {
 			workImg = cropImageInMemory(workImg, cropBox)
 			modified = true
