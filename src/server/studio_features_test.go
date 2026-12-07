@@ -997,3 +997,75 @@ func TestLoadLiveLocalNicoCommentsAt_AlignsWithDuration(t *testing.T) {
 		t.Fatalf("loadLiveLocalNicoCommentsAt mismatch: %+v", got)
 	}
 }
+
+func TestPlanInstantCaptureVariantsAndHelpers(t *testing.T) {
+	variantCases := []struct {
+		mode    string
+		hasSub  bool
+		hasNico bool
+		want    []string
+	}{
+		{"single", false, false, []string{"clean"}},
+		{"single", true, false, []string{"clean"}},
+		{"single", false, true, []string{"clean"}},
+		{"single", true, true, []string{"clean"}},
+		{"with_sub", false, false, []string{"clean"}},
+		{"with_sub", true, false, []string{"clean", "sub"}},
+		{"with_sub", false, true, []string{"clean"}},
+		{"with_sub", true, true, []string{"clean", "sub"}},
+		{"with_sub_nico", true, true, []string{"clean", "sub", "sub_nico"}},
+		{"with_sub_nico", true, false, []string{"clean", "sub"}},
+		{"with_sub_nico", false, true, []string{"clean", "nico"}},
+		{"with_sub_nico", false, false, []string{"clean"}},
+	}
+	for _, tc := range variantCases {
+		got := planInstantCaptureVariants(tc.mode, tc.hasSub, tc.hasNico)
+		if len(got) != len(tc.want) {
+			t.Fatalf("planInstantCaptureVariants(%q, sub=%v, nico=%v) = %v, want %v", tc.mode, tc.hasSub, tc.hasNico, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("planInstantCaptureVariants(%q, sub=%v, nico=%v) = %v, want %v", tc.mode, tc.hasSub, tc.hasNico, got, tc.want)
+			}
+		}
+	}
+
+	// Active Nico comment window boundary tests
+	if !hasActiveNicoCommentAt([]NicoComment{{TimeSec: 1.0, Text: "ok", Pos: "naka"}}, 5.1) {
+		t.Errorf("expected scrolling comment at 1.0s to still be active at 5.1s")
+	}
+	if hasActiveNicoCommentAt([]NicoComment{{TimeSec: 1.0, Text: "expired", Pos: "naka"}}, 5.2) {
+		t.Errorf("expected scrolling comment at 1.0s to be expired at 5.2s")
+	}
+	if hasActiveNicoCommentAt([]NicoComment{{TimeSec: 10.5, Text: "future", Pos: "naka"}}, 10.0) {
+		t.Errorf("future comment (+0.5s) must not trigger active capture variant")
+	}
+	if !hasActiveNicoCommentAt([]NicoComment{{TimeSec: 2.0, Text: "top", Pos: "ue"}}, 4.9) {
+		t.Errorf("expected fixed ue comment at 2.0s to be active at 4.9s")
+	}
+	if hasActiveNicoCommentAt([]NicoComment{{TimeSec: 2.0, Text: "top_exp", Pos: "ue"}}, 5.0) {
+		t.Errorf("expected fixed ue comment at 2.0s to expire at 5.0s")
+	}
+	if hasActiveNicoCommentAt([]NicoComment{{TimeSec: 2.0, Text: "   ", Pos: "naka"}}, 2.5) {
+		t.Errorf("blank comment text must not count as active")
+	}
+
+	// Variant path builder and collision suffix
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "20261207_233700_000.png")
+	if got := buildVariantStillPath(basePath, "_sub"); got != filepath.Join(dir, "20261207_233700_000_sub.png") {
+		t.Fatalf("variant sub path = %q", got)
+	}
+	if got := buildVariantStillPath(basePath, "_sub_nico"); got != filepath.Join(dir, "20261207_233700_000_sub_nico.png") {
+		t.Fatalf("variant sub_nico path = %q", got)
+	}
+	if got := buildVariantStillPath(basePath, "_nico"); got != filepath.Join(dir, "20261207_233700_000_nico.png") {
+		t.Fatalf("variant nico path = %q", got)
+	}
+	if err := writeFileTest(filepath.Join(dir, "20261207_233700_000_sub.png"), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if got := buildVariantStillPath(basePath, "_sub"); got != filepath.Join(dir, "20261207_233700_000_sub_1.png") {
+		t.Fatalf("variant sub collision path = %q", got)
+	}
+}

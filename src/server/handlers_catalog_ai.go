@@ -643,6 +643,15 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 			}
 			s.cfg.CKeyCaptureMode = m
 		}
+		if _, has := body["instantCaptureMode"]; has {
+			m := strings.ToLower(strings.TrimSpace(jsonStr(body, "instantCaptureMode", "")))
+			if !validInstantCaptureModes[m] {
+				s.mu.Unlock()
+				writeJSON(w, 400, map[string]any{"ok": false, "error": "invalid instantCaptureMode"})
+				return
+			}
+			s.cfg.InstantCaptureMode = m
+		}
 		dbChanged := false
 		if _, has := body["catalogDbPath"]; has {
 			rawDB := strings.TrimSpace(jsonStr(body, "catalogDbPath", ""))

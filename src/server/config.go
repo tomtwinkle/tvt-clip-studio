@@ -59,6 +59,21 @@ type StudioConfig struct {
 	SubtitleFontColor          string  `json:"subtitleFontColor"`
 	SubtitleBgOpacity          float64 `json:"subtitleBgOpacity"`
 	CKeyCaptureMode            string  `json:"cKeyCaptureMode"`
+	InstantCaptureMode         string  `json:"instantCaptureMode"`
+}
+
+var validInstantCaptureModes = map[string]bool{
+	"single":        true,
+	"with_sub":      true,
+	"with_sub_nico": true,
+}
+
+func NormalizeInstantCaptureMode(mode string) string {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if validInstantCaptureModes[m] {
+		return m
+	}
+	return "single"
 }
 
 var validCKeyCaptureModes = map[string]bool{
@@ -153,6 +168,7 @@ func defaultConfig(baseDir string) StudioConfig {
 		SubtitleFontColor:          "#FFFFFF",
 		SubtitleBgOpacity:          0.68,
 		CKeyCaptureMode:            "nico_arib",
+		InstantCaptureMode:         "single",
 	}
 }
 
@@ -376,6 +392,9 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 	if m := strings.ToLower(strings.TrimSpace(kv["CKeyCaptureMode"])); validCKeyCaptureModes[m] {
 		cfg.CKeyCaptureMode = m
 	}
+	if m := strings.ToLower(strings.TrimSpace(kv["InstantCaptureMode"])); validInstantCaptureModes[m] {
+		cfg.InstantCaptureMode = m
+	}
 	return cfg
 }
 
@@ -426,7 +445,7 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"EmbedSearchMetadata", "IncludeSceneInFilename",
 		"AutoLocalAIMetadata", "LocalAIMode", "LocalAIEndpoint", "LocalAIModel", "LocalAIIdleSec",
 		"SuppressLogos", "EnableWebCharacterSearch", "NicoCommentsDir", "NicoJKLogDir", "AutoFetchNicoComments", "SubtitlesDir",
-		"SubtitleFontName", "SubtitleFontSize", "SubtitleFontColor", "SubtitleBgOpacity", "CKeyCaptureMode",
+		"SubtitleFontName", "SubtitleFontSize", "SubtitleFontColor", "SubtitleBgOpacity", "CKeyCaptureMode", "InstantCaptureMode",
 		"CatalogDBPath",
 	}
 	_, _, cKeyMode := ResolveCKeyCaptureMode(cfg.CKeyCaptureMode)
@@ -472,6 +491,7 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"SubtitleFontColor":             cfg.SubtitleFontColor,
 		"SubtitleBgOpacity":             fmt.Sprintf("%.2f", cfg.SubtitleBgOpacity),
 		"CKeyCaptureMode":               cKeyMode,
+		"InstantCaptureMode":            NormalizeInstantCaptureMode(cfg.InstantCaptureMode),
 	}
 
 	seen := make(map[string]bool)

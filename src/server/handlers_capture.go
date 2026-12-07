@@ -44,15 +44,50 @@ func decodeTVTMetaHeader(r *http.Request) map[string]any {
 	return meta
 }
 
-func (s *StudioServer) enqueueARIBDialogueAsync(tsBytes []byte, outFile, tmpDir string, svcID, vidPID, subPID int, delaySec float64) {
-	if outFile == "" || s.catalog == nil {
+func (s *StudioServer) enqueueARIBDialogueAsync(tsBytes []byte, outFiles []string, tmpDir string, svcID, vidPID, subPID int, delaySec float64) {
+	if len(outFiles) == 0 || s.catalog == nil {
 		return
 	}
-	go func(raw []byte) {
+	copied := append([]string(nil), outFiles...)
+	go func(raw []byte, targets []string) {
 		if dlg := ExtractARIBDialogueFromTSBytesForService(raw, tmpDir, svcID, vidPID, subPID, delaySec); dlg != "" {
-			s.catalog.EnqueueDialogueUpdate(outFile, dlg, "arib_auto")
+			for _, fp := range targets {
+				if fp != "" {
+					s.catalog.EnqueueDialogueUpdate(fp, dlg, "arib_auto")
+				}
+			}
 		}
-	}(tsBytes)
+	}(tsBytes, copied)
+}
+
+func extractResultPaths(res map[string]any) []string {
+	if res == nil {
+		return nil
+	}
+	if arr, ok := res["paths"].([]string); ok && len(arr) > 0 {
+		return arr
+	}
+	if p, ok := res["path"].(string); ok && p != "" {
+		return []string{p}
+	}
+	return nil
+}
+
+func formatVariantSummaryLabel(variants []string) string {
+	var labels []string
+	for _, v := range variants {
+		switch v {
+		case "clean":
+			labels = append(labels, "通常")
+		case "sub":
+			labels = append(labels, "字幕")
+		case "nico":
+			labels = append(labels, "コメント")
+		case "sub_nico":
+			labels = append(labels, "字幕+コメント")
+		}
+	}
+	return strings.Join(labels, "/")
 }
 
 func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
@@ -83,13 +118,21 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		// Never write to clipboard unless explicitly triggered by a clipboard copy button/key
 		copyClip := jsonBool(body, "explicitClipboard", false)
 		burnSub := jsonBool(body, "burnSubtitles", false)
+		burnNicoReq := jsonBool(body, "burnNicoComments", false)
 		suppressLogos := jsonBool(body, "suppressLogos", cfg.SuppressLogos)
 		captureAt := nicoNowFunc()
+		multiMode := "single"
 		var nicoList []NicoComment
 		var liveNicoAt *time.Time
-		if jsonBool(body, "burnNicoComments", false) {
+		if burnNicoReq {
 			_, nicoList = LoadNicoCommentsForMedia(cfg, tsPath)
 			if len(nicoList) == 0 {
+				t := captureAt
+				liveNicoAt = &t
+			}
+		} else if !burnSub {
+			multiMode = NormalizeInstantCaptureMode(cfg.InstantCaptureMode)
+			if multiMode == "with_sub_nico" {
 				t := captureAt
 				liveNicoAt = &t
 			}
@@ -104,22 +147,32 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 			svcID, vidPID, subPID, preset, "bwdif", "png", nil,
 			burnSub, suppressLogos, copyClip, false, "interval",
 			jsonStr(body, "outputDir", ""), orgPtr, jsonStr(body, "folderStructure", ""),
-			nicoList, true, liveNicoAt,
+			nicoList, true, liveNicoAt, multiMode,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		s.enqueueCatalogFromResult(res, "still", chName, evName, "", "", "", tsPath, nil)
-		if fp, _ := res["path"].(string); fp != "" {
-			s.enqueueARIBDialogueAsync(tsBytes, fp, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
+		savedPaths := extractResultPaths(res)
+		if len(savedPaths) > 0 {
+			s.enqueueARIBDialogueAsync(tsBytes, savedPaths, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
 		}
 		s.enqueueMetadataAndAI(res, instID, false)
 		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
+		msg := fmt.Sprintf("静止画保存 (%vs): %s", res["elapsedSec"], res["path"])
+		if len(savedPaths) > 1 {
+			variants, _ := res["variants"].([]string)
+			if vLabel := formatVariantSummaryLabel(variants); vLabel != "" {
+				msg = fmt.Sprintf("静止画保存 (%d枚: %s, %vs): %s", len(savedPaths), vLabel, res["elapsedSec"], res["path"])
+			} else {
+				msg = fmt.Sprintf("静止画保存 (%d枚, %vs): %s", len(savedPaths), res["elapsedSec"], res["path"])
+			}
+		}
 		s.broadcast(instID, map[string]any{
 			"type":    "toast",
 			"source":  "instant",
-			"message": fmt.Sprintf("静止画保存 (%vs): %s", res["elapsedSec"], res["path"]),
+			"message": msg,
 			"result":  res,
 		})
 		writeJSON(w, 200, res)
@@ -566,10 +619,17 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	svcID := jsonInt(meta, "serviceId", 0)
 	vidPID := jsonInt(meta, "videoPid", 0)
 	subPID := jsonInt(meta, "subtitlePid", 0)
+	multiMode := "single"
 	var liveNicoAt *time.Time
 	if burnNico {
 		t := captureAt
 		liveNicoAt = &t
+	} else if !isAuto && !isCKey && !burnSub {
+		multiMode = NormalizeInstantCaptureMode(cfg.InstantCaptureMode)
+		if multiMode == "with_sub_nico" {
+			t := captureAt
+			liveNicoAt = &t
+		}
 	}
 	evName = enrichEventNameWithEpisode(evName, evText, "", tsBytes, svcID)
 	res, err := captureFromTSBytesInternal(
@@ -578,16 +638,17 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 		svcID, vidPID, subPID, preset, "bwdif", "png", nil,
 		burnSub, suppressLogos, copyClip, isAuto, autoMode,
 		jsonStr(meta, "outputDir", ""), orgPtr, jsonStr(meta, "folderStructure", ""),
-		nil, true, liveNicoAt,
+		nil, true, liveNicoAt, multiMode,
 	)
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	s.enqueueCatalogFromResult(res, "still", chName, evName, "", "", "", "", nil)
-	if fp, _ := res["path"].(string); fp != "" {
+	savedPaths := extractResultPaths(res)
+	if len(savedPaths) > 0 {
 		if sk, _ := res["skipped"].(bool); !sk {
-			s.enqueueARIBDialogueAsync(tsBytes, fp, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
+			s.enqueueARIBDialogueAsync(tsBytes, savedPaths, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
 		}
 	}
 	s.enqueueMetadataAndAI(res, instID, false)
@@ -628,10 +689,19 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	case "nico_arib":
 		toastPrefix = "字幕+ニコニコ字幕付きキャプチャ"
 	}
+	msg := fmt.Sprintf("%s (%vs): %s", toastPrefix, res["elapsedSec"], res["path"])
+	if len(savedPaths) > 1 {
+		variants, _ := res["variants"].([]string)
+		if vLabel := formatVariantSummaryLabel(variants); vLabel != "" {
+			msg = fmt.Sprintf("%s (%d枚: %s, %vs): %s", toastPrefix, len(savedPaths), vLabel, res["elapsedSec"], res["path"])
+		} else {
+			msg = fmt.Sprintf("%s (%d枚, %vs): %s", toastPrefix, len(savedPaths), res["elapsedSec"], res["path"])
+		}
+	}
 	s.broadcast(instID, map[string]any{
 		"type":    "toast",
 		"source":  "instant",
-		"message": fmt.Sprintf("%s (%vs): %s", toastPrefix, res["elapsedSec"], res["path"]),
+		"message": msg,
 		"result":  res,
 	})
 	writeJSON(w, 200, res)

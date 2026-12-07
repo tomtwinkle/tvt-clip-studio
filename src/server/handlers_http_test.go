@@ -292,6 +292,12 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 	if recBadCKey.Code != 400 {
 		t.Errorf("invalid cKeyCaptureMode: status=%d, want 400", recBadCKey.Code)
 	}
+	recBadInstant := doJSONRequest(t, h, http.MethodPost, "/api/settings", map[string]any{
+		"instantCaptureMode": "invalid_instant",
+	})
+	if recBadInstant.Code != 400 {
+		t.Errorf("invalid instantCaptureMode: status=%d, want 400", recBadInstant.Code)
+	}
 
 	// Valid settings with out-of-range numeric clamps
 	recOK := doJSONRequest(t, h, http.MethodPost, "/api/settings", map[string]any{
@@ -308,6 +314,7 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 		"subtitleFontSize":              999,
 		"subtitleBgOpacity":             2.5,
 		"cKeyCaptureMode":               "nico",
+		"instantCaptureMode":            "with_sub",
 		"captureDelayMs":                9999,
 		"quickClipSeconds":              9999,
 		"autoCaptureDuplicateThreshold": 99.0,
@@ -330,6 +337,19 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 		mResp, _ := decodeRespMap(t, recMode)["settings"].(map[string]any)
 		if mResp["cKeyCaptureMode"] != nextMode {
 			t.Errorf("cKeyCaptureMode = %v, want %s", mResp["cKeyCaptureMode"], nextMode)
+		}
+	}
+	if settings["instantCaptureMode"] != "with_sub" {
+		t.Errorf("instantCaptureMode = %v, want with_sub", settings["instantCaptureMode"])
+	}
+	for _, nextIM := range []string{"with_sub_nico", "single"} {
+		recIM := doJSONRequest(t, h, http.MethodPost, "/api/settings", map[string]any{"instantCaptureMode": nextIM})
+		if recIM.Code != 200 {
+			t.Fatalf("/api/settings(instantCaptureMode=%s) failed: %d %s", nextIM, recIM.Code, recIM.Body.String())
+		}
+		imResp, _ := decodeRespMap(t, recIM)["settings"].(map[string]any)
+		if imResp["instantCaptureMode"] != nextIM {
+			t.Errorf("instantCaptureMode = %v, want %s", imResp["instantCaptureMode"], nextIM)
 		}
 	}
 	if int(settings["subtitleFontSize"].(float64)) != 140 {

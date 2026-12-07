@@ -852,8 +852,63 @@ func CaptureFromTSBytesWithOptions(
 	return captureFromTSBytesInternal(
 		baseDir, tsBytes, cfg, channel, event, serviceID, videoPID, subtitlePID,
 		preset, deintMode, fmtName, crop, burnSubtitles, suppressLogos, copyClipboard, isAuto,
-		autoMode, outDirOverride, organizePtr, folderStructure, nicoComments, false, nil,
+		autoMode, outDirOverride, organizePtr, folderStructure, nicoComments, false, nil, "single",
 	)
+}
+
+func planInstantCaptureVariants(mode string, hasSub, hasNico bool) []string {
+	switch NormalizeInstantCaptureMode(mode) {
+	case "with_sub":
+		if hasSub {
+			return []string{"clean", "sub"}
+		}
+		return []string{"clean"}
+	case "with_sub_nico":
+		if hasSub && hasNico {
+			return []string{"clean", "sub", "sub_nico"}
+		}
+		if hasSub {
+			return []string{"clean", "sub"}
+		}
+		if hasNico {
+			return []string{"clean", "nico"}
+		}
+		return []string{"clean"}
+	default:
+		return []string{"clean"}
+	}
+}
+
+func hasActiveNicoCommentAt(comments []NicoComment, tSec float64) bool {
+	for _, c := range comments {
+		if strings.TrimSpace(c.Text) == "" {
+			continue
+		}
+		dur := 4.2
+		if c.Pos == "ue" || c.Pos == "shita" {
+			dur = 3.0
+		}
+		if c.TimeSec <= tSec+0.01 && c.TimeSec+dur > tSec {
+			return true
+		}
+	}
+	return false
+}
+
+func buildVariantStillPath(basePath, suffix string) string {
+	ext := filepath.Ext(basePath)
+	stem := strings.TrimSuffix(basePath, ext)
+	cand := stem + suffix + ext
+	if _, err := os.Stat(cand); os.IsNotExist(err) {
+		return cand
+	}
+	for i := 1; i < 1000; i++ {
+		alt := fmt.Sprintf("%s%s_%d%s", stem, suffix, i, ext)
+		if _, err := os.Stat(alt); os.IsNotExist(err) {
+			return alt
+		}
+	}
+	return fmt.Sprintf("%s%s_%d%s", stem, suffix, time.Now().UnixNano(), ext)
 }
 
 func pngDimensions(raw []byte) (int, int, bool) {
@@ -891,7 +946,14 @@ func captureFromTSBytesInternal(
 	nicoComments []NicoComment,
 	deferMeta bool,
 	liveNicoCaptureAt *time.Time,
+	extraVariantsMode string,
 ) (map[string]any, error) {
+	multiMode := NormalizeInstantCaptureMode(extraVariantsMode)
+	if isAuto || burnSubtitles || len(nicoComments) > 0 {
+		multiMode = "single"
+	}
+	wantExtraSub := multiMode == "with_sub" || multiMode == "with_sub_nico"
+	wantExtraNico := multiMode == "with_sub_nico"
 	t0 := time.Now()
 	if preset == "" {
 		preset = "anime_ai"
@@ -922,7 +984,7 @@ func captureFromTSBytesInternal(
 	}
 
 	var probe MediaProbe
-	if burnSubtitles {
+	if burnSubtitles || wantExtraSub {
 		probe, err = ProbeMedia(tmpTS, serviceID, videoPID)
 	} else {
 		probe, err = ProbeMediaFast(tmpTS, serviceID, videoPID)
@@ -1013,7 +1075,7 @@ func captureFromTSBytesInternal(
 	if probe.HasSubtitles || probe.SubtitleStreamIndex != nil || probe.SubtitlePID > 0 {
 		sSpec = ffmpegStreamSpec(probe, "subtitle")
 	}
-	if len(nicoComments) == 0 && liveNicoCaptureAt != nil {
+	if multiMode == "single" && len(nicoComments) == 0 && liveNicoCaptureAt != nil {
 		nicoComments = loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, *liveNicoCaptureAt, probe.Duration)
 	}
 	hasNico := len(nicoComments) > 0
@@ -1077,15 +1139,23 @@ func captureFromTSBytesInternal(
 				cpuPreset = "pure"
 			}
 			chainCPU := buildStillFilterChain(cpuPreset, deintMode, dispW, dispH, false)
-			if err := extractFrameToPNG(probe, targetT, 0.75, chainCPU, basePNG); err != nil {
-				return nil, err
+			if wantExtraSub && sSpec != "" {
+				var exErr error
+				actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
+				if exErr != nil {
+					return nil, exErr
+				}
+			} else {
+				if err := extractFrameToPNG(probe, targetT, 0.75, chainCPU, basePNG); err != nil {
+					return nil, err
+				}
 			}
 			rb, rErr := os.ReadFile(basePNG)
 			if rErr != nil {
 				return nil, rErr
 			}
 			rawPNG = rb
-			needDecode := burnSubtitles || hasNico || cropBox != nil || copyClipboard || ext != "png" ||
+			needDecode := burnSubtitles || wantExtraSub || hasNico || cropBox != nil || copyClipboard || ext != "png" ||
 				!deferMeta || cfg.IncludeSceneInFilename || customTemplateUsesScene(&cfg, folderStructure, organizePtr)
 			if !needDecode && suppressLogos {
 				if regs, ok := GetCachedLogoRegions(channel, dispW, dispH); ok && len(regs) > 0 {
@@ -1109,6 +1179,15 @@ func captureFromTSBytesInternal(
 				modified = true
 			}
 		}
+	}
+
+	var baseCleanImg *image.NRGBA
+	var baseCleanPNG []byte
+	baseCleanMod := false
+	if wantExtraSub && workImg != nil {
+		baseCleanImg = workImg
+		baseCleanPNG = rawPNG
+		baseCleanMod = modified
 	}
 
 	aribASS := ""
@@ -1277,15 +1356,147 @@ func captureFromTSBytesInternal(
 		}
 		res["_aiJob"] = aiJob
 	}
+	if wantExtraSub && baseCleanImg != nil {
+		var subImg *image.NRGBA
+		var subPNG []byte
+		var subMod bool
+		hasSub := false
+		if sSpec != "" {
+			if vAribASS := BuildShiftedARIBASS(probe, cfg, actualSubT, actualSubT, dispW, dispH); vAribASS != "" {
+				vSubDir := filepath.Join(tmpWorkDir, "v_sub")
+				if os.MkdirAll(vSubDir, 0755) == nil {
+					candImg, candPNG, candMod := burnActiveASSOrDrawtextOnStill(vSubDir, baseCleanImg, baseCleanPNG, baseCleanMod, vAribASS, "", true, dispH, cfg)
+					if candImg != nil && imagesVisiblyDiffer(baseCleanImg, candImg) {
+						hasSub = true
+						subImg = candImg
+						subPNG = candPNG
+						subMod = candMod
+					}
+				}
+			}
+		}
+
+		var nicoImg *image.NRGBA
+		var nicoPNG []byte
+		var nicoMod bool
+		hasNicoVar := false
+		if wantExtraNico {
+			capT := nicoNowFunc()
+			if liveNicoCaptureAt != nil && !liveNicoCaptureAt.IsZero() {
+				capT = *liveNicoCaptureAt
+			}
+			liveNicoList := loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, capT, probe.Duration)
+			if hasActiveNicoCommentAt(liveNicoList, actualSubT) {
+				if vNicoASS := GenerateNicoASS(liveNicoList, dispW, dispH, actualSubT, actualSubT+1.0, 0.85); vNicoASS != "" {
+					srcImg, srcPNG, srcMod := baseCleanImg, baseCleanPNG, baseCleanMod
+					if hasSub {
+						srcImg, srcPNG, srcMod = subImg, subPNG, subMod
+					}
+					vNicoDir := filepath.Join(tmpWorkDir, "v_nico")
+					if os.MkdirAll(vNicoDir, 0755) == nil {
+						candImg, candPNG, candMod, _, _ := burnASSOverlaysOnStill(vNicoDir, srcImg, srcPNG, srcMod, "", vNicoASS)
+						if candImg != nil && imagesVisiblyDiffer(srcImg, candImg) {
+							hasNicoVar = true
+							nicoImg = candImg
+							nicoPNG = candPNG
+							nicoMod = candMod
+						}
+					}
+				}
+			}
+		}
+
+		planned := planInstantCaptureVariants(multiMode, hasSub, hasNicoVar)
+		savedPaths := []string{outPath}
+		savedVariants := []string{"clean"}
+		for _, vName := range planned {
+			if vName == "clean" {
+				continue
+			}
+			var vImg *image.NRGBA
+			var vPNG []byte
+			var vMod bool
+			if vName == "sub" {
+				vImg, vPNG, vMod = subImg, subPNG, subMod
+			} else {
+				vImg, vPNG, vMod = nicoImg, nicoPNG, nicoMod
+			}
+			if vImg == nil {
+				continue
+			}
+			if cropBox != nil {
+				vImg = cropImageInMemory(vImg, cropBox)
+				vMod = true
+			}
+			if vMod || len(vPNG) == 0 {
+				var encErr error
+				vPNG, encErr = encodePNGFast(vImg)
+				if encErr != nil {
+					logMsg("[multi-cap] encode PNG failed for %s: %v", vName, encErr)
+					continue
+				}
+			}
+			vFinalPNG := ""
+			if ext != "png" {
+				vFinalPNG = filepath.Join(tmpWorkDir, "final_"+vName+".png")
+				if wErr := os.WriteFile(vFinalPNG, vPNG, 0644); wErr != nil {
+					logMsg("[multi-cap] write temp PNG failed for %s: %v", vName, wErr)
+					continue
+				}
+			}
+			vBurnSub := vName == "sub" || vName == "sub_nico"
+			vw, vh := vImg.Bounds().Dx(), vImg.Bounds().Dy()
+			var vSyncMeta *StillMetadata
+			if useEmbed && !queuedMeta {
+				vScene := AnalyzeStillScene(image.Image(vImg), cropBox != nil, preset, vBurnSub, event, "通常カット")
+				m := BuildStillMetadata(channel, event, dtCap, vw, vh, &vScene, "", nil, nil, true, "")
+				vSyncMeta = &m
+			}
+			vPath := buildVariantStillPath(outPath, "_"+vName)
+			if wErr := writeStillOutputFile(vPath, ext, vFinalPNG, vPNG, encArgs, vSyncMeta); wErr != nil {
+				logMsg("[multi-cap] write failed for %s (%s): %v", vName, vPath, wErr)
+				continue
+			}
+			if vSyncMeta == nil && useEmbed {
+				_ = os.Chtimes(vPath, dtCap, dtCap)
+			}
+			savedPaths = append(savedPaths, vPath)
+			savedVariants = append(savedVariants, vName)
+			if queuedMeta {
+				existingJobs, _ := res["_metaJobs"].([]MetaWriteJob)
+				res["_metaJobs"] = append(existingJobs, MetaWriteJob{
+					FilePath:      vPath,
+					Ext:           ext,
+					Channel:       channel,
+					Event:         event,
+					DT:            dtCap,
+					Width:         vw,
+					Height:        vh,
+					HasCrop:       cropBox != nil,
+					BurnSubtitles: vBurnSub,
+					IsLive:        true,
+					Preset:        preset,
+				})
+			}
+		}
+		res["paths"] = savedPaths
+		res["variants"] = savedVariants
+		res["count"] = len(savedPaths)
+	}
+
 	if asyncEnhance {
 		keepTmpTS = true
+		enhT := targetT
+		if wantExtraSub {
+			enhT = actualSubT
+		}
 		res["_enhanceJob"] = EnhanceJob{
 			BaseDir:       baseDir,
 			TempDir:       cfg.TempDir,
 			SrcTSPath:     tmpTS,
 			OwnsTS:        true,
 			Probe:         probe,
-			TargetT:       targetT,
+			TargetT:       enhT,
 			Deint:         deintMode,
 			Preset:        preset,
 			Ext:           ext,

@@ -152,6 +152,33 @@ void test_reload_dynamic_config_clamps() {
     ReloadDynamicConfig();
     TEST_ASSERT_EQ(g_cfg.subtitleCaptureSeconds, 10);
 
+    // InstantCaptureMode dynamic reload, normalization, and effective window length
+    WritePrivateProfileStringW(L"Settings", L"InstantCaptureSeconds", L"2", ini.c_str());
+    WritePrivateProfileStringW(L"Settings", L"SubtitleCaptureSeconds", L"12", ini.c_str());
+    WritePrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"single", ini.c_str());
+    ReloadDynamicConfig();
+    TEST_ASSERT_TRUE(!InstantCaptureNeedsSubtitles(g_cfg.instantCaptureMode));
+    TEST_ASSERT_TRUE(!g_instantCaptureMulti.load());
+    TEST_ASSERT_EQ(EffectiveInstantCaptureSeconds(g_cfg), 2);
+
+    WritePrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"with_sub", ini.c_str());
+    ReloadDynamicConfig();
+    TEST_ASSERT_TRUE(InstantCaptureNeedsSubtitles(g_cfg.instantCaptureMode));
+    TEST_ASSERT_TRUE(g_instantCaptureMulti.load());
+    TEST_ASSERT_EQ(EffectiveInstantCaptureSeconds(g_cfg), 12);
+
+    WritePrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"  WITH_SUB_NICO  ", ini.c_str());
+    ReloadDynamicConfig();
+    TEST_ASSERT_TRUE(InstantCaptureNeedsSubtitles(g_cfg.instantCaptureMode));
+    TEST_ASSERT_TRUE(g_instantCaptureMulti.load());
+    TEST_ASSERT_EQ(EffectiveInstantCaptureSeconds(g_cfg), 12);
+
+    WritePrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"bogus", ini.c_str());
+    ReloadDynamicConfig();
+    TEST_ASSERT_TRUE(!InstantCaptureNeedsSubtitles(g_cfg.instantCaptureMode));
+    TEST_ASSERT_TRUE(!g_instantCaptureMulti.load());
+    TEST_ASSERT_EQ(EffectiveInstantCaptureSeconds(g_cfg), 2);
+
     RemoveDirRecursive(dir);
 }
 

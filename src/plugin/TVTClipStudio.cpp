@@ -54,6 +54,7 @@ struct PluginConfig {
     int autoCaptureIntervalMs = 2000;
     int autoCaptureStopOnChannelChange = 0;
     std::wstring autoCaptureMode = L"interval";
+    std::wstring instantCaptureMode = L"single";
     std::wstring tempDir;
     std::wstring studioDir;
     std::wstring pythonExe;
@@ -130,6 +131,7 @@ std::atomic<bool> g_autoActive{false};
 std::atomic<bool> g_autoSceneOnly{false};
 std::atomic<bool> g_autoInFlight{false};
 std::atomic<int> g_autoIntervalMs{2000};
+std::atomic<bool> g_instantCaptureMulti{false};
 
 std::mutex g_metaMutex;
 DumpMetadata g_cachedMeta;
@@ -311,12 +313,35 @@ std::string Base64Encode(const std::string& in) {
     return out;
 }
 
+bool InstantCaptureNeedsSubtitles(const std::wstring& mode) {
+    size_t start = 0;
+    size_t end = mode.size();
+    while (start < end && (mode[start] == L' ' || mode[start] == L'\t' || mode[start] == L'\r' || mode[start] == L'\n')) ++start;
+    while (end > start && (mode[end - 1] == L' ' || mode[end - 1] == L'\t' || mode[end - 1] == L'\r' || mode[end - 1] == L'\n')) --end;
+    std::wstring norm;
+    norm.reserve(end - start);
+    for (size_t i = start; i < end; ++i) {
+        wchar_t ch = mode[i];
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        norm.push_back(ch);
+    }
+    return norm == L"with_sub" || norm == L"with_sub_nico";
+}
+
+int EffectiveInstantCaptureSeconds(const PluginConfig& cfg) {
+    if (InstantCaptureNeedsSubtitles(cfg.instantCaptureMode)) {
+        return std::max(cfg.instantCaptureSeconds, cfg.subtitleCaptureSeconds);
+    }
+    return cfg.instantCaptureSeconds;
+}
+
 void ApplyConfigToAtomics() {
     uint64_t mb = static_cast<uint64_t>(std::clamp(g_cfg.ringBufferMB, 64, 8192));
     uint64_t minBytes = static_cast<uint64_t>(CHUNK_BYTES) * 2ULL;
     g_maxRingBytes.store(std::max<uint64_t>(minBytes, mb * 1024ULL * 1024ULL));
     g_maxRewindMs.store(static_cast<ULONGLONG>(std::clamp(g_cfg.maxRewindMinutes, 1, 30)) * 60ULL * 1000ULL);
     g_autoIntervalMs.store(std::clamp(g_cfg.autoCaptureIntervalMs, 500, 60000));
+    g_instantCaptureMulti.store(InstantCaptureNeedsSubtitles(g_cfg.instantCaptureMode));
 }
 
 void ReloadDynamicConfig() {
@@ -331,6 +356,9 @@ void ReloadDynamicConfig() {
     g_cfg.burstCaptureSeconds = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"BurstCaptureSeconds", 3, iniPath.c_str()), 1, 30);
     g_cfg.maxTempFiles = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"MaxTempFiles", 10, iniPath.c_str()), 2, 100);
     g_cfg.autoCaptureIntervalMs = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"AutoCaptureIntervalMs", 2000, iniPath.c_str()), 500, 60000);
+    wchar_t icBuf[64]{};
+    GetPrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"single", icBuf, 64, iniPath.c_str());
+    g_cfg.instantCaptureMode = icBuf;
     ApplyConfigToAtomics();
 }
 
@@ -354,9 +382,11 @@ void LoadConfig() {
     g_cfg.maxTempFiles = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"MaxTempFiles", 10, iniPath.c_str()), 2, 100);
     g_cfg.autoCaptureIntervalMs = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"AutoCaptureIntervalMs", 2000, iniPath.c_str()), 500, 60000);
     g_cfg.autoCaptureStopOnChannelChange = GetPrivateProfileIntW(L"Settings", L"AutoCaptureStopOnChannelChange", 0, iniPath.c_str()) != 0 ? 1 : 0;
-    ApplyConfigToAtomics();
 
     wchar_t buf[MAX_PATH]{};
+    GetPrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"single", buf, MAX_PATH, iniPath.c_str());
+    g_cfg.instantCaptureMode = buf;
+    ApplyConfigToAtomics();
     GetPrivateProfileStringW(L"Settings", L"AutoCaptureMode", L"interval", buf, MAX_PATH, iniPath.c_str());
     g_cfg.autoCaptureMode = buf;
 
@@ -1079,7 +1109,7 @@ void WorkerMain() {
             std::vector<uint8_t> flatData = FlattenSlice(job.tsSlice);
             std::string metaJson = BuildMetaJson(job.meta, isAuto, job.autoMode, burnSub);
             const wchar_t* endpoint = burnSub ? L"/api/capture_subtitle_bytes" : L"/api/capture_bytes";
-            DWORD timeoutMs = burnSub ? 25000 : 15000;
+            DWORD timeoutMs = (burnSub || (!isAuto && g_instantCaptureMulti.load())) ? 25000 : 15000;
             bool ok = HttpPostBinary(endpoint, flatData, metaJson, timeoutMs);
             if (isAuto) {
                 g_autoInFlight.store(false);
@@ -1305,7 +1335,7 @@ void RegisterCommands() {
     const CmdDef cmds[] = {
         {CMD_OPEN_STUDIO,      L"OpenStudio",      L"TVT Clip Studio を開く (設定秒数)",         L"設定時間分 (初期5分) のTSから静止画/GIF/パノラマ/動画切り出しスタジオを開く"},
         {CMD_OPEN_STUDIO_FULL, L"OpenStudioFull",  L"TVT Clip Studio を開く (全バッファ・最大30分)", L"リングバッファ全体 (最大30分) のTSからスタジオを開く"},
-        {CMD_INSTANT_CAPTURE,          L"InstantCapture",         L"即座に最高画質PNG保存 (字幕なし)",      L"直近2秒の最新最良フレームを字幕なしで無劣化PNG保存 (クリップボード非保存)"},
+        {CMD_INSTANT_CAPTURE,          L"InstantCapture",         L"即座に最高画質PNG保存",                 L"最新最良フレームを無劣化PNG保存 (オプションで字幕/コメント同時保存可・クリップボード非保存)"},
         {CMD_INSTANT_CAPTURE_SUBTITLE, L"InstantCaptureSubtitle", L"即座にARIB字幕付きPNG保存",           L"直近12秒のTSから最新フレームにARIB字幕を焼き付けて無劣化PNG保存 (クリップボード非保存)"},
         {CMD_BURST_CAPTURE,    L"BurstCapture",    L"ベストフレーム連続ピッカーを開く",         L"直近3秒を60fps連写展開してベストショットを選択"},
         {CMD_QUICK_CLIP,       L"QuickClip",       L"クイック動画切り出し (直近30秒 NVENC)",      L"直近30秒をGPU超高速NVENC 60fps MP4で保存"},
@@ -1364,7 +1394,7 @@ LRESULT CALLBACK EventCallback(TVTest::EventCode Event, LPARAM lParam1, LPARAM /
             switch (id) {
                 case CMD_OPEN_STUDIO:         EnqueueDump(JobKind::LoadStudio, g_cfg.defaultDumpSeconds); return TRUE;
                 case CMD_OPEN_STUDIO_FULL:    EnqueueDump(JobKind::LoadStudio, 0); return TRUE;
-                case CMD_INSTANT_CAPTURE:          EnqueueDump(JobKind::InstantCapture, g_cfg.instantCaptureSeconds); return TRUE;
+                case CMD_INSTANT_CAPTURE:          EnqueueDump(JobKind::InstantCapture, EffectiveInstantCaptureSeconds(g_cfg)); return TRUE;
                 case CMD_INSTANT_CAPTURE_SUBTITLE: EnqueueDump(JobKind::InstantCaptureSubtitle, g_cfg.subtitleCaptureSeconds); return TRUE;
                 case CMD_BURST_CAPTURE:       EnqueueDump(JobKind::LoadPicker, g_cfg.burstCaptureSeconds); return TRUE;
                 case CMD_QUICK_CLIP:          EnqueueDump(JobKind::QuickClip, g_cfg.quickClipSeconds); return TRUE;

@@ -145,6 +145,21 @@
     if (el("shortcutDescTvtC")) el("shortcutDescTvtC").textContent = tvtDescMap[mode];
   }
 
+  function getInstantCaptureMode() {
+    const raw = (el("cfgInstantCaptureMode")?.value || state.settings?.instantCaptureMode || "single").toLowerCase();
+    return (raw === "single" || raw === "with_sub" || raw === "with_sub_nico") ? raw : "single";
+  }
+
+  function syncInstantCaptureLabels() {
+    const mode = getInstantCaptureMode();
+    const descMap = {
+      single: "通常PNGを1枚保存 (オプションで同時保存可・クリップボード非保存)",
+      with_sub: "通常・字幕付きPNGを同時保存 (字幕なしは1枚・クリップボード非保存)",
+      with_sub_nico: "通常・字幕付き・字幕+ニコニココメント付きPNGを同時保存 (なし時は自動省略・クリップボード非保存)",
+    };
+    if (el("shortcutDescTvtV")) el("shortcutDescTvtV").textContent = descMap[mode];
+  }
+
   function updateOptionSummaries() {
     const presetMap = {
       anime_ai: "AI アニメ高画質",
@@ -2099,7 +2114,12 @@
       const m = String(settings.cKeyCaptureMode || "nico_arib").toLowerCase();
       el("cfgCKeyCaptureMode").value = (m === "arib" || m === "nico" || m === "nico_arib") ? m : "nico_arib";
     }
+    if (el("cfgInstantCaptureMode")) {
+      const im = String(settings.instantCaptureMode || "single").toLowerCase();
+      el("cfgInstantCaptureMode").value = (im === "single" || im === "with_sub" || im === "with_sub_nico") ? im : "single";
+    }
     syncCKeyActionLabels();
+    syncInstantCaptureLabels();
     applySubtitleOverlayStyle();
     if (el("cfgLocalAIMode")) el("cfgLocalAIMode").value = settings.localAIMode || "llama_server";
     if (el("cfgLocalAIEndpoint")) el("cfgLocalAIEndpoint").value = settings.localAIEndpoint || "";
@@ -2385,6 +2405,9 @@
   el("cfgCKeyCaptureMode")?.addEventListener("change", () => {
     syncCKeyActionLabels();
     updateOptionSummaries();
+  });
+  el("cfgInstantCaptureMode")?.addEventListener("change", () => {
+    syncInstantCaptureLabels();
   });
   document.querySelectorAll("#optionsView input, #optionsView select").forEach((node) => {
     node.addEventListener("input", () => setOptionsDirty(true));
@@ -3618,6 +3641,7 @@
         customFilenameTemplate: el("cfgCustomFilenameTemplate").value,
         capturePreset: capPreset,
         cKeyCaptureMode: getCKeyCaptureMode(),
+        instantCaptureMode: getInstantCaptureMode(),
         captureDelayMs: Number(el("cfgCaptureDelayMs")?.value || 300),
         quickClipSeconds: Number(el("cfgQuickClipSec")?.value || 30),
         autoCapturePreset: el("cfgAutoPreset").value,
@@ -3822,6 +3846,7 @@
         syncSaveCardFromSettings();
       } else {
         syncCKeyActionLabels();
+        syncInstantCaptureLabels();
         updateOptionSummaries();
       }
       syncAudioControls();

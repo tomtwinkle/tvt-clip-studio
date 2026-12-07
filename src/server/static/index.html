@@ -619,13 +619,23 @@
                   </select>
                 </div>
               </div>
-              <div class="form-row">
-                <label for="cfgCKeyCaptureMode">[C] キー保存時の焼込内容 (スタジオ・TVTest64共通)</label>
-                <select id="cfgCKeyCaptureMode">
-                  <option value="nico_arib" selected>字幕+ニコニコ字幕</option>
-                  <option value="arib">字幕</option>
-                  <option value="nico">ニコニコ字幕</option>
-                </select>
+              <div class="form-2col">
+                <div class="form-row">
+                  <label for="cfgInstantCaptureMode">即座にPNG保存の動作 (TVTest64 [V])</label>
+                  <select id="cfgInstantCaptureMode">
+                    <option value="single" selected>通常のみ (1枚)</option>
+                    <option value="with_sub">通常 + 字幕付き (最大2枚 / 字幕なしは1枚)</option>
+                    <option value="with_sub_nico">通常 + 字幕付き + 字幕+ニコニココメント付き (最大3枚)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="cfgCKeyCaptureMode">[C] キー保存時の焼込内容 (スタジオ・TVTest64共通)</label>
+                  <select id="cfgCKeyCaptureMode">
+                    <option value="nico_arib" selected>字幕+ニコニコ字幕</option>
+                    <option value="arib">字幕</option>
+                    <option value="nico">ニコニコ字幕</option>
+                  </select>
+                </div>
               </div>
             </div>
 
@@ -942,7 +952,7 @@
                 <h3>TVTest64 ショートカット</h3>
                 <table class="shortcut-table">
                   <tbody>
-                    <tr><th>V</th><td>字幕なし高画質キャプチャ (PNG保存のみ・クリップボード非保存)</td></tr>
+                    <tr><th>V</th><td id="shortcutDescTvtV">通常PNGを1枚保存 (オプションで同時保存可・クリップボード非保存)</td></tr>
                     <tr><th>C</th><td id="shortcutDescTvtC">字幕+ニコニコ字幕付き高画質キャプチャ (オプションで変更可・クリップボード非保存)</td></tr>
                     <tr><th>F8</th><td>自動連続キャプチャ ON/OFF (定期間隔)</td></tr>
                     <tr><th>F9</th><td>自動連続キャプチャ ON/OFF (シーン変化)</td></tr>

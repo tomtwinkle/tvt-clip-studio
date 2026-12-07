@@ -567,6 +567,15 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 			if wantAI && matchedMeta != nil {
 				res["aiMetadataQueued"] = true
 			}
+			for _, mj := range metaJobs {
+				if mj.FilePath == "" || mj.FilePath == enhJob.FilePath {
+					continue
+				}
+				if s.metaQueue != nil && s.metaQueue.Enqueue(mj) {
+					continue
+				}
+				go processMetaWriteJob(mj, nil)
+			}
 			return
 		}
 		if enhJob.OwnsTS && enhJob.SrcTSPath != "" {
