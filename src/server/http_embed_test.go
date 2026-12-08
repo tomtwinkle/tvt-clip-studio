@@ -40,7 +40,6 @@ func TestEmbeddedStaticFS(t *testing.T) {
 		`id="btnExportStitchSub"`,
 		`id="btnPreviewSub"`,
 		`id="btnPreviewNico"`,
-		`id="cfgCKeyCaptureMode"`,
 		`id="cfgInstantCaptureMode"`,
 		"マウスホイール",
 		`id="previewVideo"`,
@@ -85,9 +84,19 @@ func TestEmbeddedStaticFS(t *testing.T) {
 
 	jsBytes, _ := fs.ReadFile(sub, "app.js")
 	js := string(jsBytes)
-	for _, wantJS := range []string{"previewNico: true", "syncPreviewNicoBounds", "getPreviewNicoTime", "translateX(-", "getCKeyCaptureMode", "cKeyCaptureMode", "getInstantCaptureMode", "instantCaptureMode", "handleFrameWheel", "/api/preview_stream"} {
+	for _, wantJS := range []string{"previewNico: true", "syncPreviewNicoBounds", "getPreviewNicoTime", "translateX(-", "getInstantCaptureMode", "instantCaptureMode", "handleFrameWheel", "/api/preview_stream"} {
 		if !strings.Contains(js, wantJS) {
 			t.Errorf("embedded app.js missing expected token %q", wantJS)
+		}
+	}
+	for _, removedHTML := range []string{`cfgCKeyCaptureMode`, `shortcutDescStudioC`} {
+		if strings.Contains(html, removedHTML) {
+			t.Errorf("embedded index.html should not contain removed token %q", removedHTML)
+		}
+	}
+	for _, removedJS := range []string{`getCKeyCaptureMode`, `syncCKeyActionLabels`, `cKeyCaptureMode`, `shortcutDescStudioC`} {
+		if strings.Contains(js, removedJS) {
+			t.Errorf("embedded app.js should not contain removed token %q", removedJS)
 		}
 	}
 }

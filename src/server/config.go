@@ -58,7 +58,6 @@ type StudioConfig struct {
 	SubtitleFontSize           int     `json:"subtitleFontSize"`
 	SubtitleFontColor          string  `json:"subtitleFontColor"`
 	SubtitleBgOpacity          float64 `json:"subtitleBgOpacity"`
-	CKeyCaptureMode            string  `json:"cKeyCaptureMode"`
 	InstantCaptureMode         string  `json:"instantCaptureMode"`
 }
 
@@ -74,23 +73,6 @@ func NormalizeInstantCaptureMode(mode string) string {
 		return m
 	}
 	return "single"
-}
-
-var validCKeyCaptureModes = map[string]bool{
-	"arib":      true,
-	"nico":      true,
-	"nico_arib": true,
-}
-
-func ResolveCKeyCaptureMode(mode string) (burnSub, burnNico bool, normalized string) {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "arib":
-		return true, false, "arib"
-	case "nico":
-		return false, true, "nico"
-	default:
-		return true, true, "nico_arib"
-	}
 }
 
 var validFolderStructures = map[string]bool{
@@ -167,7 +149,6 @@ func defaultConfig(baseDir string) StudioConfig {
 		SubtitleFontSize:           64,
 		SubtitleFontColor:          "#FFFFFF",
 		SubtitleBgOpacity:          0.68,
-		CKeyCaptureMode:            "nico_arib",
 		InstantCaptureMode:         "single",
 	}
 }
@@ -389,9 +370,6 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 			cfg.SubtitleBgOpacity = f
 		}
 	}
-	if m := strings.ToLower(strings.TrimSpace(kv["CKeyCaptureMode"])); validCKeyCaptureModes[m] {
-		cfg.CKeyCaptureMode = m
-	}
 	if m := strings.ToLower(strings.TrimSpace(kv["InstantCaptureMode"])); validInstantCaptureModes[m] {
 		cfg.InstantCaptureMode = m
 	}
@@ -445,10 +423,9 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"EmbedSearchMetadata", "IncludeSceneInFilename",
 		"AutoLocalAIMetadata", "LocalAIMode", "LocalAIEndpoint", "LocalAIModel", "LocalAIIdleSec",
 		"SuppressLogos", "EnableWebCharacterSearch", "NicoCommentsDir", "NicoJKLogDir", "AutoFetchNicoComments", "SubtitlesDir",
-		"SubtitleFontName", "SubtitleFontSize", "SubtitleFontColor", "SubtitleBgOpacity", "CKeyCaptureMode", "InstantCaptureMode",
+		"SubtitleFontName", "SubtitleFontSize", "SubtitleFontColor", "SubtitleBgOpacity", "InstantCaptureMode",
 		"CatalogDBPath",
 	}
-	_, _, cKeyMode := ResolveCKeyCaptureMode(cfg.CKeyCaptureMode)
 	updates := map[string]string{
 		"RingBufferMB":                  strconv.Itoa(max(64, min(8192, cfg.RingBufferMB))),
 		"MaxRewindMinutes":              strconv.Itoa(max(1, min(30, cfg.MaxRewindMinutes))),
@@ -490,7 +467,6 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"SubtitleFontSize":              strconv.Itoa(max(20, min(140, cfg.SubtitleFontSize))),
 		"SubtitleFontColor":             cfg.SubtitleFontColor,
 		"SubtitleBgOpacity":             fmt.Sprintf("%.2f", cfg.SubtitleBgOpacity),
-		"CKeyCaptureMode":               cKeyMode,
 		"InstantCaptureMode":            NormalizeInstantCaptureMode(cfg.InstantCaptureMode),
 	}
 

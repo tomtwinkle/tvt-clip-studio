@@ -293,18 +293,12 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 	subDir := filepath.Join(tmp, "subs")
 	nicoDir := filepath.Join(tmp, "nico")
 
-	// Reject invalid folderStructure and invalid cKeyCaptureMode
+	// Reject invalid folderStructure and invalid instantCaptureMode
 	recBad := doJSONRequest(t, h, http.MethodPost, "/api/settings", map[string]any{
 		"folderStructure": "invalid_structure",
 	})
 	if recBad.Code != 400 {
 		t.Errorf("invalid folderStructure: status=%d, want 400", recBad.Code)
-	}
-	recBadCKey := doJSONRequest(t, h, http.MethodPost, "/api/settings", map[string]any{
-		"cKeyCaptureMode": "invalid_mode",
-	})
-	if recBadCKey.Code != 400 {
-		t.Errorf("invalid cKeyCaptureMode: status=%d, want 400", recBadCKey.Code)
 	}
 	recBadInstant := doJSONRequest(t, h, http.MethodPost, "/api/settings", map[string]any{
 		"instantCaptureMode": "invalid_instant",
@@ -327,7 +321,6 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 		"autoFetchNicoComments":         false,
 		"subtitleFontSize":              999,
 		"subtitleBgOpacity":             2.5,
-		"cKeyCaptureMode":               "nico",
 		"instantCaptureMode":            "with_sub",
 		"captureDelayMs":                9999,
 		"quickClipSeconds":              9999,
@@ -340,19 +333,6 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 	}
 	sm := decodeRespMap(t, recOK)
 	settings, _ := sm["settings"].(map[string]any)
-	if settings["cKeyCaptureMode"] != "nico" {
-		t.Errorf("cKeyCaptureMode = %v, want nico", settings["cKeyCaptureMode"])
-	}
-	for _, nextMode := range []string{"arib", "nico_arib"} {
-		recMode := doJSONRequest(t, h, http.MethodPost, "/api/settings", map[string]any{"cKeyCaptureMode": nextMode})
-		if recMode.Code != 200 {
-			t.Fatalf("/api/settings(%s) failed: %d %s", nextMode, recMode.Code, recMode.Body.String())
-		}
-		mResp, _ := decodeRespMap(t, recMode)["settings"].(map[string]any)
-		if mResp["cKeyCaptureMode"] != nextMode {
-			t.Errorf("cKeyCaptureMode = %v, want %s", mResp["cKeyCaptureMode"], nextMode)
-		}
-	}
 	if settings["instantCaptureMode"] != "with_sub" {
 		t.Errorf("instantCaptureMode = %v, want with_sub", settings["instantCaptureMode"])
 	}

@@ -634,15 +634,6 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 			}
 			s.cfg.SubtitleBgOpacity = f
 		}
-		if _, has := body["cKeyCaptureMode"]; has {
-			m := strings.ToLower(strings.TrimSpace(jsonStr(body, "cKeyCaptureMode", "")))
-			if !validCKeyCaptureModes[m] {
-				s.mu.Unlock()
-				writeJSON(w, 400, map[string]any{"ok": false, "error": "invalid cKeyCaptureMode"})
-				return
-			}
-			s.cfg.CKeyCaptureMode = m
-		}
 		if _, has := body["instantCaptureMode"]; has {
 			m := strings.ToLower(strings.TrimSpace(jsonStr(body, "instantCaptureMode", "")))
 			if !validInstantCaptureModes[m] {

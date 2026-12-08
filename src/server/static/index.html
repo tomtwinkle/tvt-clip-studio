@@ -230,7 +230,7 @@
               <div class="export-variant-row">
                 <button type="button" id="btnSaveStillSub" class="btn btn-sm btn-secondary">字幕付き</button>
                 <button type="button" id="btnSaveStillNico" class="btn btn-sm btn-secondary">コメント付き</button>
-                <button type="button" id="btnSaveStillNicoSub" class="btn btn-sm btn-secondary">字幕+コメント (C)</button>
+                <button type="button" id="btnSaveStillNicoSub" class="btn btn-sm btn-secondary">字幕+コメント</button>
               </div>
             </div>
             <div class="export-utility-row">
@@ -629,14 +629,6 @@
                     <option value="with_sub_nico">通常 + 字幕付き + 字幕+ニコニココメント付き (最大3枚)</option>
                   </select>
                 </div>
-                <div class="form-row">
-                  <label for="cfgCKeyCaptureMode">[C] キー保存時の焼込内容 (スタジオ画面)</label>
-                  <select id="cfgCKeyCaptureMode">
-                    <option value="nico_arib" selected>字幕+ニコニコ字幕</option>
-                    <option value="arib">字幕</option>
-                    <option value="nico">ニコニコ字幕</option>
-                  </select>
-                </div>
               </div>
             </div>
 
@@ -942,7 +934,6 @@
                     <tr><th>Ctrl + タイムラインドラッグ</th><td>離れた別区間を追加</td></tr>
                     <tr><th>Tab / Delete</th><td>複数区間の切替 / 削除</td></tr>
                     <tr><th>S / V</th><td>字幕なし静止画を保存 (クリップボード非保存)</td></tr>
-                    <tr><th>C</th><td id="shortcutDescStudioC">字幕+ニコニコ字幕付き静止画を保存 (オプションで変更可・クリップボード非保存)</td></tr>
                     <tr><th>Ctrl + C</th><td>現在のフレームをクリップボードへコピー</td></tr>
                     <tr><th>G / E</th><td>GIF・アニメ書き出し / 動画切り出し</td></tr>
                     <tr><th>Esc</th><td>オプション画面を閉じる</td></tr>
