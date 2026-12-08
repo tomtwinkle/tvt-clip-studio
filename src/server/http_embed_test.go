@@ -43,6 +43,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 		`id="cfgCKeyCaptureMode"`,
 		`id="cfgInstantCaptureMode"`,
 		"マウスホイール",
+		`id="previewVideo"`,
 		`id="opt-sec-paths"`,
 		`id="opt-sec-still"`,
 		`id="opt-sec-export"`,
@@ -73,7 +74,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 
 	cssBytes, _ := fs.ReadFile(sub, "style.css")
 	css := string(cssBytes)
-	for _, wantCSS := range []string{"color-scheme: dark", "prefers-reduced-motion", ":focus-visible", "tabular-nums"} {
+	for _, wantCSS := range []string{"color-scheme: dark", "prefers-reduced-motion", ":focus-visible", "tabular-nums", "visibility: hidden", "pointer-events: none"} {
 		if !strings.Contains(css, wantCSS) {
 			t.Errorf("embedded style.css missing expected rule %q", wantCSS)
 		}
@@ -84,7 +85,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 
 	jsBytes, _ := fs.ReadFile(sub, "app.js")
 	js := string(jsBytes)
-	for _, wantJS := range []string{"previewNico: true", "syncPreviewNicoBounds", "getPreviewNicoTime", "translateX(-", "getCKeyCaptureMode", "cKeyCaptureMode", "getInstantCaptureMode", "instantCaptureMode", "handleFrameWheel"} {
+	for _, wantJS := range []string{"previewNico: true", "syncPreviewNicoBounds", "getPreviewNicoTime", "translateX(-", "getCKeyCaptureMode", "cKeyCaptureMode", "getInstantCaptureMode", "instantCaptureMode", "handleFrameWheel", "/api/preview_stream"} {
 		if !strings.Contains(js, wantJS) {
 			t.Errorf("embedded app.js missing expected token %q", wantJS)
 		}

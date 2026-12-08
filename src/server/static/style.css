@@ -62,6 +62,8 @@ p, .hint, .stitch-empty, .catalog-empty, .result-placeholder {
   justify-content: space-between;
   gap: 12px;
   padding: 8px 14px;
+  min-height: 54px;
+  flex-shrink: 0;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
 }
@@ -190,7 +192,8 @@ p, .hint, .stitch-empty, .catalog-empty, .result-placeholder {
 
 .app-shell.in-options .studio-only-ctrl,
 .app-shell.in-catalog .studio-only-ctrl {
-  display: none;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .ctrl-group {
@@ -246,12 +249,17 @@ input[type="checkbox"] {
 }
 
 .snap-select {
+  width: 210px;
   max-width: 210px;
+  height: 28px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @media (max-width: 1360px) {
-  .topbar { gap: 8px; padding: 6px 10px; }
-  .snap-select { max-width: 145px; }
+  .topbar { gap: 8px; padding: 6px 10px; min-height: 48px; }
+  .snap-select { width: 145px; max-width: 145px; }
   .ctrl-group { padding: 3px 6px; gap: 4px; }
   .topbar-controls .btn { padding: 4px 8px; font-size: 11px; }
   .view-nav-btn { padding: 4px 9px; font-size: 11px; }
@@ -368,11 +376,21 @@ input[type="checkbox"] {
 }
 
 #previewCanvas {
+  position: relative;
+  z-index: 2;
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
   display: block;
   cursor: crosshair;
+}
+
+.preview-video {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+  object-fit: contain;
+  background: #000;
 }
 
 .empty-overlay {
@@ -409,6 +427,7 @@ input[type="checkbox"] {
   position: absolute;
   left: 10px;
   bottom: 10px;
+  z-index: 8;
   background: rgba(11, 13, 16, 0.82);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: var(--text);
@@ -424,6 +443,7 @@ input[type="checkbox"] {
   position: absolute;
   right: 10px;
   bottom: 10px;
+  z-index: 8;
   background: rgba(11, 13, 16, 0.84);
   border: 1px solid var(--border-strong);
   color: var(--text);

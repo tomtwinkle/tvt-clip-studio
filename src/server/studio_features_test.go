@@ -1069,3 +1069,67 @@ func TestPlanInstantCaptureVariantsAndHelpers(t *testing.T) {
 		t.Fatalf("variant sub collision path = %q", got)
 	}
 }
+
+func TestBuildPreviewStreamArgs(t *testing.T) {
+	w1, h1 := calcPreviewStreamDims(1920, 1080, 720)
+	if w1 != 1280 || h1 != 720 {
+		t.Fatalf("calcPreviewStreamDims(1920, 1080, 720) = (%d,%d), want (1280,720)", w1, h1)
+	}
+	w2, h2 := calcPreviewStreamDims(720, 480, 720)
+	if w2 != 720 || h2 != 480 {
+		t.Fatalf("calcPreviewStreamDims(720, 480, 720) = (%d,%d), want (720,480)", w2, h2)
+	}
+	w3, h3 := calcPreviewStreamDims(1439, 1080, 720)
+	if w3%2 != 0 || h3%2 != 0 {
+		t.Fatalf("calcPreviewStreamDims odd input must round to even: (%d,%d)", w3, h3)
+	}
+
+	if _, err := BuildPreviewStreamArgs(MediaProbe{}, 0, 0, "bwdif60"); err == nil {
+		t.Fatalf("expected error on empty probe path")
+	}
+
+	aIdx := 1
+	probeAudio := MediaProbe{
+		Path:             filepath.Join(t.TempDir(), "clip.ts"),
+		Duration:         120.0,
+		DisplayWidth:     1920,
+		DisplayHeight:    1080,
+		VideoStreamIndex: 0,
+		AudioStreamIndex: &aIdx,
+	}
+	args, err := BuildPreviewStreamArgs(probeAudio, 15.5, 4.2, "bwdif60")
+	if err != nil {
+		t.Fatalf("BuildPreviewStreamArgs failed: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"-t 4.200",
+		"-map 0:1",
+		"-c:a aac",
+		"bwdif=mode=send_field:parity=auto:deint=all,scale=1280:720:flags=bilinear",
+		"-c:v libx264",
+		"frag_keyframe+empty_moov+default_base_moof",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("preview stream args missing %q:\n%s", want, joined)
+		}
+	}
+
+	probeNoAudio := MediaProbe{
+		Path:          probeAudio.Path,
+		Duration:      30.0,
+		DisplayWidth:  720,
+		DisplayHeight: 480,
+	}
+	argsNoAud, err := BuildPreviewStreamArgs(probeNoAudio, 2.0, 0, "bwdif30")
+	if err != nil {
+		t.Fatalf("BuildPreviewStreamArgs(no audio) failed: %v", err)
+	}
+	joinedNoAud := strings.Join(argsNoAud, " ")
+	if !strings.Contains(joinedNoAud, " -an ") || strings.Contains(joinedNoAud, "-c:a aac") {
+		t.Errorf("expected -an and no AAC for audio-less stream: %s", joinedNoAud)
+	}
+	if !strings.Contains(joinedNoAud, "bwdif=mode=send_frame:parity=auto:deint=all,scale=720:480") {
+		t.Errorf("expected 720x480 bwdif30 filter: %s", joinedNoAud)
+	}
+}

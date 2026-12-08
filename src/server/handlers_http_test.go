@@ -113,6 +113,13 @@ func TestHTTPRoutes_StaticHealthStateAndClients(t *testing.T) {
 		t.Errorf("GET /nonexistent: status=%d, want 404", rec404.Code)
 	}
 
+	// GET /api/preview_stream without loaded media -> 404
+	recStream404 := httptest.NewRecorder()
+	h.ServeHTTP(recStream404, httptest.NewRequest(http.MethodGet, "/api/preview_stream", nil))
+	if recStream404.Code != http.StatusNotFound {
+		t.Errorf("GET /api/preview_stream unloaded: status=%d, want 404", recStream404.Code)
+	}
+
 	// GET /static/app.js serves embedded asset with no-store
 	recStatic := httptest.NewRecorder()
 	h.ServeHTTP(recStatic, httptest.NewRequest(http.MethodGet, "/static/app.js", nil))

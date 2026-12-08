@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -42,6 +45,102 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 		w.Header().Set("X-Actual-Time", fmt.Sprintf("%.4f", actualT))
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(data)
+	})
+
+	mux.HandleFunc("/api/preview_stream", func(w http.ResponseWriter, r *http.Request) {
+		instID := parseInstanceID(r, nil)
+		st, err := s.resolveSessionState(instID, r.URL.Query().Get("path"))
+		if err != nil || st == nil {
+			http.Error(w, "No media loaded", http.StatusNotFound)
+			return
+		}
+		if _, stErr := os.Stat(st.Probe.Path); stErr != nil {
+			http.Error(w, "Media file not found", http.StatusNotFound)
+			return
+		}
+		startSec, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
+		durSec, _ := strconv.ParseFloat(r.URL.Query().Get("dur"), 64)
+		deint := strings.TrimSpace(r.URL.Query().Get("deint"))
+		if deint == "" {
+			deint = "bwdif60"
+		}
+		args, err := BuildPreviewStreamArgs(st.Probe, startSec, durSec, deint)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		cmd := exec.CommandContext(r.Context(), "ffmpeg", args...)
+		hideCmdWindow(cmd)
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		reaped := false
+		cleanupCmd := func() {
+			if reaped {
+				return
+			}
+			reaped = true
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+		}
+		defer cleanupCmd()
+
+		buf := make([]byte, 32*1024)
+		var firstN int
+		var readErr error
+		for firstN == 0 && readErr == nil {
+			firstN, readErr = stdout.Read(buf)
+		}
+		if firstN == 0 {
+			errMsg := summarizeFFmpegStderr(stderr.String(), 300)
+			if errMsg == "" && readErr != nil && readErr != io.EOF {
+				errMsg = readErr.Error()
+			}
+			if errMsg == "" {
+				errMsg = "preview stream produced no output"
+			}
+			http.Error(w, errMsg, http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		flusher, hasFlusher := w.(http.Flusher)
+
+		if _, wErr := w.Write(buf[:firstN]); wErr != nil {
+			return
+		}
+		if hasFlusher {
+			flusher.Flush()
+		}
+		for {
+			n, rErr := stdout.Read(buf)
+			if n > 0 {
+				if _, wErr := w.Write(buf[:n]); wErr != nil {
+					return
+				}
+				if hasFlusher {
+					flusher.Flush()
+				}
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		reaped = true
+		_ = cmd.Wait()
 	})
 
 	mux.HandleFunc("/api/waveform", func(w http.ResponseWriter, r *http.Request) {

@@ -442,6 +442,88 @@ func BuildPreviewDeintFilter(deint string) string {
 	}
 }
 
+func calcPreviewStreamDims(dispW, dispH, maxH int) (int, int) {
+	if dispW <= 0 {
+		dispW = 1280
+	}
+	if dispH <= 0 {
+		dispH = 720
+	}
+	if maxH <= 0 {
+		maxH = 720
+	}
+	outW, outH := dispW, dispH
+	if outH > maxH {
+		outW = int(math.Round(float64(dispW) * float64(maxH) / float64(dispH)))
+		outH = maxH
+	}
+	outW = max(16, (outW/2)*2)
+	outH = max(16, (outH/2)*2)
+	return outW, outH
+}
+
+func BuildRealtimePreviewDeintFilter(deint string) string {
+	switch deint {
+	case "bwdif60", "estdif60":
+		return "bwdif=mode=send_field:parity=auto:deint=all"
+	case "bwdif30", "estdif", "ivtc24":
+		return "bwdif=mode=send_frame:parity=auto:deint=all"
+	default:
+		return ""
+	}
+}
+
+func BuildPreviewStreamArgs(p MediaProbe, startSec, durSec float64, deint string) ([]string, error) {
+	if strings.TrimSpace(p.Path) == "" {
+		return nil, fmt.Errorf("missing media path")
+	}
+	if startSec < 0 {
+		startSec = 0
+	}
+	if p.Duration > 0 {
+		maxStart := math.Max(0, p.Duration-0.05)
+		if startSec > maxStart {
+			startSec = maxStart
+		}
+	}
+	preSS := math.Max(0, startSec-1.2)
+	relSS := math.Max(0, startSec-preSS)
+	outW, outH := calcPreviewStreamDims(p.DisplayWidth, p.DisplayHeight, 720)
+	scaleFlt := fmt.Sprintf("scale=%d:%d:flags=bilinear,setsar=1,format=yuv420p", outW, outH)
+	vf := scaleFlt
+	if deintFlt := BuildRealtimePreviewDeintFilter(deint); deintFlt != "" {
+		vf = deintFlt + "," + scaleFlt
+	}
+
+	args := []string{
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-analyzeduration", "4000000", "-probesize", "6000000",
+		"-ss", fmt.Sprintf("%.3f", preSS),
+		"-i", p.Path,
+		"-ss", fmt.Sprintf("%.3f", relSS),
+	}
+	if durSec > 0 {
+		args = append(args, "-t", fmt.Sprintf("%.3f", durSec))
+	}
+	vSpec := ffmpegStreamSpec(p, "video")
+	args = append(args, "-map", vSpec)
+	if p.AudioStreamIndex != nil || p.AudioPID > 0 {
+		aSpec := ffmpegStreamSpec(p, "audio")
+		args = append(args, "-map", aSpec, "-c:a", "aac", "-ac", "2", "-b:a", "128k")
+	} else {
+		args = append(args, "-an")
+	}
+	args = append(args,
+		"-vf", vf,
+		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24",
+		"-g", "30", "-bf", "0", "-sn",
+		"-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+		"-frag_duration", "200000",
+		"pipe:1",
+	)
+	return args, nil
+}
+
 type frameKey struct {
 	path  string
 	vpid  int

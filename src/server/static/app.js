@@ -47,6 +47,11 @@
     waveformPeaks: [],
     playRaf: 0,
     lastAudioFrameReqTs: 0,
+    videoStreamActive: false,
+    videoStreamReady: false,
+    videoStreamStart: 0,
+    videoStreamEnd: 0,
+    videoStreamToken: 0,
     audioPollTimer: null,
     selectedSceneTags: new Set(),
     scrollCandidates: [],
@@ -461,15 +466,17 @@
 
   function syncPreviewNicoBounds() {
     const ov = el("previewNicoOverlay");
+    const vid = el("previewVideo");
     const canvas = el("previewCanvas");
-    if (!ov || !canvas || canvas.clientWidth <= 0 || canvas.clientHeight <= 0) {
-      if (ov) {
-        ov.style.left = "";
-        ov.style.top = "";
-        ov.style.width = "";
-        ov.style.height = "";
-        ov.style.right = "";
-        ov.style.bottom = "";
+    if (!canvas || canvas.clientWidth <= 0 || canvas.clientHeight <= 0) {
+      for (const node of [ov, vid]) {
+        if (!node) continue;
+        node.style.left = "";
+        node.style.top = "";
+        node.style.width = "";
+        node.style.height = "";
+        node.style.right = "";
+        node.style.bottom = "";
       }
       return null;
     }
@@ -492,12 +499,15 @@
         }
       }
     }
-    ov.style.left = `${left.toFixed(1)}px`;
-    ov.style.top = `${top.toFixed(1)}px`;
-    ov.style.width = `${width.toFixed(1)}px`;
-    ov.style.height = `${height.toFixed(1)}px`;
-    ov.style.right = "auto";
-    ov.style.bottom = "auto";
+    for (const node of [ov, vid]) {
+      if (!node) continue;
+      node.style.left = `${left.toFixed(1)}px`;
+      node.style.top = `${top.toFixed(1)}px`;
+      node.style.width = `${width.toFixed(1)}px`;
+      node.style.height = `${height.toFixed(1)}px`;
+      node.style.right = "auto";
+      node.style.bottom = "auto";
+    }
     return { width, height };
   }
 
@@ -520,20 +530,7 @@
     updatePreviewNicoOverlay(getPreviewNicoTime());
   }
 
-  function drawCanvas() {
-    const canvas = el("previewCanvas");
-    const ctx = canvas.getContext("2d");
-    if (!state.lastImage) {
-      ctx.fillStyle = "#000";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      return;
-    }
-    if (canvas.width !== state.lastImage.naturalWidth || canvas.height !== state.lastImage.naturalHeight) {
-      canvas.width = state.lastImage.naturalWidth;
-      canvas.height = state.lastImage.naturalHeight;
-    }
-    ctx.drawImage(state.lastImage, 0, 0);
-
+  function drawCropOverlay(ctx, canvas) {
     if (state.crop && state.crop.w > 8 && state.crop.h > 8) {
       ctx.save();
       ctx.fillStyle = "rgba(0, 0, 0, 0.52)";
@@ -550,6 +547,28 @@
     } else {
       el("hudCrop").style.display = "none";
     }
+  }
+
+  function drawCanvas() {
+    const canvas = el("previewCanvas");
+    const ctx = canvas.getContext("2d");
+    if (state.videoStreamReady) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawCropOverlay(ctx, canvas);
+      syncPreviewNicoBounds();
+      return;
+    }
+    if (!state.lastImage) {
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    if (canvas.width !== state.lastImage.naturalWidth || canvas.height !== state.lastImage.naturalHeight) {
+      canvas.width = state.lastImage.naturalWidth;
+      canvas.height = state.lastImage.naturalHeight;
+    }
+    ctx.drawImage(state.lastImage, 0, 0);
+    drawCropOverlay(ctx, canvas);
     syncPreviewNicoBounds();
   }
 
@@ -582,6 +601,7 @@
         URL.revokeObjectURL(state.lastImage.src);
       }
       state.lastImage = img;
+      if (state.videoStreamActive) return;
       drawCanvas();
       if (Number.isFinite(actHdr)) {
         state.displayedTime = actHdr;
@@ -606,7 +626,7 @@
   function seekTo(newT, opts = {}) {
     if (!state.probe) return;
     if (opts.pausePlayback && (state.playing || state.playingSegments)) {
-      stopPlayback();
+      stopPlayback({ skipFrameRefresh: true, keepCurrentTime: true });
     }
     state.t = Math.max(0, Math.min(state.probe.duration - 0.01, newT));
     state.displayedTime = state.t;
@@ -626,17 +646,32 @@
       } catch (_) {}
     }
     updateRangeUI();
+    if (!opts.pausePlayback && state.videoStreamActive) {
+      if (state.playing) {
+        startStreamPlay(state.t);
+        return;
+      }
+      if (state.playingSegments && state.segments.length > 0) {
+        startSegmentStream(state.activeSegIdx, state.t);
+        return;
+      }
+    }
     fetchFrame(state.t);
   }
 
   function syncAudioControls() {
     const audio = el("previewAudio");
+    const video = el("previewVideo");
     const btn = el("btnAudioMute");
     const vol = el("audioVolume");
     const status = el("audioStatus");
     if (audio) {
       audio.muted = !!state.audioMuted;
       audio.volume = state.audioVolume;
+    }
+    if (video) {
+      video.muted = !!state.audioMuted;
+      video.volume = state.audioVolume;
     }
     if (btn) {
       btn.setAttribute("aria-pressed", state.audioMuted ? "true" : "false");
@@ -812,7 +847,50 @@
     }
   }
 
-  function stopPlayback() {
+  function buildPreviewStreamUrl(startT, durSec, token) {
+    const base = `/api/preview_stream?instance=${INSTANCE_ID}&path=${encodeURIComponent(state.path || "")}&start=${Math.max(0, startT).toFixed(4)}&deint=${encodeURIComponent(state.deint)}`;
+    return (durSec > 0 ? `${base}&dur=${durSec.toFixed(4)}` : base) + `&_=${token}`;
+  }
+
+  function detachPreviewVideo(snapshotToCanvas) {
+    const video = el("previewVideo");
+    if (snapshotToCanvas && state.videoStreamReady && video && video.readyState >= 2) {
+      const canvas = el("previewCanvas");
+      if (canvas && canvas.width > 0 && canvas.height > 0) {
+        const ctx = canvas.getContext("2d");
+        try {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          drawCropOverlay(ctx, canvas);
+        } catch (_) {}
+      }
+    }
+    state.videoStreamToken++;
+    state.videoStreamActive = false;
+    state.videoStreamReady = false;
+    state.videoStreamStart = 0;
+    state.videoStreamEnd = 0;
+    if (video) {
+      video.onplaying = null;
+      video.onloadeddata = null;
+      video.onerror = null;
+      video.onended = null;
+      try { video.pause(); } catch (_) {}
+      video.removeAttribute("src");
+      try { video.load(); } catch (_) {}
+      video.style.display = "none";
+    }
+  }
+
+  function stopPlayback(opts = {}) {
+    const hadVideo = state.videoStreamActive && state.videoStreamReady;
+    const video = el("previewVideo");
+    if (hadVideo && !opts.keepCurrentTime && video) {
+      const vidT = Number(video.currentTime || 0);
+      if (Number.isFinite(vidT) && vidT > 0) {
+        state.t = clampTime(state.videoStreamStart + vidT);
+        state.displayedTime = state.t;
+      }
+    }
     state.playing = false;
     state.playingSegments = false;
     clearTimeout(state.playTimer);
@@ -820,17 +898,22 @@
       cancelAnimationFrame(state.playRaf);
       state.playRaf = 0;
     }
+    detachPreviewVideo(!opts.skipFrameRefresh);
     const audio = el("previewAudio");
     if (audio && !audio.paused) {
       try { audio.pause(); } catch (_) {}
     }
     if (el("btnPlay")) el("btnPlay").textContent = "再生";
     if (el("btnPlaySegments")) el("btnPlaySegments").textContent = "結合再生";
+    if (hadVideo && !opts.skipFrameRefresh && state.loaded) {
+      updatePlayheadAndHud();
+      fetchFrame(state.t);
+    }
   }
 
   function applyLoadedState(st, snapshots) {
     const prevPath = state.path;
-    stopPlayback();
+    stopPlayback({ skipFrameRefresh: true, keepCurrentTime: true });
     clearTimeout(state.audioPollTimer);
     state.loaded = true;
     state.path = st.path;
@@ -1415,7 +1498,7 @@
 
   el("timelineTrack").addEventListener("mousedown", (evt) => {
     if (!state.loaded || !state.probe || evt.button !== 0) return;
-    stopPlayback();
+    stopPlayback({ skipFrameRefresh: true, keepCurrentTime: true });
     const role = evt.target.dataset.role || "";
     const segIdx = Number(evt.target.dataset.segIdx);
     const t0 = trackTimeFromEvent(evt);
@@ -1571,7 +1654,13 @@
     state.deint = el("deintSelect").value;
     saveUiPrefs();
     updateOptionSummaries();
-    fetchFrame(state.t);
+    if (state.playing && state.videoStreamActive) {
+      startStreamPlay(state.t);
+    } else if (state.playingSegments && state.videoStreamActive && state.segments.length > 0) {
+      startSegmentStream(state.activeSegIdx, state.t);
+    } else {
+      fetchFrame(state.t);
+    }
   });
 
   document.querySelectorAll("[data-step]").forEach((b) => {
@@ -1629,15 +1718,7 @@
     tick();
   }
 
-  function togglePlay() {
-    if (!state.loaded) return showToast("先に動画を読み込んでください");
-    if (state.playing) {
-      stopPlayback();
-      return;
-    }
-    stopPlayback();
-    state.playing = true;
-    el("btnPlay").textContent = "一時停止";
+  function startAudioOrTimerPlayFallback() {
     const audio = el("previewAudio");
     if (audio && state.hasAudio && state.audioReady) {
       try {
@@ -1668,7 +1749,7 @@
           }
           state.t = clampTime(cur);
           updatePlayheadAndHud();
-          if (now - state.lastAudioFrameReqTs >= 75 && !state.frameInFlight) {
+          if (now - state.lastAudioFrameReqTs >= 33 && !state.frameInFlight) {
             state.lastAudioFrameReqTs = now;
             fetchFrame(state.t);
           }
@@ -1680,18 +1761,82 @@
     }
     startTimerPlayFallback();
   }
-  el("btnPlay").addEventListener("click", togglePlay);
 
-  function togglePlaySegments() {
-    if (!state.loaded || !state.probe) return showToast("先に動画を読み込んでください");
-    if (state.playingSegments) {
-      stopPlayback();
+  function startStreamPlay(startT) {
+    const video = el("previewVideo");
+    if (!video || !state.probe || !state.path) {
+      startAudioOrTimerPlayFallback();
       return;
     }
-    stopPlayback();
-    ensureActiveSegments();
-    state.playingSegments = true;
-    el("btnPlaySegments").textContent = "停止";
+    if (state.playRaf) {
+      cancelAnimationFrame(state.playRaf);
+      state.playRaf = 0;
+    }
+    const audio = el("previewAudio");
+    if (audio && !audio.paused) {
+      try { audio.pause(); } catch (_) {}
+    }
+    const dur = Math.max(0.05, state.probe.duration);
+    const sT = Math.max(0, Math.min(Math.max(0, dur - 0.05), startT));
+    const token = ++state.videoStreamToken;
+    state.videoStreamActive = true;
+    state.videoStreamReady = false;
+    state.videoStreamStart = sT;
+    state.videoStreamEnd = dur;
+    state.t = clampTime(sT);
+    state.displayedTime = state.t;
+
+    video.muted = !!state.audioMuted;
+    video.volume = state.audioVolume;
+    video.style.display = "block";
+    syncPreviewNicoBounds();
+
+    const markReady = () => {
+      if (state.videoStreamToken !== token || !state.playing) return;
+      if (!state.videoStreamReady) {
+        state.videoStreamReady = true;
+        drawCanvas();
+      }
+    };
+    const triggerFallback = () => {
+      if (state.videoStreamToken !== token || !state.playing) return;
+      detachPreviewVideo(false);
+      drawCanvas();
+      startAudioOrTimerPlayFallback();
+    };
+    video.onloadeddata = markReady;
+    video.onplaying = markReady;
+    video.onerror = triggerFallback;
+    video.onended = () => {
+      if (state.videoStreamToken !== token || !state.playing) return;
+      startStreamPlay(0);
+    };
+    video.src = buildPreviewStreamUrl(sT, 0, token);
+    const playPromise = video.play();
+    if (playPromise && playPromise.catch) {
+      playPromise.catch((err) => {
+        if (err && err.name === "AbortError") return;
+        triggerFallback();
+      });
+    }
+    const pump = () => {
+      if (state.videoStreamToken !== token || !state.playing || !state.videoStreamActive || !state.probe) return;
+      if (state.videoStreamReady) {
+        const cur = clampTime(state.videoStreamStart + Number(video.currentTime || 0));
+        if (cur >= dur - 0.03) {
+          startStreamPlay(0);
+          return;
+        }
+        state.t = cur;
+        state.displayedTime = cur;
+        updatePlayheadAndHud();
+      }
+      state.playRaf = requestAnimationFrame(pump);
+    };
+    state.playRaf = requestAnimationFrame(pump);
+  }
+
+  function startAudioOrTimerSegmentsFallback() {
     const audio = el("previewAudio");
     if (audio && state.hasAudio && state.audioReady) {
       try {
@@ -1728,7 +1873,7 @@
           state.t = clampTime(cur);
           if (changedSeg) updateRangeUI();
           else updatePlayheadAndHud();
-          if (now - state.lastAudioFrameReqTs >= 75 && !state.frameInFlight) {
+          if (now - state.lastAudioFrameReqTs >= 33 && !state.frameInFlight) {
             state.lastAudioFrameReqTs = now;
             fetchFrame(state.t);
           }
@@ -1739,6 +1884,118 @@
       } catch (_) {}
     }
     startTimerSegmentsFallback();
+  }
+
+  function startSegmentStream(segIdx, overrideStart) {
+    if (!state.segments.length) return;
+    let idx = Math.max(0, Math.min(state.segments.length - 1, segIdx | 0));
+    const seg = state.segments[idx];
+    const video = el("previewVideo");
+    if (!video || !state.probe || !state.path) {
+      startAudioOrTimerSegmentsFallback();
+      return;
+    }
+    if (state.playRaf) {
+      cancelAnimationFrame(state.playRaf);
+      state.playRaf = 0;
+    }
+    const audio = el("previewAudio");
+    if (audio && !audio.paused) {
+      try { audio.pause(); } catch (_) {}
+    }
+    let sT = typeof overrideStart === "number" ? overrideStart : seg.start;
+    if (sT < seg.start || sT >= seg.end - 0.02) {
+      sT = seg.start;
+    }
+    const segDur = Math.max(0.1, seg.end - sT + 0.08);
+    const token = ++state.videoStreamToken;
+    const prevIdx = state.activeSegIdx;
+    state.activeSegIdx = idx;
+    state.videoStreamActive = true;
+    state.videoStreamReady = false;
+    state.videoStreamStart = sT;
+    state.videoStreamEnd = seg.end;
+    state.t = clampTime(sT);
+    state.displayedTime = state.t;
+    if (prevIdx !== idx) updateRangeUI();
+
+    video.muted = !!state.audioMuted;
+    video.volume = state.audioVolume;
+    video.style.display = "block";
+    syncPreviewNicoBounds();
+
+    const markReady = () => {
+      if (state.videoStreamToken !== token || !state.playingSegments) return;
+      if (!state.videoStreamReady) {
+        state.videoStreamReady = true;
+        drawCanvas();
+      }
+    };
+    const triggerFallback = () => {
+      if (state.videoStreamToken !== token || !state.playingSegments) return;
+      detachPreviewVideo(false);
+      drawCanvas();
+      startAudioOrTimerSegmentsFallback();
+    };
+    video.onloadeddata = markReady;
+    video.onplaying = markReady;
+    video.onerror = triggerFallback;
+    video.onended = () => {
+      if (state.videoStreamToken !== token || !state.playingSegments || !state.segments.length) return;
+      const nextIdx = (idx + 1) % state.segments.length;
+      startSegmentStream(nextIdx, state.segments[nextIdx].start);
+    };
+    video.src = buildPreviewStreamUrl(sT, segDur, token);
+    const playPromise = video.play();
+    if (playPromise && playPromise.catch) {
+      playPromise.catch((err) => {
+        if (err && err.name === "AbortError") return;
+        triggerFallback();
+      });
+    }
+    const pumpSeg = () => {
+      if (state.videoStreamToken !== token || !state.playingSegments || !state.videoStreamActive || !state.segments.length) return;
+      if (state.videoStreamReady) {
+        const cur = clampTime(state.videoStreamStart + Number(video.currentTime || 0));
+        if (cur >= seg.end - 0.02) {
+          const nextIdx = (idx + 1) % state.segments.length;
+          startSegmentStream(nextIdx, state.segments[nextIdx].start);
+          return;
+        }
+        state.t = cur;
+        state.displayedTime = cur;
+        updatePlayheadAndHud();
+      }
+      state.playRaf = requestAnimationFrame(pumpSeg);
+    };
+    state.playRaf = requestAnimationFrame(pumpSeg);
+  }
+
+  function togglePlay() {
+    if (!state.loaded) return showToast("先に動画を読み込んでください");
+    if (state.playing) {
+      stopPlayback();
+      return;
+    }
+    stopPlayback({ skipFrameRefresh: true, keepCurrentTime: true });
+    state.playing = true;
+    el("btnPlay").textContent = "一時停止";
+    const startT = (state.probe && state.t >= state.probe.duration - 0.15) ? 0 : state.t;
+    startStreamPlay(startT);
+  }
+  el("btnPlay").addEventListener("click", togglePlay);
+
+  function togglePlaySegments() {
+    if (!state.loaded || !state.probe) return showToast("先に動画を読み込んでください");
+    if (state.playingSegments) {
+      stopPlayback();
+      return;
+    }
+    stopPlayback({ skipFrameRefresh: true, keepCurrentTime: true });
+    ensureActiveSegments();
+    state.playingSegments = true;
+    el("btnPlaySegments").textContent = "停止";
+    startSegmentStream(0, state.segments[0].start);
   }
   el("btnPlaySegments").addEventListener("click", togglePlaySegments);
 
@@ -2263,10 +2520,16 @@
   }
 
   function applyShellViewClasses(view) {
+    if (view !== "studio" && (state.playing || state.playingSegments)) {
+      stopPlayback();
+    }
     state.activeView = view;
     const shell = document.querySelector(".app-shell");
     shell?.classList.toggle("in-options", view === "options");
     shell?.classList.toggle("in-catalog", view === "catalog");
+    document.querySelectorAll(".studio-only-ctrl").forEach((n) => {
+      n.setAttribute("aria-hidden", view === "studio" ? "false" : "true");
+    });
     [
       ["navStudio", view === "studio"],
       ["navCatalog", view === "catalog"],
@@ -3900,6 +4163,7 @@
     }
     connectSSE();
   }
+  window.addEventListener("beforeunload", () => stopPlayback({ skipFrameRefresh: true, keepCurrentTime: true }));
   window.addEventListener("resize", () => {
     if (state.loaded) {
       syncPreviewNicoBounds();
