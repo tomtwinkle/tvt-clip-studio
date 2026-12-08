@@ -139,20 +139,29 @@ type ffprobeResult struct {
 	} `json:"format"`
 }
 
+var errTargetStreamNotReady = errors.New("requested service/video PID stream dimensions not yet probed")
+
 // ProbeMediaFast probes TS/media headers with smaller limits first (~120ms vs ~170ms)
 // and falls back to the full ProbeMedia scan if needed.
 func ProbeMediaFast(path string, serviceID, videoPID int) (MediaProbe, error) {
-	if pr, err := probeMediaWithLimits(path, serviceID, videoPID, "1500000", "2000000"); err == nil {
+	if pr, err := probeMediaWithLimits(path, serviceID, videoPID, "1500000", "2000000", true); err == nil {
 		return pr, nil
 	}
 	return ProbeMedia(path, serviceID, videoPID)
 }
 
 func ProbeMedia(path string, serviceID int, videoPID int) (MediaProbe, error) {
-	return probeMediaWithLimits(path, serviceID, videoPID, "8000000", "10000000")
+	pr, err := probeMediaWithLimits(path, serviceID, videoPID, "8000000", "10000000", true)
+	if err == nil {
+		return pr, nil
+	}
+	if errors.Is(err, errTargetStreamNotReady) {
+		return probeMediaWithLimits(path, serviceID, videoPID, "15000000", "25000000", false)
+	}
+	return pr, err
 }
 
-func probeMediaWithLimits(path string, serviceID int, videoPID int, analyzeDur, probeSize string) (MediaProbe, error) {
+func probeMediaWithLimits(path string, serviceID int, videoPID int, analyzeDur, probeSize string, strictTarget bool) (MediaProbe, error) {
 	cmd := exec.Command(
 		"ffprobe",
 		"-v", "quiet",
@@ -173,7 +182,28 @@ func probeMediaWithLimits(path string, serviceID int, videoPID int, analyzeDur, 
 	if err := json.Unmarshal(out, &data); err != nil {
 		return MediaProbe{}, fmt.Errorf("ffprobe json parse error: %w", err)
 	}
+	return selectMediaProbe(path, data, serviceID, videoPID, strictTarget)
+}
 
+func pickLargestVideo(streams []ffprobeStream) *ffprobeStream {
+	bestIdx := -1
+	bestArea := -1
+	for i, s := range streams {
+		if s.CodecType == "video" && s.Width > 0 {
+			area := s.Width * s.Height
+			if area > bestArea {
+				bestArea = area
+				bestIdx = i
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return nil
+	}
+	return &streams[bestIdx]
+}
+
+func selectMediaProbe(path string, data ffprobeResult, serviceID, videoPID int, strictTarget bool) (MediaProbe, error) {
 	var chosenProg *ffprobeProgram
 	if serviceID > 0 && len(data.Programs) > 0 {
 		for i := range data.Programs {
@@ -184,47 +214,62 @@ func probeMediaWithLimits(path string, serviceID int, videoPID int, analyzeDur, 
 		}
 	}
 
-	candStreams := data.Streams
-	if chosenProg != nil {
-		candStreams = chosenProg.Streams
-	}
-	var videoStreams []ffprobeStream
-	for _, s := range candStreams {
-		if s.CodecType == "video" && s.Width > 0 {
-			videoStreams = append(videoStreams, s)
-		}
-	}
-	if len(videoStreams) == 0 {
-		for _, s := range data.Streams {
-			if s.CodecType == "video" && s.Width > 0 {
-				videoStreams = append(videoStreams, s)
-			}
-		}
-	}
-	if len(videoStreams) == 0 {
-		return MediaProbe{}, errors.New("no valid video stream found in file")
-	}
-
 	var vStream *ffprobeStream
-	if videoPID > 0 {
-		for i := range videoStreams {
-			if parseStreamPID(videoStreams[i].ID) == videoPID {
-				vStream = &videoStreams[i]
-				break
+	if chosenProg != nil {
+		if videoPID > 0 {
+			for i := range chosenProg.Streams {
+				s := &chosenProg.Streams[i]
+				if parseStreamPID(s.ID) == videoPID {
+					if s.CodecType == "video" && s.Width > 0 {
+						vStream = s
+						break
+					}
+					return MediaProbe{}, errTargetStreamNotReady
+				}
 			}
 		}
+		if vStream == nil {
+			vStream = pickLargestVideo(chosenProg.Streams)
+			if vStream == nil {
+				hasUnprobedVideo := false
+				for _, s := range chosenProg.Streams {
+					if s.CodecType == "video" {
+						hasUnprobedVideo = true
+						break
+					}
+				}
+				if hasUnprobedVideo || len(data.Programs) > 1 {
+					return MediaProbe{}, errTargetStreamNotReady
+				}
+			}
+		}
+	} else if videoPID > 0 {
+		for i := range data.Streams {
+			s := &data.Streams[i]
+			if parseStreamPID(s.ID) == videoPID {
+				if s.CodecType == "video" && s.Width > 0 {
+					vStream = s
+					break
+				}
+				return MediaProbe{}, errTargetStreamNotReady
+			}
+		}
+		if vStream == nil {
+			if strictTarget || len(data.Programs) > 1 {
+				return MediaProbe{}, errTargetStreamNotReady
+			}
+			vStream = pickLargestVideo(data.Streams)
+		}
+	} else if serviceID > 0 {
+		if strictTarget || len(data.Programs) > 1 {
+			return MediaProbe{}, errTargetStreamNotReady
+		}
+		vStream = pickLargestVideo(data.Streams)
+	} else {
+		vStream = pickLargestVideo(data.Streams)
 	}
 	if vStream == nil {
-		bestIdx := 0
-		bestArea := -1
-		for i, s := range videoStreams {
-			area := s.Width * s.Height
-			if area > bestArea {
-				bestArea = area
-				bestIdx = i
-			}
-		}
-		vStream = &videoStreams[bestIdx]
+		return MediaProbe{}, errors.New("no valid video stream found in file")
 	}
 
 	vIndex := vStream.Index
@@ -253,9 +298,17 @@ func probeMediaWithLimits(path string, serviceID int, videoPID int, analyzeDur, 
 		}
 	}
 	if len(audioStreams) == 0 {
-		for _, s := range data.Streams {
-			if s.CodecType == "audio" && s.Channels > 0 {
-				audioStreams = append(audioStreams, s)
+		if chosenProg != nil {
+			for _, s := range progStreams {
+				if s.CodecType == "audio" {
+					audioStreams = append(audioStreams, s)
+				}
+			}
+		} else {
+			for _, s := range data.Streams {
+				if s.CodecType == "audio" && s.Channels > 0 {
+					audioStreams = append(audioStreams, s)
+				}
 			}
 		}
 	}

@@ -622,7 +622,6 @@ type frameExtractAttempt struct {
 	probeSz   string
 	preSS     float64
 	relSS     float64
-	onlyOnErr bool
 }
 
 func extractFrameToPNGCore(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string, withPTS bool) (float64, error) {
@@ -640,7 +639,7 @@ func extractFrameToPNGCore(probe MediaProbe, targetT, preMargin float64, filterC
 
 	attempts := []frameExtractAttempt{
 		{analyzeUs: "2000000", probeSz: "3000000", preSS: preSS, relSS: relSS},
-		{analyzeUs: "8000000", probeSz: "10000000", preSS: preSS, relSS: relSS, onlyOnErr: true},
+		{analyzeUs: "8000000", probeSz: "10000000", preSS: preSS, relSS: relSS},
 		{analyzeUs: "8000000", probeSz: "10000000", preSS: fallbackSS, relSS: -1},
 	}
 	if fallbackSS > 0 {
@@ -653,11 +652,8 @@ func extractFrameToPNGCore(probe MediaProbe, targetT, preMargin float64, filterC
 		})
 	}
 
-	var prevErr, lastFallbackErr error
+	var lastFallbackErr error
 	for idx, att := range attempts {
-		if att.onlyOnErr && prevErr == nil {
-			continue
-		}
 		args := []string{
 			"-analyzeduration", att.analyzeUs, "-probesize", att.probeSz,
 			"-ss", fmt.Sprintf("%.3f", att.preSS), "-i", probe.Path,
@@ -676,7 +672,6 @@ func extractFrameToPNGCore(probe MediaProbe, targetT, preMargin float64, filterC
 		} else {
 			err = runFFmpeg(args...)
 		}
-		prevErr = err
 		if idx >= 2 && err != nil {
 			lastFallbackErr = err
 		}
