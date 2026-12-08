@@ -1523,11 +1523,49 @@
     updateRangeUI();
   });
 
-  el("timelineTrack").addEventListener("wheel", (evt) => {
-    if (!state.loaded || !evt.altKey) return;
+  let wheelAccum = 0;
+  let lastWheelAt = 0;
+
+  function consumeWheelFrameSteps(evt) {
+    const raw = evt.deltaY !== 0 ? evt.deltaY : evt.deltaX;
+    if (!raw) return 0;
+    const scale = evt.deltaMode === 1 ? 40 : (evt.deltaMode === 2 ? 120 : 1);
+    const scaled = raw * scale;
+    const now = performance.now();
+    if (Math.abs(scaled) >= 40) {
+      wheelAccum = 0;
+      lastWheelAt = now;
+      return scaled > 0 ? 1 : -1;
+    }
+    if (now - lastWheelAt > 200 || (wheelAccum > 0 && scaled < 0) || (wheelAccum < 0 && scaled > 0)) {
+      wheelAccum = 0;
+    }
+    wheelAccum += scaled;
+    lastWheelAt = now;
+    if (Math.abs(wheelAccum) >= 40) {
+      const step = wheelAccum > 0 ? 1 : -1;
+      wheelAccum = 0;
+      return step;
+    }
+    return 0;
+  }
+
+  function handleFrameWheel(evt) {
+    if (!state.loaded || state.activeView !== "studio" || evt.ctrlKey || evt.metaKey || state.draggingCrop || state.segDrag) return;
+    if (evt.deltaY === 0 && evt.deltaX === 0) return;
     evt.preventDefault();
-    nudgeActiveSegment("move", evt.deltaY < 0 ? 1 : -1);
-  });
+    const step = consumeWheelFrameSteps(evt);
+    if (!step) return;
+    const mult = evt.shiftKey ? 10 : 1;
+    if (evt.altKey) {
+      nudgeActiveSegment("move", step * mult);
+    } else {
+      seekTo(state.t + (step * mult) / effFps(), { pausePlayback: true });
+    }
+  }
+
+  el("viewerWrap")?.addEventListener("wheel", handleFrameWheel, { passive: false });
+  el("timelineTrack")?.addEventListener("wheel", handleFrameWheel, { passive: false });
 
   el("deintSelect").addEventListener("change", () => {
     state.deint = el("deintSelect").value;

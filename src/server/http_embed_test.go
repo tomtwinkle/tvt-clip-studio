@@ -42,6 +42,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 		`id="btnPreviewNico"`,
 		`id="cfgCKeyCaptureMode"`,
 		`id="cfgInstantCaptureMode"`,
+		"マウスホイール",
 		`id="opt-sec-paths"`,
 		`id="opt-sec-still"`,
 		`id="opt-sec-export"`,
@@ -83,7 +84,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 
 	jsBytes, _ := fs.ReadFile(sub, "app.js")
 	js := string(jsBytes)
-	for _, wantJS := range []string{"previewNico: true", "syncPreviewNicoBounds", "getPreviewNicoTime", "translateX(-", "getCKeyCaptureMode", "cKeyCaptureMode", "getInstantCaptureMode", "instantCaptureMode"} {
+	for _, wantJS := range []string{"previewNico: true", "syncPreviewNicoBounds", "getPreviewNicoTime", "translateX(-", "getCKeyCaptureMode", "cKeyCaptureMode", "getInstantCaptureMode", "instantCaptureMode", "handleFrameWheel"} {
 		if !strings.Contains(js, wantJS) {
 			t.Errorf("embedded app.js missing expected token %q", wantJS)
 		}

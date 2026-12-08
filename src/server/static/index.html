@@ -126,7 +126,7 @@
         <audio id="previewAudio" preload="auto" style="display:none;"></audio>
 
         <!-- Timeline with Filmstrip, Audio Waveform & Multi-Segment Selector -->
-        <div class="timeline-box" id="timelineTrack" title="ドラッグ: 開始/終了選択 / Ctrl+ドラッグ: 離れた区間を追加 / 端ドラッグ: フレーム微調整">
+        <div class="timeline-box" id="timelineTrack" title="ドラッグ: 開始/終了選択 / Ctrl+ドラッグ: 離れた区間を追加 / 端ドラッグ: フレーム微調整 / ホイール: フレーム移動 (Shiftで10f / Altで区間移動)">
           <div class="filmstrip-bg" id="filmstripBg"></div>
           <canvas id="waveformCanvas" class="waveform-bg"></canvas>
           <div id="timelineSegments"></div>
@@ -932,6 +932,7 @@
                   <tbody>
                     <tr><th>Space</th><td>再生 / 一時停止</td></tr>
                     <tr><th>← / → (Shiftで10f)</th><td>フレーム送り / 戻し</td></tr>
+                    <tr><th>マウスホイール (Shiftで10f)</th><td>プレビュー / タイムライン上でフレーム移動 (Altで区間移動)</td></tr>
                     <tr><th>M</th><td>音声ミュート切替</td></tr>
                     <tr><th>I / O</th><td>現在フレームを開始 / 終了に揃える</td></tr>
                     <tr><th>A / D (Shiftで10f)</th><td>選択区間の開始を ±1フレーム移動</td></tr>
