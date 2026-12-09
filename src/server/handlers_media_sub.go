@@ -96,7 +96,7 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 		}
 		defer cleanupCmd()
 
-		buf := make([]byte, 32*1024)
+		buf := make([]byte, 64*1024)
 		var firstN int
 		var readErr error
 		for firstN == 0 && readErr == nil {
@@ -115,6 +115,7 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 		}
 
 		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("X-Preview-Mime", PreviewStreamMIMEType(st.Probe))
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		flusher, hasFlusher := w.(http.Flusher)

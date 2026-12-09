@@ -1103,16 +1103,27 @@ func TestBuildPreviewStreamArgs(t *testing.T) {
 	}
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
+		"-fflags +genpts+discardcorrupt",
+		"-analyzeduration 8000000",
+		"-probesize 10000000",
 		"-t 4.200",
 		"-map 0:1",
 		"-c:a aac",
+		"-ar 48000",
 		"bwdif=mode=send_field:parity=auto:deint=all,scale=1280:720:flags=bilinear",
 		"-c:v libx264",
+		"-profile:v baseline",
+		"-level:v 4.1",
+		"-g 60",
+		"-avoid_negative_ts make_zero",
 		"frag_keyframe+empty_moov+default_base_moof",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("preview stream args missing %q:\n%s", want, joined)
 		}
+	}
+	if gotMime := PreviewStreamMIMEType(probeAudio); gotMime != `video/mp4; codecs="avc1.42e029, mp4a.40.2"` {
+		t.Errorf("PreviewStreamMIMEType(audio) = %q", gotMime)
 	}
 
 	probeNoAudio := MediaProbe{
@@ -1120,6 +1131,9 @@ func TestBuildPreviewStreamArgs(t *testing.T) {
 		Duration:      30.0,
 		DisplayWidth:  720,
 		DisplayHeight: 480,
+	}
+	if gotMime := PreviewStreamMIMEType(probeNoAudio); gotMime != `video/mp4; codecs="avc1.42e029"` {
+		t.Errorf("PreviewStreamMIMEType(no audio) = %q", gotMime)
 	}
 	argsNoAud, err := BuildPreviewStreamArgs(probeNoAudio, 2.0, 0, "bwdif30")
 	if err != nil {

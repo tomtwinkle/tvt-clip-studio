@@ -526,6 +526,14 @@ func BuildRealtimePreviewDeintFilter(deint string) string {
 	}
 }
 
+// PreviewStreamMIMEType returns the MediaSource MIME string matching BuildPreviewStreamArgs output.
+func PreviewStreamMIMEType(p MediaProbe) string {
+	if p.AudioStreamIndex != nil || p.AudioPID > 0 {
+		return `video/mp4; codecs="avc1.42e029, mp4a.40.2"`
+	}
+	return `video/mp4; codecs="avc1.42e029"`
+}
+
 func BuildPreviewStreamArgs(p MediaProbe, startSec, durSec float64, deint string) ([]string, error) {
 	if strings.TrimSpace(p.Path) == "" {
 		return nil, fmt.Errorf("missing media path")
@@ -550,7 +558,8 @@ func BuildPreviewStreamArgs(p MediaProbe, startSec, durSec float64, deint string
 
 	args := []string{
 		"-y", "-hide_banner", "-loglevel", "error",
-		"-analyzeduration", "4000000", "-probesize", "6000000",
+		"-fflags", "+genpts+discardcorrupt",
+		"-analyzeduration", "8000000", "-probesize", "10000000",
 		"-ss", fmt.Sprintf("%.3f", preSS),
 		"-i", p.Path,
 		"-ss", fmt.Sprintf("%.3f", relSS),
@@ -562,14 +571,14 @@ func BuildPreviewStreamArgs(p MediaProbe, startSec, durSec float64, deint string
 	args = append(args, "-map", vSpec)
 	if p.AudioStreamIndex != nil || p.AudioPID > 0 {
 		aSpec := ffmpegStreamSpec(p, "audio")
-		args = append(args, "-map", aSpec, "-c:a", "aac", "-ac", "2", "-b:a", "128k")
+		args = append(args, "-map", aSpec, "-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "128k")
 	} else {
 		args = append(args, "-an")
 	}
 	args = append(args,
 		"-vf", vf,
-		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24",
-		"-g", "30", "-bf", "0", "-sn",
+		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-level:v", "4.1", "-crf", "24",
+		"-g", "60", "-bf", "0", "-sn", "-avoid_negative_ts", "make_zero",
 		"-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
 		"-frag_duration", "200000",
 		"pipe:1",

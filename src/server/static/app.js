@@ -52,6 +52,17 @@
     videoStreamStart: 0,
     videoStreamEnd: 0,
     videoStreamToken: 0,
+    videoStreamAbort: null,
+    videoStreamObjectUrl: "",
+    videoStreamMediaSource: null,
+    videoStreamComplete: false,
+    videoStreamUsingMSE: false,
+    cachedBounds: null,
+    lastBoundsKey: "",
+    lastSubRenderKey: "",
+    lastHudTimeText: "",
+    lastPlayheadRatio: -1,
+    nicoDomPool: new Map(),
     audioPollTimer: null,
     selectedSceneTags: new Set(),
     scrollCandidates: [],
@@ -445,19 +456,23 @@
     return state.displayedTime !== null ? state.displayedTime : state.t;
   }
 
-  function syncPreviewNicoBounds() {
+  function syncPreviewNicoBounds(force) {
     const ov = el("previewNicoOverlay");
     const vid = el("previewVideo");
     const canvas = el("previewCanvas");
     if (!canvas || canvas.clientWidth <= 0 || canvas.clientHeight <= 0) {
-      for (const node of [ov, vid]) {
-        if (!node) continue;
-        node.style.left = "";
-        node.style.top = "";
-        node.style.width = "";
-        node.style.height = "";
-        node.style.right = "";
-        node.style.bottom = "";
+      if (state.lastBoundsKey !== "empty" || force) {
+        state.lastBoundsKey = "empty";
+        state.cachedBounds = null;
+        for (const node of [ov, vid]) {
+          if (!node) continue;
+          node.style.left = "";
+          node.style.top = "";
+          node.style.width = "";
+          node.style.height = "";
+          node.style.right = "";
+          node.style.bottom = "";
+        }
       }
       return null;
     }
@@ -480,16 +495,22 @@
         }
       }
     }
-    for (const node of [ov, vid]) {
-      if (!node) continue;
-      node.style.left = `${left.toFixed(1)}px`;
-      node.style.top = `${top.toFixed(1)}px`;
-      node.style.width = `${width.toFixed(1)}px`;
-      node.style.height = `${height.toFixed(1)}px`;
-      node.style.right = "auto";
-      node.style.bottom = "auto";
+    const key = `${left.toFixed(1)}|${top.toFixed(1)}|${width.toFixed(1)}|${height.toFixed(1)}`;
+    if (force || key !== state.lastBoundsKey) {
+      state.lastBoundsKey = key;
+      for (const node of [ov, vid]) {
+        if (!node) continue;
+        node.style.left = `${left.toFixed(1)}px`;
+        node.style.top = `${top.toFixed(1)}px`;
+        node.style.width = `${width.toFixed(1)}px`;
+        node.style.height = `${height.toFixed(1)}px`;
+        node.style.right = "auto";
+        node.style.bottom = "auto";
+      }
+      clearNicoDomPool();
     }
-    return { width, height };
+    state.cachedBounds = { width, height };
+    return state.cachedBounds;
   }
 
   function updatePlayheadAndHud() {
@@ -503,11 +524,20 @@
       drawWaveform();
     }
     const ratio = Math.max(0, Math.min(1, (state.t - vStart) / Math.max(0.01, vSpan)));
-    el("timelinePlayhead").style.left = `${ratio * 100}%`;
+    if (Math.abs(ratio - state.lastPlayheadRatio) >= 0.0001) {
+      state.lastPlayheadRatio = ratio;
+      el("timelinePlayhead").style.left = `${(ratio * 100).toFixed(4)}%`;
+    }
     const showT = state.displayedTime !== null ? state.displayedTime : state.t;
-    el("hudTime").textContent = `${fmtTime(showT)} / ${fmtTime(dur)}`;
+    const hudTxt = `${fmtTime(showT)} / ${fmtTime(dur)}`;
+    if (hudTxt !== state.lastHudTimeText) {
+      state.lastHudTimeText = hudTxt;
+      el("hudTime").textContent = hudTxt;
+    }
     updatePreviewSubtitleOverlay(showT);
-    syncAutoDialogue(showT);
+    if (!state.videoStreamActive) {
+      syncAutoDialogue(showT);
+    }
     updatePreviewNicoOverlay(getPreviewNicoTime());
   }
 
@@ -628,6 +658,18 @@
     }
     updateRangeUI();
     if (!opts.pausePlayback && state.videoStreamActive) {
+      const video = el("previewVideo");
+      if (state.videoStreamReady && state.videoStreamUsingMSE && video && video.buffered && video.buffered.length > 0) {
+        const relT = state.t - state.videoStreamStart;
+        const bStart = video.buffered.start(0);
+        const bEnd = video.buffered.end(video.buffered.length - 1);
+        if (relT >= bStart && relT <= bEnd - 0.1) {
+          try {
+            video.currentTime = Math.max(bStart, relT);
+            return;
+          } catch (_) {}
+        }
+      }
       if (state.playing) {
         startStreamPlay(state.t);
         return;
@@ -833,6 +875,25 @@
     return (durSec > 0 ? `${base}&dur=${durSec.toFixed(4)}` : base) + `&_=${token}`;
   }
 
+  function setPlayerModeBadge(active, label) {
+    const badge = el("hudPlayerMode");
+    if (!badge) return;
+    if (!active) {
+      badge.style.display = "none";
+      return;
+    }
+    badge.textContent = label || "60fps 再生";
+    badge.style.display = "block";
+  }
+
+  function clearNicoDomPool() {
+    if (state.nicoDomPool && state.nicoDomPool.size > 0) {
+      state.nicoDomPool.clear();
+    }
+    const ov = el("previewNicoOverlay");
+    if (ov) ov.innerHTML = "";
+  }
+
   function detachPreviewVideo(snapshotToCanvas) {
     const video = el("previewVideo");
     if (snapshotToCanvas && state.videoStreamReady && video && video.readyState >= 2) {
@@ -848,8 +909,23 @@
     state.videoStreamToken++;
     state.videoStreamActive = false;
     state.videoStreamReady = false;
+    state.videoStreamComplete = false;
+    state.videoStreamUsingMSE = false;
     state.videoStreamStart = 0;
     state.videoStreamEnd = 0;
+    if (state.videoStreamAbort) {
+      try { state.videoStreamAbort.abort(); } catch (_) {}
+      state.videoStreamAbort = null;
+    }
+    if (state.videoStreamMediaSource) {
+      try {
+        if (state.videoStreamMediaSource.readyState === "open") {
+          state.videoStreamMediaSource.endOfStream();
+        }
+      } catch (_) {}
+      state.videoStreamMediaSource = null;
+    }
+    setPlayerModeBadge(false);
     if (video) {
       video.onplaying = null;
       video.onloadeddata = null;
@@ -860,6 +936,175 @@
       try { video.load(); } catch (_) {}
       video.style.display = "none";
     }
+    if (state.videoStreamObjectUrl) {
+      try { URL.revokeObjectURL(state.videoStreamObjectUrl); } catch (_) {}
+      state.videoStreamObjectUrl = "";
+    }
+  }
+
+  function attachMSEPreviewStream(video, url, token, opts) {
+    const { isStillActive, onFirstFrame, onFallback, onStreamDone } = opts;
+    if (state.videoStreamAbort) {
+      try { state.videoStreamAbort.abort(); } catch (_) {}
+    }
+    if (state.videoStreamObjectUrl) {
+      try { URL.revokeObjectURL(state.videoStreamObjectUrl); } catch (_) {}
+      state.videoStreamObjectUrl = "";
+    }
+    state.videoStreamComplete = false;
+    state.videoStreamUsingMSE = false;
+
+    const fallbackDirectUrl = () => {
+      if (state.videoStreamToken !== token || !isStillActive()) return;
+      state.videoStreamUsingMSE = false;
+      video.src = url;
+      const p = video.play();
+      if (p && p.catch) {
+        p.catch((err) => {
+          if (err && err.name === "AbortError") return;
+          onFallback();
+        });
+      }
+    };
+
+    if (typeof video.requestVideoFrameCallback === "function") {
+      video.requestVideoFrameCallback(() => {
+        if (state.videoStreamToken === token && isStillActive()) {
+          onFirstFrame();
+        }
+      });
+    }
+    video.onloadeddata = onFirstFrame;
+    video.onplaying = onFirstFrame;
+
+    if (typeof MediaSource === "undefined") {
+      fallbackDirectUrl();
+      return;
+    }
+
+    const abortCtrl = new AbortController();
+    state.videoStreamAbort = abortCtrl;
+
+    fetch(url, { signal: abortCtrl.signal })
+      .then((res) => {
+        if (state.videoStreamToken !== token || !isStillActive()) return;
+        if (!res.ok || !res.body) {
+          throw new Error(`stream http ${res.status}`);
+        }
+        const defaultMime = state.hasAudio
+          ? 'video/mp4; codecs="avc1.42e029, mp4a.40.2"'
+          : 'video/mp4; codecs="avc1.42e029"';
+        const mime = res.headers.get("X-Preview-Mime") || defaultMime;
+        if (!MediaSource.isTypeSupported(mime)) {
+          try { abortCtrl.abort(); } catch (_) {}
+          fallbackDirectUrl();
+          return;
+        }
+
+        const ms = new MediaSource();
+        const objUrl = URL.createObjectURL(ms);
+        state.videoStreamMediaSource = ms;
+        state.videoStreamObjectUrl = objUrl;
+        state.videoStreamUsingMSE = true;
+        const reader = res.body.getReader();
+
+        ms.addEventListener("sourceopen", () => {
+          if (state.videoStreamToken !== token || !isStillActive()) return;
+          let sb;
+          try {
+            sb = ms.addSourceBuffer(mime);
+          } catch (_) {
+            try { abortCtrl.abort(); } catch (_) {}
+            fallbackDirectUrl();
+            return;
+          }
+
+          const queue = [];
+          let readingDone = false;
+          let endedCalled = false;
+
+          const finishIfDone = () => {
+            if (readingDone && queue.length === 0 && !sb.updating && !endedCalled && state.videoStreamToken === token) {
+              endedCalled = true;
+              state.videoStreamComplete = true;
+              try {
+                if (ms.readyState === "open") ms.endOfStream();
+              } catch (_) {}
+              if (onStreamDone) onStreamDone();
+            }
+          };
+
+          const pumpQueue = () => {
+            if (state.videoStreamToken !== token || !isStillActive() || sb.updating) return;
+            try {
+              const cur = Number(video.currentTime || 0);
+              if (cur > 30 && sb.buffered && sb.buffered.length > 0 && sb.buffered.start(0) < cur - 20) {
+                sb.remove(0, cur - 15);
+                return;
+              }
+            } catch (_) {}
+            if (queue.length > 0) {
+              const chunk = queue.shift();
+              try {
+                sb.appendBuffer(chunk);
+              } catch (_) {
+                queue.unshift(chunk);
+              }
+              return;
+            }
+            finishIfDone();
+          };
+
+          sb.addEventListener("updateend", pumpQueue);
+
+          const pumpReader = () => {
+            if (state.videoStreamToken !== token || !isStillActive()) return;
+            reader.read().then(({ value, done }) => {
+              if (state.videoStreamToken !== token || !isStillActive()) return;
+              if (done) {
+                readingDone = true;
+                pumpQueue();
+                return;
+              }
+              if (value && value.byteLength > 0) {
+                queue.push(value);
+                pumpQueue();
+              }
+              if (queue.length > 16) {
+                const waitDrain = () => {
+                  if (state.videoStreamToken !== token || !isStillActive()) return;
+                  if (queue.length <= 8) pumpReader();
+                  else setTimeout(waitDrain, 15);
+                };
+                setTimeout(waitDrain, 15);
+              } else {
+                pumpReader();
+              }
+            }).catch((err) => {
+              if (err && err.name === "AbortError") return;
+              if (state.videoStreamToken === token && isStillActive() && !state.videoStreamReady) {
+                onFallback();
+              }
+            });
+          };
+          pumpReader();
+        }, { once: true });
+
+        video.src = objUrl;
+        const p = video.play();
+        if (p && p.catch) {
+          p.catch((err) => {
+            if (err && err.name === "AbortError") return;
+            onFallback();
+          });
+        }
+      })
+      .catch((err) => {
+        if (err && err.name === "AbortError") return;
+        if (state.videoStreamToken === token && isStillActive()) {
+          fallbackDirectUrl();
+        }
+      });
   }
 
   function stopPlayback(opts = {}) {
@@ -918,6 +1163,8 @@
     state.zoomAnchorT = state.t;
     state.aiAnalyzedKey = "";
     state.nicoComments = [];
+    clearNicoDomPool();
+    state.lastSubRenderKey = "";
     if (state.nicoTailTimer) {
       clearTimeout(state.nicoTailTimer);
       state.nicoTailTimer = null;
@@ -1770,12 +2017,14 @@
     video.muted = !!state.audioMuted;
     video.volume = state.audioVolume;
     video.style.display = "block";
-    syncPreviewNicoBounds();
+    syncPreviewNicoBounds(true);
+    setPlayerModeBadge(true, "60fps 再生 (準備中...)");
 
     const markReady = () => {
       if (state.videoStreamToken !== token || !state.playing) return;
       if (!state.videoStreamReady) {
         state.videoStreamReady = true;
+        setPlayerModeBadge(true, "60fps 再生");
         drawCanvas();
       }
     };
@@ -1785,26 +2034,38 @@
       drawCanvas();
       startAudioOrTimerPlayFallback();
     };
-    video.onloadeddata = markReady;
-    video.onplaying = markReady;
     video.onerror = triggerFallback;
     video.onended = () => {
       if (state.videoStreamToken !== token || !state.playing) return;
+      if (state.videoStreamStart <= 0.05 && state.videoStreamComplete && video.buffered && video.buffered.length > 0) {
+        try {
+          video.currentTime = 0;
+          video.play();
+          return;
+        } catch (_) {}
+      }
       startStreamPlay(0);
     };
-    video.src = buildPreviewStreamUrl(sT, 0, token);
-    const playPromise = video.play();
-    if (playPromise && playPromise.catch) {
-      playPromise.catch((err) => {
-        if (err && err.name === "AbortError") return;
-        triggerFallback();
-      });
-    }
+    attachMSEPreviewStream(video, buildPreviewStreamUrl(sT, 0, token), token, {
+      isStillActive: () => state.playing,
+      onFirstFrame: markReady,
+      onFallback: triggerFallback,
+    });
     const pump = () => {
       if (state.videoStreamToken !== token || !state.playing || !state.videoStreamActive || !state.probe) return;
       if (state.videoStreamReady) {
         const cur = clampTime(state.videoStreamStart + Number(video.currentTime || 0));
         if (cur >= dur - 0.03) {
+          if (state.videoStreamStart <= 0.05 && state.videoStreamComplete && video.buffered && video.buffered.length > 0) {
+            try {
+              video.currentTime = 0;
+              state.t = 0;
+              state.displayedTime = 0;
+              updatePlayheadAndHud();
+              state.playRaf = requestAnimationFrame(pump);
+              return;
+            } catch (_) {}
+          }
           startStreamPlay(0);
           return;
         }
@@ -1903,12 +2164,14 @@
     video.muted = !!state.audioMuted;
     video.volume = state.audioVolume;
     video.style.display = "block";
-    syncPreviewNicoBounds();
+    syncPreviewNicoBounds(true);
+    setPlayerModeBadge(true, "区間ループ再生 (準備中...)");
 
     const markReady = () => {
       if (state.videoStreamToken !== token || !state.playingSegments) return;
       if (!state.videoStreamReady) {
         state.videoStreamReady = true;
+        setPlayerModeBadge(true, state.segments.length > 1 ? `区間 ${idx + 1}/${state.segments.length} 再生` : "区間ループ再生");
         drawCanvas();
       }
     };
@@ -1918,29 +2181,36 @@
       drawCanvas();
       startAudioOrTimerSegmentsFallback();
     };
-    video.onloadeddata = markReady;
-    video.onplaying = markReady;
-    video.onerror = triggerFallback;
-    video.onended = () => {
+    const loopOrAdvance = () => {
       if (state.videoStreamToken !== token || !state.playingSegments || !state.segments.length) return;
+      if (state.segments.length === 1 && state.videoStreamStart <= seg.start + 0.02 && state.videoStreamComplete && video.buffered && video.buffered.length > 0) {
+        try {
+          video.currentTime = 0;
+          video.play();
+          state.t = seg.start;
+          state.displayedTime = seg.start;
+          updatePlayheadAndHud();
+          return;
+        } catch (_) {}
+      }
       const nextIdx = (idx + 1) % state.segments.length;
       startSegmentStream(nextIdx, state.segments[nextIdx].start);
     };
-    video.src = buildPreviewStreamUrl(sT, segDur, token);
-    const playPromise = video.play();
-    if (playPromise && playPromise.catch) {
-      playPromise.catch((err) => {
-        if (err && err.name === "AbortError") return;
-        triggerFallback();
-      });
-    }
+    video.onerror = triggerFallback;
+    video.onended = loopOrAdvance;
+    attachMSEPreviewStream(video, buildPreviewStreamUrl(sT, segDur, token), token, {
+      isStillActive: () => state.playingSegments,
+      onFirstFrame: markReady,
+      onFallback: triggerFallback,
+    });
     const pumpSeg = () => {
       if (state.videoStreamToken !== token || !state.playingSegments || !state.videoStreamActive || !state.segments.length) return;
       if (state.videoStreamReady) {
         const cur = clampTime(state.videoStreamStart + Number(video.currentTime || 0));
         if (cur >= seg.end - 0.02) {
-          const nextIdx = (idx + 1) % state.segments.length;
-          startSegmentStream(nextIdx, state.segments[nextIdx].start);
+          loopOrAdvance();
+          if (state.videoStreamToken !== token) return;
+          state.playRaf = requestAnimationFrame(pumpSeg);
           return;
         }
         state.t = cur;
@@ -2662,8 +2932,12 @@
     updatePreviewNicoOverlay(getPreviewNicoTime());
   });
   ["cfgSubtitleFontName", "cfgSubtitleFontSize", "cfgSubtitleFontColor", "cfgSubtitleBgOpacity"].forEach((id) => {
-    el(id)?.addEventListener("input", () => updatePreviewSubtitleOverlay());
-    el(id)?.addEventListener("change", () => updatePreviewSubtitleOverlay());
+    const refreshSub = () => {
+      state.lastSubRenderKey = "";
+      updatePreviewSubtitleOverlay();
+    };
+    el(id)?.addEventListener("input", refreshSub);
+    el(id)?.addEventListener("change", refreshSub);
   });
   ["stillFormat", "stitchSampleFps", "stitchAutoCrop", "gifEncoder", "gifFps", "gifWidth", "gifSpeed", "gifBoomerang", "gifMaxSizeMB", "gifCompressLevel", "gifXCompat", "clipPreset"].forEach((id) => {
     el(id)?.addEventListener("change", () => {
@@ -2781,10 +3055,12 @@
   function updatePreviewSubtitleOverlay(tSec) {
     const ov = el("previewSubOverlay");
     if (!ov) return;
-    applySubtitleOverlayStyle();
     const enabled = !!state.previewSub;
     if (!enabled || !state.loaded) {
-      ov.style.display = "none";
+      if (state.lastSubRenderKey !== "off") {
+        state.lastSubRenderKey = "off";
+        ov.style.display = "none";
+      }
       return;
     }
     const cues = Array.isArray(state.subtitleCues) ? state.subtitleCues : [];
@@ -2804,20 +3080,31 @@
       const key = `${txt}|${px.toFixed(1)}|${py.toFixed(1)}`;
       if (txt && !seenKey.has(key)) {
         seenKey.add(key);
-        items.push({ text: txt, color: c.color || defaultColor, posX: px, posY: py, fontScale: fs > 0 ? fs : 1.0, align: an });
+        items.push({ text: txt, color: c.color || defaultColor, posX: px, posY: py, fontScale: fs > 0 ? fs : 1.0, align: an, key });
       }
     }
     if (items.length === 0) {
-      ov.style.display = "none";
+      if (state.lastSubRenderKey !== "empty") {
+        state.lastSubRenderKey = "empty";
+        ov.style.display = "none";
+      }
       return;
     }
 
     const fontName = el("cfgSubtitleFontName")?.value || state.settings?.subtitleFontName || "Yu Gothic UI";
     const fontSize = Number(el("cfgSubtitleFontSize")?.value ?? state.settings?.subtitleFontSize ?? 64);
     const bgPct = el("cfgSubtitleBgOpacity") ? Number(el("cfgSubtitleBgOpacity").value) : Math.round((state.settings?.subtitleBgOpacity ?? 0.68) * 100);
+    const hasNativePos = items.some((it) => it.posX > 0 && it.posY > 0);
+    const stageH = (state.cachedBounds && state.cachedBounds.height) || (ov.parentElement ? ov.parentElement.clientHeight : 540);
+    const renderKey = `${fontName}|${fontSize}|${bgPct}|${Math.round(stageH)}|${hasNativePos ? 1 : 0}|` + items.map((it) => `${it.key}:${it.color}:${it.fontScale}:${it.align}`).join(";");
+    if (renderKey === state.lastSubRenderKey) {
+      return;
+    }
+    state.lastSubRenderKey = renderKey;
+    applySubtitleOverlayStyle();
+
     const bgAlpha = Math.max(0, Math.min(1, bgPct / 100));
     const bgCss = bgAlpha <= 0.01 ? "transparent" : `rgba(0, 0, 0, ${bgAlpha.toFixed(2)})`;
-    const hasNativePos = items.some((it) => it.posX > 0 && it.posY > 0);
 
     ov.innerHTML = "";
     if (hasNativePos) {
@@ -2875,82 +3162,111 @@
     const enabled = !!state.previewNico;
     const list = Array.isArray(state.nicoComments) ? state.nicoComments : [];
     if (!enabled || !state.loaded || list.length === 0) {
-      ov.style.display = "none";
-      ov.innerHTML = "";
+      if (ov.style.display !== "none" || state.nicoDomPool.size > 0) {
+        ov.style.display = "none";
+        clearNicoDomPool();
+      }
       return;
     }
-    const bounds = syncPreviewNicoBounds();
+    const bounds = state.cachedBounds || syncPreviewNicoBounds();
     const canvas = el("previewCanvas");
+    const boxW = Math.max(320, (bounds && bounds.width) || (canvas && canvas.clientWidth) || 960);
     const boxH = Math.max(180, (bounds && bounds.height) || (canvas && canvas.clientHeight) || 540);
     const basePx = Math.max(12, boxH / 16.5);
     const t = typeof tSec === "number" ? tSec : getPreviewNicoTime();
     const scrollDur = 4.2;
     const fixedDur = 3.0;
     const lanes = 11;
+
+    // Binary search for the first comment that could be visible at time t
+    const minT = t - scrollDur - 1.0;
+    let lo = 0, hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (Number(list[mid]?.timeSec || 0) < minT) lo = mid + 1;
+      else hi = mid;
+    }
+
     const nakaFree = new Array(lanes).fill(-999);
     const ueFree = new Array(lanes).fill(-999);
     const shitaFree = new Array(lanes).fill(-999);
+    const activeKeys = new Set();
     const frag = document.createDocumentFragment();
     let count = 0;
 
-    for (const c of list) {
+    for (let idx = lo; idx < list.length; idx++) {
+      const c = list[idx];
       const ct = Number(c.timeSec || 0);
-      if (ct < t - scrollDur - 1.0) continue;
       if (ct > t + 0.01) break;
       const pos = c.pos || "naka";
       const dur = (pos === "ue" || pos === "shita") ? fixedDur : scrollDur;
-      if (t > ct + dur) continue;
 
-      const elLine = document.createElement("div");
-      elLine.className = "nico-line";
-      elLine.textContent = String(c.text || "");
-      elLine.style.color = c.color || "#FFFFFF";
-      const szScale = c.size === "big" ? 1.28 : (c.size === "small" ? 0.76 : 1.0);
-      elLine.style.fontSize = `${Math.max(11, Math.round(basePx * szScale))}px`;
-
+      let lane = 0;
       if (pos === "ue") {
-        let lane = 0;
         for (let i = 0; i < lanes; i++) {
           if (ueFree[i] <= ct) { lane = i; break; }
           if (ueFree[i] < ueFree[lane]) lane = i;
         }
         ueFree[lane] = ct + dur;
-        elLine.style.left = "50%";
-        elLine.style.transform = "translateX(-50%)";
-        elLine.style.top = `${(2 + lane * 8.2).toFixed(1)}%`;
       } else if (pos === "shita") {
-        let lane = 0;
         for (let i = 0; i < lanes; i++) {
           if (shitaFree[i] <= ct) { lane = i; break; }
           if (shitaFree[i] < shitaFree[lane]) lane = i;
         }
         shitaFree[lane] = ct + dur;
-        elLine.style.left = "50%";
-        elLine.style.transform = "translateX(-50%)";
-        elLine.style.bottom = `${(4 + lane * 8.2).toFixed(1)}%`;
       } else {
-        let lane = 0;
         for (let i = 0; i < lanes; i++) {
           if (nakaFree[i] <= ct) { lane = i; break; }
           if (nakaFree[i] < nakaFree[lane]) lane = i;
         }
         nakaFree[lane] = ct + scrollDur * 0.42;
-        const frac = Math.max(0, Math.min(1, (t - ct) / dur));
-        elLine.style.left = `${(100 - frac * 100).toFixed(2)}%`;
-        elLine.style.transform = `translateX(-${(frac * 100).toFixed(2)}%)`;
-        elLine.style.top = `${(2 + lane * 8.2).toFixed(1)}%`;
       }
-      frag.appendChild(elLine);
+
+      if (t > ct + dur) continue;
+      activeKeys.add(idx);
+      let elLine = state.nicoDomPool.get(idx);
+      if (!elLine) {
+        elLine = document.createElement("div");
+        elLine.className = "nico-line";
+        elLine.textContent = String(c.text || "");
+        elLine.style.color = c.color || "#FFFFFF";
+        const szScale = c.size === "big" ? 1.28 : (c.size === "small" ? 0.76 : 1.0);
+        elLine.style.fontSize = `${Math.max(11, Math.round(basePx * szScale))}px`;
+        if (pos === "ue") {
+          elLine.style.left = "50%";
+          elLine.style.transform = "translateX(-50%)";
+          elLine.style.top = `${(2 + lane * 8.2).toFixed(1)}%`;
+        } else if (pos === "shita") {
+          elLine.style.left = "50%";
+          elLine.style.transform = "translateX(-50%)";
+          elLine.style.bottom = `${(4 + lane * 8.2).toFixed(1)}%`;
+        } else {
+          elLine.style.left = "100%";
+          elLine.style.top = `${(2 + lane * 8.2).toFixed(1)}%`;
+        }
+        state.nicoDomPool.set(idx, elLine);
+        frag.appendChild(elLine);
+      }
+      if (pos !== "ue" && pos !== "shita") {
+        const frac = Math.max(0, Math.min(1, (t - ct) / dur));
+        elLine.style.transform = `translate3d(${(-(frac * boxW)).toFixed(1)}px, 0, 0) translateX(-${(frac * 100).toFixed(2)}%)`;
+      }
       count++;
       if (count >= 60) break;
     }
-    ov.innerHTML = "";
+
+    for (const [k, node] of state.nicoDomPool) {
+      if (!activeKeys.has(k)) {
+        node.remove();
+        state.nicoDomPool.delete(k);
+      }
+    }
     if (count === 0) {
-      ov.style.display = "none";
+      if (ov.style.display !== "none") ov.style.display = "none";
       return;
     }
-    ov.appendChild(frag);
-    ov.style.display = "block";
+    if (frag.childNodes.length > 0) ov.appendChild(frag);
+    if (ov.style.display !== "block") ov.style.display = "block";
   }
 
   async function refreshSubtitleCues() {
@@ -2987,6 +3303,7 @@
         const list = Array.isArray(d.comments) ? d.comments.slice() : [];
         list.sort((a, b) => Number(a?.timeSec || 0) - Number(b?.timeSec || 0));
         state.nicoComments = list;
+        clearNicoDomPool();
         if (el("nicoStatusText")) {
           el("nicoStatusText").textContent = d.count > 0 ? `(${d.count}件保存済)` : (d.hint ? `(${d.hint})` : "");
         }
@@ -3014,6 +3331,7 @@
       const list = Array.isArray(d.comments) ? d.comments.slice() : [];
       list.sort((a, b) => Number(a?.timeSec || 0) - Number(b?.timeSec || 0));
       state.nicoComments = list;
+      clearNicoDomPool();
       if (el("nicoStatusText")) el("nicoStatusText").textContent = `(${d.count}件保存済)`;
       state.previewNico = true;
       syncPreviewOverlayToggles();
@@ -3972,6 +4290,14 @@
       if (evt.altKey) nudgeActiveSegment("move", mult);
       else seekTo(state.t + mult / effFps(), { pausePlayback: true });
     }
+    else if (evt.key === "PageUp") {
+      evt.preventDefault();
+      seekTo(state.t + (evt.shiftKey ? 10.0 : 1.0), { pausePlayback: true });
+    }
+    else if (evt.key === "PageDown") {
+      evt.preventDefault();
+      seekTo(state.t - (evt.shiftKey ? 10.0 : 1.0), { pausePlayback: true });
+    }
     else if (k === "a") { evt.preventDefault(); nudgeActiveSegment("start", -mult); }
     else if (k === "d") { evt.preventDefault(); nudgeActiveSegment("start", mult); }
     else if (k === "j") { evt.preventDefault(); nudgeActiveSegment("end", -mult); }
@@ -4136,7 +4462,8 @@
   window.addEventListener("beforeunload", () => stopPlayback({ skipFrameRefresh: true, keepCurrentTime: true }));
   window.addEventListener("resize", () => {
     if (state.loaded) {
-      syncPreviewNicoBounds();
+      syncPreviewNicoBounds(true);
+      state.lastSubRenderKey = "";
       if (state.previewNico) updatePreviewNicoOverlay(getPreviewNicoTime());
     }
   });
