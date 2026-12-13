@@ -596,6 +596,9 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 		if _, has := body["suppressLogos"]; has {
 			s.cfg.SuppressLogos = jsonBool(body, "suppressLogos", s.cfg.SuppressLogos)
 		}
+		if _, has := body["upscale4K"]; has {
+			s.cfg.Upscale4K = jsonBool(body, "upscale4K", s.cfg.Upscale4K)
+		}
 		if _, has := body["enableWebCharacterSearch"]; has {
 			s.cfg.EnableWebCharacterSearch = jsonBool(body, "enableWebCharacterSearch", s.cfg.EnableWebCharacterSearch)
 		}

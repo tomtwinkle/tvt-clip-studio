@@ -49,6 +49,7 @@ type StudioConfig struct {
 	LocalAIIdleSec             int     `json:"localAIIdleSec"`
 	CatalogDBPath              string  `json:"catalogDbPath"`
 	SuppressLogos              bool    `json:"suppressLogos"`
+	Upscale4K                  bool    `json:"upscale4K"`
 	EnableWebCharacterSearch   bool    `json:"enableWebCharacterSearch"`
 	NicoCommentsDir            string  `json:"nicoCommentsDir"`
 	NicoJKLogDir               string  `json:"nicoJKLogDir"`
@@ -140,6 +141,7 @@ func defaultConfig(baseDir string) StudioConfig {
 		LocalAIIdleSec:             180,
 		CatalogDBPath:              filepath.Join(baseDir, "Data", "catalog.duckdb"),
 		SuppressLogos:              true,
+		Upscale4K:                  false,
 		EnableWebCharacterSearch:   true,
 		NicoCommentsDir:            filepath.Join(baseDir, "Data", "NicoComments"),
 		NicoJKLogDir:               "",
@@ -322,6 +324,9 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 	if v, ok := kv["SuppressLogos"]; ok {
 		cfg.SuppressLogos = parseIniBool(v, true)
 	}
+	if v, ok := kv["Upscale4K"]; ok {
+		cfg.Upscale4K = parseIniBool(v, false)
+	}
 	if v, ok := kv["EnableWebCharacterSearch"]; ok {
 		cfg.EnableWebCharacterSearch = parseIniBool(v, true)
 	}
@@ -422,7 +427,7 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"CustomSubdirTemplate", "CustomFilenameTemplate",
 		"EmbedSearchMetadata", "IncludeSceneInFilename",
 		"AutoLocalAIMetadata", "LocalAIMode", "LocalAIEndpoint", "LocalAIModel", "LocalAIIdleSec",
-		"SuppressLogos", "EnableWebCharacterSearch", "NicoCommentsDir", "NicoJKLogDir", "AutoFetchNicoComments", "SubtitlesDir",
+		"SuppressLogos", "Upscale4K", "EnableWebCharacterSearch", "NicoCommentsDir", "NicoJKLogDir", "AutoFetchNicoComments", "SubtitlesDir",
 		"SubtitleFontName", "SubtitleFontSize", "SubtitleFontColor", "SubtitleBgOpacity", "InstantCaptureMode",
 		"CatalogDBPath",
 	}
@@ -458,6 +463,7 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"LocalAIModel":                  cfg.LocalAIModel,
 		"LocalAIIdleSec":                strconv.Itoa(max(30, min(1800, cfg.LocalAIIdleSec))),
 		"SuppressLogos":                 bool01(cfg.SuppressLogos),
+		"Upscale4K":                     bool01(cfg.Upscale4K),
 		"EnableWebCharacterSearch":      bool01(cfg.EnableWebCharacterSearch),
 		"NicoCommentsDir":               cfg.NicoCommentsDir,
 		"NicoJKLogDir":                  cfg.NicoJKLogDir,

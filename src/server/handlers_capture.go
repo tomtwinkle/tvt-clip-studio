@@ -93,6 +93,9 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		s.mu.RLock()
 		cfg := s.cfg
 		s.mu.RUnlock()
+		if _, has := body["upscale4K"]; has {
+			cfg.Upscale4K = jsonBool(body, "upscale4K", cfg.Upscale4K)
+		}
 		preset := jsonStr(body, "preset", "")
 		if preset == "" {
 			preset = cfg.CapturePreset
@@ -236,6 +239,9 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		s.mu.RLock()
 		cfg := s.cfg
 		s.mu.RUnlock()
+		if _, has := body["upscale4K"]; has {
+			cfg.Upscale4K = jsonBool(body, "upscale4K", cfg.Upscale4K)
+		}
 		tVal := jsonFloat(body, "t", 0)
 		sceneNoteVal := jsonStr(body, "sceneNote", "")
 		explicitDlg := jsonStr(body, "dialogue", "")

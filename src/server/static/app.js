@@ -77,7 +77,9 @@
     dialogueDismissedKey: "",
     activeView: "studio",
     activeOptSec: "paths",
-    previewSub: false,
+    previewSub: true,
+    previewSubUserToggled: false,
+    subtitleFetchInFlight: false,
     previewNico: true,
     nicoTailTimer: null,
     optionsDirty: false,
@@ -115,7 +117,10 @@
       if (el("deintSelect")) state.deint = el("deintSelect").value;
       if (el("gifQualityVal") && el("gifQuality")) el("gifQualityVal").textContent = el("gifQuality").value;
       if (el("clipCqVal") && el("clipCq")) el("clipCqVal").textContent = el("clipCq").value;
-      if (typeof raw.previewSub === "boolean") state.previewSub = raw.previewSub;
+      if (typeof raw.previewSubUserToggled === "boolean") state.previewSubUserToggled = raw.previewSubUserToggled;
+      if (typeof raw.previewSub === "boolean" && (raw.previewSubUserToggled === true || raw.previewSub === true)) {
+        state.previewSub = raw.previewSub;
+      }
       if (typeof raw.previewNico === "boolean") state.previewNico = raw.previewNico;
     } catch (_) {
     } finally {
@@ -132,6 +137,7 @@
         out[key] = prop === "checked" ? !!node.checked : node.value;
       }
       out.previewSub = !!state.previewSub;
+      out.previewSubUserToggled = !!state.previewSubUserToggled;
       out.previewNico = !!state.previewNico;
       localStorage.setItem(UI_PREFS_KEY, JSON.stringify(out));
     } catch (_) {}
@@ -180,9 +186,10 @@
     if (stillEl) {
       const pKey = el("cfgCapturePreset")?.value || state.settings?.capturePreset || "anime_ai";
       const fKey = el("stillFormat")?.value || "png";
+      const up4kOn = el("cfgUpscale4K") ? el("cfgUpscale4K").checked : !!state.settings?.upscale4K;
       const metaOn = el("cfgEmbedSearchMetadata") ? el("cfgEmbedSearchMetadata").checked : true;
       const aiOn = metaOn && (el("cfgAutoLocalAIMetadata") ? el("cfgAutoLocalAIMetadata").checked : true);
-      stillEl.textContent = `${presetMap[pKey] || pKey} / ${stillFmtMap[fKey] || fKey}${metaOn ? " / メタ埋込ON" : ""}${aiOn ? " / AI自動" : ""}`;
+      stillEl.textContent = `${presetMap[pKey] || pKey} / ${stillFmtMap[fKey] || fKey}${up4kOn ? " / 4K" : ""}${metaOn ? " / メタ埋込ON" : ""}${aiOn ? " / AI自動" : ""}`;
     }
     const gifEl = el("gifSummaryText");
     if (gifEl) {
@@ -446,9 +453,14 @@
     }
     const showT = state.displayedTime !== null ? state.displayedTime : state.t;
     el("hudTime").textContent = `${fmtTime(showT)} / ${fmtTime(dur)}`;
-    updatePreviewSubtitleOverlay(showT);
+    updatePreviewSubtitleOverlay(getPreviewSubTime());
     syncAutoDialogue(showT);
     updatePreviewNicoOverlay(getPreviewNicoTime());
+  }
+
+  function getPreviewSubTime() {
+    if (state.playing || state.playingSegments) return state.t;
+    return state.displayedTime !== null ? state.displayedTime : state.t;
   }
 
   function getPreviewNicoTime() {
@@ -508,8 +520,9 @@
         node.style.bottom = "auto";
       }
       clearNicoDomPool();
+      state.lastSubRenderKey = "";
     }
-    state.cachedBounds = { width, height };
+    state.cachedBounds = { left, top, width, height };
     return state.cachedBounds;
   }
 
@@ -534,7 +547,7 @@
       state.lastHudTimeText = hudTxt;
       el("hudTime").textContent = hudTxt;
     }
-    updatePreviewSubtitleOverlay(showT);
+    updatePreviewSubtitleOverlay(getPreviewSubTime());
     if (!state.videoStreamActive) {
       syncAutoDialogue(showT);
     }
@@ -1389,6 +1402,7 @@
         deint: state.deint,
         format: el("stillFormat").value,
         enhancePreset: el("cfgCapturePreset")?.value || state.settings?.capturePreset || "anime_ai",
+        upscale4K: el("cfgUpscale4K") ? el("cfgUpscale4K").checked : !!state.settings?.upscale4K,
         crop: state.crop,
         burnSubtitles: burnSub,
         suppressLogos,
@@ -2016,8 +2030,12 @@
 
     video.muted = !!state.audioMuted;
     video.volume = state.audioVolume;
+    if (state.previewSub && state.subtitleCues.length === 0 && !state.subtitleFetchInFlight) {
+      refreshSubtitleCues();
+    }
     video.style.display = "block";
     syncPreviewNicoBounds(true);
+    updatePreviewSubtitleOverlay(state.t);
     setPlayerModeBadge(true, "60fps 再生 (準備中...)");
 
     const markReady = () => {
@@ -2163,8 +2181,12 @@
 
     video.muted = !!state.audioMuted;
     video.volume = state.audioVolume;
+    if (state.previewSub && state.subtitleCues.length === 0 && !state.subtitleFetchInFlight) {
+      refreshSubtitleCues();
+    }
     video.style.display = "block";
     syncPreviewNicoBounds(true);
+    updatePreviewSubtitleOverlay(state.t);
     setPlayerModeBadge(true, "区間ループ再生 (準備中...)");
 
     const markReady = () => {
@@ -2649,6 +2671,7 @@
     if (el("cfgEnableWebCharacterSearch")) el("cfgEnableWebCharacterSearch").checked = settings.enableWebCharacterSearch !== false;
     const logoOn = settings.suppressLogos !== false;
     if (el("cfgSuppressLogos")) el("cfgSuppressLogos").checked = logoOn;
+    if (el("cfgUpscale4K")) el("cfgUpscale4K").checked = !!settings.upscale4K;
     if (el("cfgSubtitleFontName")) el("cfgSubtitleFontName").value = settings.subtitleFontName || "Yu Gothic UI";
     if (el("cfgSubtitleFontSize")) el("cfgSubtitleFontSize").value = String(settings.subtitleFontSize ?? 64);
     if (el("cfgSubtitleFontColor")) el("cfgSubtitleFontColor").value = (settings.subtitleFontColor || "#ffffff").toLowerCase();
@@ -2913,10 +2936,11 @@
 
   el("btnPreviewSub")?.addEventListener("click", () => {
     state.previewSub = !state.previewSub;
+    state.previewSubUserToggled = true;
     syncPreviewOverlayToggles();
     saveUiPrefs();
     if (state.previewSub && state.subtitleCues.length === 0) refreshSubtitleCues();
-    updatePreviewSubtitleOverlay(state.displayedTime !== null ? state.displayedTime : state.t);
+    updatePreviewSubtitleOverlay(getPreviewSubTime());
   });
   el("btnPreviewNico")?.addEventListener("click", () => {
     state.previewNico = !state.previewNico;
@@ -2946,7 +2970,7 @@
       refreshPathPreview();
     });
   });
-  ["cfgCapturePreset", "cfgEmbedSearchMetadata", "cfgIncludeSceneInFilename", "cfgAutoLocalAIMetadata", "cfgSuppressLogos"].forEach((id) => {
+  ["cfgCapturePreset", "cfgUpscale4K", "cfgEmbedSearchMetadata", "cfgIncludeSceneInFilename", "cfgAutoLocalAIMetadata", "cfgSuppressLogos"].forEach((id) => {
     el(id)?.addEventListener("change", () => updateOptionSummaries());
   });
   el("cfgInstantCaptureMode")?.addEventListener("change", () => {
@@ -3064,7 +3088,7 @@
       return;
     }
     const cues = Array.isArray(state.subtitleCues) ? state.subtitleCues : [];
-    const t = typeof tSec === "number" ? tSec : (state.displayedTime !== null ? state.displayedTime : state.t);
+    const t = typeof tSec === "number" ? tSec : getPreviewSubTime();
     const active = cues.filter((c) => c.start <= t + 0.05 && t < c.end - 0.02);
     const maxStart = active.reduce((mx, c) => (c.start > mx ? c.start : mx), -1);
     const defaultColor = el("cfgSubtitleFontColor")?.value || state.settings?.subtitleFontColor || "#FFFFFF";
@@ -3094,9 +3118,11 @@
     const fontName = el("cfgSubtitleFontName")?.value || state.settings?.subtitleFontName || "Yu Gothic UI";
     const fontSize = Number(el("cfgSubtitleFontSize")?.value ?? state.settings?.subtitleFontSize ?? 64);
     const bgPct = el("cfgSubtitleBgOpacity") ? Number(el("cfgSubtitleBgOpacity").value) : Math.round((state.settings?.subtitleBgOpacity ?? 0.68) * 100);
+    const bounds = state.cachedBounds || syncPreviewNicoBounds();
     const hasNativePos = items.some((it) => it.posX > 0 && it.posY > 0);
-    const stageH = (state.cachedBounds && state.cachedBounds.height) || (ov.parentElement ? ov.parentElement.clientHeight : 540);
-    const renderKey = `${fontName}|${fontSize}|${bgPct}|${Math.round(stageH)}|${hasNativePos ? 1 : 0}|` + items.map((it) => `${it.key}:${it.color}:${it.fontScale}:${it.align}`).join(";");
+    const stageH = (bounds && bounds.height) || (ov.parentElement ? ov.parentElement.clientHeight : 540);
+    const bKey = bounds ? `${Math.round(bounds.left)},${Math.round(bounds.top)},${Math.round(bounds.width)},${Math.round(stageH)}` : `0,0,0,${Math.round(stageH)}`;
+    const renderKey = `${fontName}|${fontSize}|${bgPct}|${bKey}|${hasNativePos ? 1 : 0}|` + items.map((it) => `${it.key}:${it.color}:${it.fontScale}:${it.align}`).join(";");
     if (renderKey === state.lastSubRenderKey) {
       return;
     }
@@ -3109,15 +3135,25 @@
     ov.innerHTML = "";
     if (hasNativePos) {
       ov.classList.add("pos-layer");
-      ov.style.top = "0";
-      ov.style.left = "0";
-      ov.style.right = "0";
-      ov.style.bottom = "0";
+      if (bounds && bounds.width > 0 && bounds.height > 0) {
+        ov.style.left = `${bounds.left.toFixed(1)}px`;
+        ov.style.top = `${bounds.top.toFixed(1)}px`;
+        ov.style.width = `${bounds.width.toFixed(1)}px`;
+        ov.style.height = `${bounds.height.toFixed(1)}px`;
+        ov.style.right = "auto";
+        ov.style.bottom = "auto";
+      } else {
+        ov.style.top = "0";
+        ov.style.left = "0";
+        ov.style.right = "0";
+        ov.style.bottom = "0";
+        ov.style.width = "100%";
+        ov.style.height = "100%";
+      }
       ov.style.transform = "none";
       ov.style.background = "transparent";
       ov.style.padding = "0";
 
-      const stageH = ov.parentElement ? ov.parentElement.clientHeight : 540;
       const basePx = Math.max(12, Math.round((stageH > 100 ? stageH : 540) * (fontSize / 1080)));
       for (const it of items) {
         const div = document.createElement("div");
@@ -3135,9 +3171,13 @@
       }
     } else {
       ov.classList.remove("pos-layer");
+      ov.style.width = "";
+      ov.style.height = "";
       ov.style.right = "auto";
       ov.style.top = "auto";
-      ov.style.bottom = "34px";
+      const wrapH = ov.parentElement ? ov.parentElement.clientHeight : 0;
+      const bottomPad = bounds && wrapH > 0 ? Math.max(24, Math.round(wrapH - (bounds.top + bounds.height) + Math.max(18, bounds.height * 0.05))) : 34;
+      ov.style.bottom = `${bottomPad}px`;
       ov.style.left = "50%";
       ov.style.transform = "translateX(-50%)";
       ov.style.textAlign = "left";
@@ -3270,22 +3310,29 @@
   }
 
   async function refreshSubtitleCues() {
-    if (!state.path) return;
+    if (!state.path || state.subtitleFetchInFlight) return;
+    const reqPath = state.path;
+    state.subtitleFetchInFlight = true;
     try {
       const res = await fetch("/api/subtitle_cues", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instanceId: INSTANCE_ID, path: state.path }),
+        body: JSON.stringify({ instanceId: INSTANCE_ID, path: reqPath }),
       });
       const d = await res.json();
+      if (state.path !== reqPath) return;
       if (res.ok && d.ok && Array.isArray(d.cues)) {
         state.subtitleCues = d.cues;
         state.dialogueSpans = Array.isArray(d.dialogues) ? d.dialogues : [];
+        state.lastSubRenderKey = "";
         const curT = state.displayedTime !== null ? state.displayedTime : state.t;
-        updatePreviewSubtitleOverlay(curT);
+        updatePreviewSubtitleOverlay(getPreviewSubTime());
         syncAutoDialogue(curT);
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      state.subtitleFetchInFlight = false;
+    }
   }
 
   async function refreshNicoComments() {
@@ -4245,6 +4292,7 @@
         autoLocalAIMetadata: el("cfgAutoLocalAIMetadata") ? el("cfgAutoLocalAIMetadata").checked : true,
         enableWebCharacterSearch: el("cfgEnableWebCharacterSearch") ? el("cfgEnableWebCharacterSearch").checked : true,
         suppressLogos: el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true,
+        upscale4K: el("cfgUpscale4K") ? el("cfgUpscale4K").checked : false,
         subtitleFontName: el("cfgSubtitleFontName")?.value || "Yu Gothic UI",
         subtitleFontSize: Number(el("cfgSubtitleFontSize")?.value || 64),
         subtitleFontColor: el("cfgSubtitleFontColor")?.value || "#ffffff",
@@ -4292,11 +4340,11 @@
     }
     else if (evt.key === "PageUp") {
       evt.preventDefault();
-      seekTo(state.t + (evt.shiftKey ? 10.0 : 1.0), { pausePlayback: true });
+      seekTo(state.t - (evt.shiftKey ? 10.0 : 1.0), { pausePlayback: true });
     }
     else if (evt.key === "PageDown") {
       evt.preventDefault();
-      seekTo(state.t - (evt.shiftKey ? 10.0 : 1.0), { pausePlayback: true });
+      seekTo(state.t + (evt.shiftKey ? 10.0 : 1.0), { pausePlayback: true });
     }
     else if (k === "a") { evt.preventDefault(); nudgeActiveSegment("start", -mult); }
     else if (k === "d") { evt.preventDefault(); nudgeActiveSegment("start", mult); }
@@ -4464,6 +4512,7 @@
     if (state.loaded) {
       syncPreviewNicoBounds(true);
       state.lastSubRenderKey = "";
+      if (state.previewSub) updatePreviewSubtitleOverlay(getPreviewSubTime());
       if (state.previewNico) updatePreviewNicoOverlay(getPreviewNicoTime());
     }
   });

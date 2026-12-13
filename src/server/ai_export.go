@@ -510,7 +510,87 @@ func runVulkanESRGANImage(baseDir, inPNG, preset string, dispW, dispH int) (*ima
 	if err != nil {
 		return nil, false
 	}
-	return resizeNRGBABilinear(toNRGBA(imUp), dispW, dispH), true
+	up := toNRGBA(imUp)
+	if up.Bounds().Dx() == dispW && up.Bounds().Dy() == dispH {
+		return up, true
+	}
+	return resizeNRGBABilinear(up, dispW, dispH), true
+}
+
+func calcUpscale4KDims(w, h int, upscale4K bool) (int, int) {
+	if !upscale4K || w <= 0 || h <= 0 || w >= 3840 || h >= 2160 {
+		return w, h
+	}
+	clampEven := func(v, maxV int) int {
+		e := (v + 1) &^ 1
+		if e < 2 {
+			return 2
+		}
+		if e > maxV {
+			return maxV &^ 1
+		}
+		return e
+	}
+	if int64(w)*2160 >= int64(h)*3840 {
+		outW := 3840
+		outH := clampEven(int(math.Round(float64(h)*3840.0/float64(w))), 2160)
+		return outW, outH
+	}
+	outH := 2160
+	outW := clampEven(int(math.Round(float64(w)*2160.0/float64(h))), 3840)
+	return outW, outH
+}
+
+func scaleLogoRegions(regs []LogoRegion, srcW, srcH, dstW, dstH int) []LogoRegion {
+	if len(regs) == 0 || srcW <= 0 || srcH <= 0 || (srcW == dstW && srcH == dstH) {
+		return append([]LogoRegion(nil), regs...)
+	}
+	sx := float64(dstW) / float64(srcW)
+	sy := float64(dstH) / float64(srcH)
+	out := make([]LogoRegion, len(regs))
+	for i, r := range regs {
+		cp := r
+		cp.X = max(0, min(dstW-2, int(math.Round(float64(r.X)*sx))))
+		cp.Y = max(0, min(dstH-2, int(math.Round(float64(r.Y)*sy))))
+		cp.W = max(2, min(dstW-cp.X, int(math.Round(float64(r.W)*sx))))
+		cp.H = max(2, min(dstH-cp.Y, int(math.Round(float64(r.H)*sy))))
+		out[i] = cp
+	}
+	return out
+}
+
+func scaleImageRects(rects []image.Rectangle, srcW, srcH, dstW, dstH int) []image.Rectangle {
+	if len(rects) == 0 || srcW <= 0 || srcH <= 0 || (srcW == dstW && srcH == dstH) {
+		return append([]image.Rectangle(nil), rects...)
+	}
+	sx := float64(dstW) / float64(srcW)
+	sy := float64(dstH) / float64(srcH)
+	out := make([]image.Rectangle, 0, len(rects))
+	for _, r := range rects {
+		x0 := max(0, min(dstW-2, int(math.Round(float64(r.Min.X)*sx))))
+		y0 := max(0, min(dstH-2, int(math.Round(float64(r.Min.Y)*sy))))
+		x1 := max(x0+2, min(dstW, int(math.Round(float64(r.Max.X)*sx))))
+		y1 := max(y0+2, min(dstH, int(math.Round(float64(r.Max.Y)*sy))))
+		out = append(out, image.Rect(x0, y0, x1, y1))
+	}
+	return out
+}
+
+func scaleCropBox(cb *CropBox, srcW, srcH, dstW, dstH int) *CropBox {
+	if cb == nil {
+		return nil
+	}
+	cp := *cb
+	if srcW <= 0 || srcH <= 0 || (srcW == dstW && srcH == dstH) {
+		return &cp
+	}
+	sx := float64(dstW) / float64(srcW)
+	sy := float64(dstH) / float64(srcH)
+	x := max(0, min(dstW-2, int(math.Round(float64(cp.X)*sx)) &^ 1))
+	y := max(0, min(dstH-2, int(math.Round(float64(cp.Y)*sy)) &^ 1))
+	w := max(2, min(dstW-x, int(math.Round(float64(cp.W)*sx)) &^ 1))
+	h := max(2, min(dstH-y, int(math.Round(float64(cp.H)*sy)) &^ 1))
+	return &CropBox{X: x, Y: y, W: w, H: h}
 }
 
 func runVulkanESRGAN(baseDir, inPNG, outPNG, preset string, dispW, dispH int) bool {
@@ -1031,6 +1111,8 @@ func captureFromTSBytesInternal(
 	}
 	asyncEnhance := deferMeta && useAI && !copyClipboard
 	cropBox := NormalizeCrop(crop, dispW, dispH)
+	targetW, targetH := calcUpscale4KDims(dispW, dispH, cfg.Upscale4K)
+	scaledCrop := scaleCropBox(cropBox, dispW, dispH, targetW, targetH)
 	ext, encArgs := formatStillExtAndArgs(fmtName)
 
 	tmpWorkDir, err := os.MkdirTemp(cfg.TempDir, "tvtcap_")
@@ -1045,7 +1127,7 @@ func captureFromTSBytesInternal(
 	modified := false
 	actualSubT := targetT
 	if burnSubtitles && sSpec != "" {
-		chainCPU := buildStillFilterChain(preset, deintMode, dispW, dispH, false)
+		chainCPU := buildStillFilterChain(preset, deintMode, targetW, targetH, false)
 		var exErr error
 		actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
 		if exErr != nil {
@@ -1064,12 +1146,12 @@ func captureFromTSBytesInternal(
 	} else {
 		syncAI := useAI && !asyncEnhance
 		if syncAI {
-			// Decode at native src resolution for ESRGAN, then resize cleanly to dispW x dispH
+			// Decode at native src resolution for ESRGAN, then resize cleanly to targetW x targetH
 			chainAI := buildStillFilterChain(preset, deintMode, probe.SrcWidth, probe.SrcHeight, true)
 			if err := extractFrameToPNG(probe, targetT, 0.75, chainAI, basePNG); err != nil {
 				return nil, err
 			}
-			if aiImg, ok := runVulkanESRGANImage(baseDir, basePNG, preset, dispW, dispH); ok && aiImg != nil {
+			if aiImg, ok := runVulkanESRGANImage(baseDir, basePNG, preset, targetW, targetH); ok && aiImg != nil {
 				workImg = aiImg
 				modified = true
 			} else {
@@ -1082,7 +1164,7 @@ func captureFromTSBytesInternal(
 			if asyncEnhance {
 				cpuPreset = "pure"
 			}
-			chainCPU := buildStillFilterChain(cpuPreset, deintMode, dispW, dispH, false)
+			chainCPU := buildStillFilterChain(cpuPreset, deintMode, targetW, targetH, false)
 			if wantExtraSub && sSpec != "" {
 				var exErr error
 				actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
@@ -1118,7 +1200,8 @@ func captureFromTSBytesInternal(
 
 	if suppressLogos && workImg != nil {
 		if regs, ok := GetCachedLogoRegions(channel, dispW, dispH); ok && len(regs) > 0 {
-			if cleaned, nRemoved := RemoveLogoRegions(workImg, regs); nRemoved > 0 && cleaned != nil {
+			scaledRegs := scaleLogoRegions(regs, dispW, dispH, targetW, targetH)
+			if cleaned, nRemoved := RemoveLogoRegions(workImg, scaledRegs); nRemoved > 0 && cleaned != nil {
 				workImg = cleaned
 				modified = true
 			}
@@ -1142,21 +1225,21 @@ func captureFromTSBytesInternal(
 
 	aribASS := ""
 	if burnSubtitles && sSpec != "" {
-		aribASS = BuildShiftedARIBASS(probe, cfg, actualSubT, actualSubT, dispW, dispH)
+		aribASS = BuildShiftedARIBASS(probe, cfg, actualSubT, actualSubT, targetW, targetH)
 	}
 	nicoASS := ""
 	if hasNico {
-		nicoASS = GenerateNicoASS(nicoComments, dispW, dispH, actualSubT, actualSubT+1.0, 0.85)
+		nicoASS = GenerateNicoASS(nicoComments, targetW, targetH, actualSubT, actualSubT+1.0, 0.85)
 	}
-	workImg, rawPNG, modified = burnActiveASSOrDrawtextOnStill(tmpWorkDir, workImg, rawPNG, modified, aribASS, nicoASS, burnSubtitles, dispH, cfg)
+	workImg, rawPNG, modified = burnActiveASSOrDrawtextOnStill(tmpWorkDir, workImg, rawPNG, modified, aribASS, nicoASS, burnSubtitles, targetH, cfg)
 
-	if cropBox != nil && workImg != nil {
-		workImg = cropImageInMemory(workImg, cropBox)
+	if scaledCrop != nil && workImg != nil {
+		workImg = cropImageInMemory(workImg, scaledCrop)
 		modified = true
 	}
 
 	var decImg image.Image
-	outW, outH := dispW, dispH
+	outW, outH := targetW, targetH
 	if workImg != nil {
 		decImg = image.Image(workImg)
 		outW, outH = decImg.Bounds().Dx(), decImg.Bounds().Dy()
@@ -1315,15 +1398,15 @@ func captureFromTSBytesInternal(
 			channel:           channel,
 			event:             event,
 			preset:            preset,
-			dispW:             dispW,
-			dispH:             dispH,
+			dispW:             targetW,
+			dispH:             targetH,
 			actualSubT:        actualSubT,
 			multiMode:         multiMode,
 			sSpec:             sSpec,
 			cfg:               cfg,
 			probe:             probe,
 			encArgs:           encArgs,
-			cropBox:           cropBox,
+			cropBox:           scaledCrop,
 			dtCap:             dtCap,
 			useEmbed:          useEmbed,
 			queuedMeta:        queuedMeta,
@@ -1356,6 +1439,8 @@ func captureFromTSBytesInternal(
 			EncArgs:       append([]string{}, encArgs...),
 			DispW:         dispW,
 			DispH:         dispH,
+			TargetW:       targetW,
+			TargetH:       targetH,
 			SuppressLogos: suppressLogos,
 			CropBox:       cropBox,
 			FilePath:      outPath,
@@ -1591,6 +1676,8 @@ func exportStillInternal(
 	}
 	dispW, dispH := probe.DisplayWidth, probe.DisplayHeight
 	cropBox := NormalizeCrop(crop, dispW, dispH)
+	targetW, targetH := calcUpscale4KDims(dispW, dispH, cfg.Upscale4K)
+	scaledCrop := scaleCropBox(cropBox, dispW, dispH, targetW, targetH)
 	vSpec := ffmpegStreamSpec(probe, "video")
 	sSpec := ""
 	if probe.SubtitleStreamIndex != nil {
@@ -1654,7 +1741,7 @@ func exportStillInternal(
 			} else if err := extractFrameToPNG(probe, t, 0.75, chainAI, basePNG); err != nil {
 				return nil, err
 			}
-			if aiImg, ok := runVulkanESRGANImage(baseDir, basePNG, preset, dispW, dispH); ok && aiImg != nil {
+			if aiImg, ok := runVulkanESRGANImage(baseDir, basePNG, preset, targetW, targetH); ok && aiImg != nil {
 				workImg = aiImg
 			} else {
 				syncAI = false
@@ -1667,7 +1754,7 @@ func exportStillInternal(
 			if asyncEnhance {
 				cpuPreset = "pure"
 			}
-			chainCPU := buildStillFilterChain(cpuPreset, deint, dispW, dispH, false)
+			chainCPU := buildStillFilterChain(cpuPreset, deint, targetW, targetH, false)
 			if burnSubtitles {
 				var exErr error
 				actualSubT, exErr = extractFrameToPNGWithPTS(probe, t, 0.75, chainCPU, basePNG)
@@ -1701,7 +1788,8 @@ func exportStillInternal(
 		modified := workImg != nil && len(rawPNG) == 0
 		if suppressLogos && workImg != nil {
 			if regs, ok := GetCachedLogoRegions(channel, dispW, dispH); ok && len(regs) > 0 {
-				if cleaned, nRemoved := RemoveLogoRegions(workImg, regs); nRemoved > 0 && cleaned != nil {
+				scaledRegs := scaleLogoRegions(regs, dispW, dispH, targetW, targetH)
+				if cleaned, nRemoved := RemoveLogoRegions(workImg, scaledRegs); nRemoved > 0 && cleaned != nil {
 					workImg = cleaned
 					modified = true
 				}
@@ -1709,20 +1797,20 @@ func exportStillInternal(
 		}
 		aribASS := ""
 		if burnSubtitles {
-			aribASS = BuildShiftedARIBASS(probe, cfg, actualSubT, actualSubT, dispW, dispH)
+			aribASS = BuildShiftedARIBASS(probe, cfg, actualSubT, actualSubT, targetW, targetH)
 		}
 		nicoASS := ""
 		if hasNico {
-			nicoASS = GenerateNicoASS(nicoComments, dispW, dispH, actualSubT, actualSubT+1.0, 0.85)
+			nicoASS = GenerateNicoASS(nicoComments, targetW, targetH, actualSubT, actualSubT+1.0, 0.85)
 		}
-		workImg, rawPNG, modified = burnActiveASSOrDrawtextOnStill(tmpWorkDir, workImg, rawPNG, modified, aribASS, nicoASS, burnSubtitles, dispH, cfg)
-		if cropBox != nil && workImg != nil {
-			workImg = cropImageInMemory(workImg, cropBox)
+		workImg, rawPNG, modified = burnActiveASSOrDrawtextOnStill(tmpWorkDir, workImg, rawPNG, modified, aribASS, nicoASS, burnSubtitles, targetH, cfg)
+		if scaledCrop != nil && workImg != nil {
+			workImg = cropImageInMemory(workImg, scaledCrop)
 			modified = true
 		}
 
 		var decImg image.Image
-		outW, outH = dispW, dispH
+		outW, outH = targetW, targetH
 		if workImg != nil {
 			decImg = image.Image(workImg)
 			outW, outH = decImg.Bounds().Dx(), decImg.Bounds().Dy()
@@ -1870,6 +1958,8 @@ func exportStillInternal(
 				EncArgs:       append([]string{}, encArgs...),
 				DispW:         dispW,
 				DispH:         dispH,
+				TargetW:       targetW,
+				TargetH:       targetH,
 				SuppressLogos: suppressLogos,
 				CropBox:       cropBox,
 				AribASS:       aribASS,
@@ -1892,10 +1982,11 @@ func exportStillInternal(
 		preSS = math.Max(0, targetStart-2.0)
 		relSS = math.Max(0, targetStart-preSS)
 	}
-	chain := buildStillFilterChain(preset, deint, dispW, dispH, false)
+	chain := buildStillFilterChain(preset, deint, targetW, targetH, false)
 	if suppressLogos {
 		if boxes := ResolveCornerLogoBoxes(channel, probe, deint); len(boxes) > 0 {
-			if dChain := BuildFFmpegDelogoChain(boxes, dispW, dispH); dChain != "" {
+			scaledBoxes := scaleImageRects(boxes, dispW, dispH, targetW, targetH)
+			if dChain := BuildFFmpegDelogoChain(scaledBoxes, targetW, targetH); dChain != "" {
 				chain += "," + dChain
 			}
 		}
@@ -1905,7 +1996,7 @@ func exportStillInternal(
 		_ = os.MkdirAll(cfg.TempDir, 0755)
 		if tmpNicoDir, tErr := os.MkdirTemp(cfg.TempDir, "tvtnico_"); tErr == nil {
 			defer os.RemoveAll(tmpNicoDir)
-			assTxt := GenerateNicoASS(nicoComments, dispW, dispH, preSS+relSS, preSS+relSS+3.0, 0.85)
+			assTxt := GenerateNicoASS(nicoComments, targetW, targetH, preSS+relSS, preSS+relSS+3.0, 0.85)
 			if assTxt != "" {
 				assPath := filepath.Join(tmpNicoDir, "nico.ass")
 				if os.WriteFile(assPath, []byte(assTxt), 0644) == nil {
@@ -1916,16 +2007,16 @@ func exportStillInternal(
 	}
 	var filterArgs []string
 	if burnSubtitles && sSpec != "" {
-		fc := fmt.Sprintf("[%s]%s[v];[%s]scale=%d:%d[s];[v][s]overlay=shortest=0:eof_action=pass%s", vSpec, chain, sSpec, dispW, dispH, nicoAssFilter)
-		if cropBox != nil {
-			fc += fmt.Sprintf(",crop=%d:%d:%d:%d", cropBox.W, cropBox.H, cropBox.X, cropBox.Y)
+		fc := fmt.Sprintf("[%s]%s[v];[%s]scale=%d:%d[s];[v][s]overlay=shortest=0:eof_action=pass%s", vSpec, chain, sSpec, targetW, targetH, nicoAssFilter)
+		if scaledCrop != nil {
+			fc += fmt.Sprintf(",crop=%d:%d:%d:%d", scaledCrop.W, scaledCrop.H, scaledCrop.X, scaledCrop.Y)
 		}
 		fc += ",format=rgb24[out]"
 		filterArgs = []string{"-filter_complex", fc, "-map", "[out]"}
 	} else {
 		vf := chain + nicoAssFilter
-		if cropBox != nil {
-			vf += fmt.Sprintf(",crop=%d:%d:%d:%d", cropBox.W, cropBox.H, cropBox.X, cropBox.Y)
+		if scaledCrop != nil {
+			vf += fmt.Sprintf(",crop=%d:%d:%d:%d", scaledCrop.W, scaledCrop.H, scaledCrop.X, scaledCrop.Y)
 		}
 		vf += ",format=rgb24"
 		filterArgs = []string{"-map", vSpec, "-vf", vf}

@@ -1147,3 +1147,40 @@ func TestBuildPreviewStreamArgs(t *testing.T) {
 		t.Errorf("expected 720x480 bwdif30 filter: %s", joinedNoAud)
 	}
 }
+
+func TestCalcUpscale4KAndScalingHelpers(t *testing.T) {
+	// Disabled: preserve original display dimensions
+	if w, h := calcUpscale4KDims(1920, 1080, false); w != 1920 || h != 1080 {
+		t.Errorf("disabled 1920x1080 -> (%d,%d), want (1920,1080)", w, h)
+	}
+	// Standard 16:9 HD -> 4K UHD
+	if w, h := calcUpscale4KDims(1920, 1080, true); w != 3840 || h != 2160 {
+		t.Errorf("1920x1080 -> (%d,%d), want (3840,2160)", w, h)
+	}
+	// 4:3 SD/HD (1440x1080) -> height-bound 2880x2160
+	if w, h := calcUpscale4KDims(1440, 1080, true); w != 2880 || h != 2160 {
+		t.Errorf("1440x1080 -> (%d,%d), want (2880,2160)", w, h)
+	}
+	// Already >= 4K: never downscale or inflate
+	if w, h := calcUpscale4KDims(3840, 2160, true); w != 3840 || h != 2160 {
+		t.Errorf("3840x2160 -> (%d,%d), want (3840,2160)", w, h)
+	}
+	if w, h := calcUpscale4KDims(4096, 2160, true); w != 4096 || h != 2160 {
+		t.Errorf("4096x2160 -> (%d,%d), want (4096,2160)", w, h)
+	}
+
+	regs := []LogoRegion{{X: 1700, Y: 20, W: 160, H: 48}}
+	scaledRegs := scaleLogoRegions(regs, 1920, 1080, 3840, 2160)
+	if len(scaledRegs) != 1 || scaledRegs[0].X != 3400 || scaledRegs[0].Y != 40 || scaledRegs[0].W != 320 || scaledRegs[0].H != 96 {
+		t.Fatalf("unexpected scaledRegs: %+v", scaledRegs)
+	}
+	cb := &CropBox{X: 100, Y: 50, W: 960, H: 540}
+	scb := scaleCropBox(cb, 1920, 1080, 3840, 2160)
+	if scb == nil || scb.X != 200 || scb.Y != 100 || scb.W != 1920 || scb.H != 1080 {
+		t.Fatalf("unexpected scaledCrop: %+v", scb)
+	}
+	rects := scaleImageRects([]image.Rectangle{image.Rect(10, 20, 110, 70)}, 1920, 1080, 3840, 2160)
+	if len(rects) != 1 || rects[0] != image.Rect(20, 40, 220, 140) {
+		t.Fatalf("unexpected scaledRects: %+v", rects)
+	}
+}

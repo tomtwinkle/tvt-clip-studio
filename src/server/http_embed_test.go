@@ -27,6 +27,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 		"/static/style.css",
 		`<meta name="theme-color"`,
 		`id="cfgSuppressLogos"`,
+		`id="cfgUpscale4K"`,
 		`id="btnSaveStill"`,
 		`id="btnSaveStillSub"`,
 		`id="btnSaveStillNico"`,
@@ -45,6 +46,8 @@ func TestEmbeddedStaticFS(t *testing.T) {
 		`id="previewVideo"`,
 		`id="hudPlayerMode"`,
 		"PageUp / PageDown",
+		`data-step="-1.0" title="PageUp キー`,
+		`data-step="1.0" title="PageDown キー`,
 		`id="opt-sec-paths"`,
 		`id="opt-sec-still"`,
 		`id="opt-sec-export"`,
@@ -86,7 +89,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 
 	jsBytes, _ := fs.ReadFile(sub, "app.js")
 	js := string(jsBytes)
-	for _, wantJS := range []string{"previewNico: true", "syncPreviewNicoBounds", "getPreviewNicoTime", "translateX(-", "getInstantCaptureMode", "instantCaptureMode", "handleFrameWheel", "/api/preview_stream", "attachMSEPreviewStream", "MediaSource", "PageUp", "PageDown", "nicoDomPool"} {
+	for _, wantJS := range []string{"previewSub: true", "previewNico: true", "syncPreviewNicoBounds", "getPreviewSubTime", "getPreviewNicoTime", "translateX(-", "getInstantCaptureMode", "instantCaptureMode", "handleFrameWheel", "/api/preview_stream", "attachMSEPreviewStream", "MediaSource", "PageUp", "PageDown", "nicoDomPool", "cfgUpscale4K", "upscale4K"} {
 		if !strings.Contains(js, wantJS) {
 			t.Errorf("embedded app.js missing expected token %q", wantJS)
 		}

@@ -464,13 +464,18 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": false, "cues": []SubtitleCue{}, "dialogues": []DialogueSpan{}})
 			return
 		}
-		if !st.Probe.HasSubtitles && st.Probe.SubtitleStreamIndex == nil && st.Probe.SubtitlePID <= 0 {
-			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": false, "cues": []SubtitleCue{}, "dialogues": []DialogueSpan{}})
-			return
-		}
 		s.mu.RLock()
 		cfgSnap := s.cfg
 		s.mu.RUnlock()
+		if !st.Probe.HasSubtitles && st.Probe.SubtitleStreamIndex == nil && st.Probe.SubtitlePID <= 0 {
+			if _, saved := LoadSavedARIBSubtitles(cfgSnap, st.Path); len(saved) > 0 {
+				s.subCache.SetCues(st.Probe, saved)
+				writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": true, "cues": saved, "count": len(saved), "dialogues": BuildDialogueSpans(saved)})
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "hasSubtitles": false, "cues": []SubtitleCue{}, "dialogues": []DialogueSpan{}})
+			return
+		}
 		// Prefer native libaribb24 ASS cues (preserves per-speaker ARIB colors like green/yellow/cyan/white)
 		subDir := strings.TrimSpace(cfgSnap.SubtitlesDir)
 		if subDir == "" {

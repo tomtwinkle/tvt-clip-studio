@@ -87,13 +87,13 @@
           <div class="transport-btns">
             <button type="button" class="btn btn-sm btn-secondary long-vid-only" data-step="-60.0" style="display:none;">-1m</button>
             <button type="button" class="btn btn-sm btn-secondary" data-step="-5.0">-5s</button>
-            <button type="button" class="btn btn-sm btn-secondary" data-step="-1.0" title="PageDown キー (Shiftで-10s)">-1s</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-step="-1.0" title="PageUp キー (Shiftで-10s)">-1s</button>
             <button type="button" class="btn btn-sm btn-secondary" data-frames="-10">-10f</button>
             <button type="button" class="btn btn-sm btn-secondary" data-frames="-1" title="← キー">-1f</button>
             <button type="button" id="btnPlay" class="btn btn-sm btn-primary" title="Space">再生</button>
             <button type="button" class="btn btn-sm btn-secondary" data-frames="1" title="→ キー">+1f</button>
             <button type="button" class="btn btn-sm btn-secondary" data-frames="10">+10f</button>
-            <button type="button" class="btn btn-sm btn-secondary" data-step="1.0" title="PageUp キー (Shiftで+10s)">+1s</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-step="1.0" title="PageDown キー (Shiftで+10s)">+1s</button>
             <button type="button" class="btn btn-sm btn-secondary" data-step="5.0">+5s</button>
             <button type="button" class="btn btn-sm btn-secondary long-vid-only" data-step="60.0" style="display:none;">+1m</button>
             <button type="button" id="btnLatest" class="btn btn-sm btn-secondary">最新</button>
@@ -107,7 +107,7 @@
 
           <div class="preview-toggles" aria-label="プレビュー表示切替">
             <span class="preview-toggles-lbl">表示:</span>
-            <button type="button" id="btnPreviewSub" class="btn btn-xs btn-secondary btn-toggle" aria-pressed="false" title="プレビュー字幕表示">字幕表示</button>
+            <button type="button" id="btnPreviewSub" class="btn btn-xs btn-secondary btn-toggle" aria-pressed="true" title="プレビュー字幕表示">字幕表示</button>
             <button type="button" id="btnPreviewNico" class="btn btn-xs btn-secondary btn-toggle" aria-pressed="true" title="プレビューコメント表示">コメント表示</button>
             <button type="button" id="btnLoadNicoFile" class="btn btn-xs btn-subtle" title="ニコニコ実況コメント (.jkl/.xml/.json/.txt) を読み込む">コメント読込</button>
             <input type="file" id="nicoFileInput" accept=".jkl,.xml,.jkc,.json,.txt" style="display:none;" />
@@ -592,6 +592,9 @@
               <div class="check-row">
                 <label><input type="checkbox" id="cfgSuppressLogos" checked /> 画面四隅の放送局ロゴ・透かしを自動軽減 (静止画・パノラマ・GIF・動画に適用)</label>
               </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="cfgUpscale4K" /> 保存時に静止画を4K (3840×2160) にアップスケールする (スタジオ・即座に画像保存に適用)</label>
+              </div>
               <div class="form-row">
                 <label for="cfgCaptureDelayMs">ライブキャプチャ遅延 (ms / 50〜3000)</label>
                 <input type="number" id="cfgCaptureDelayMs" min="50" max="3000" step="50" value="300" />
@@ -926,7 +929,7 @@
                   <tbody>
                     <tr><th>Space</th><td>再生 / 一時停止</td></tr>
                     <tr><th>← / → (Shiftで10f)</th><td>フレーム送り / 戻し</td></tr>
-                    <tr><th>PageUp / PageDown (Shiftで10s)</th><td>+1秒 / -1秒 フレーム移動</td></tr>
+                    <tr><th>PageUp / PageDown (Shiftで10s)</th><td>-1秒 / +1秒 フレーム移動</td></tr>
                     <tr><th>マウスホイール (Shiftで10f)</th><td>プレビュー / タイムライン上でフレーム移動 (Altで区間移動)</td></tr>
                     <tr><th>M</th><td>音声ミュート切替</td></tr>
                     <tr><th>I / O</th><td>現在フレームを開始 / 終了に揃える</td></tr>

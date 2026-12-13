@@ -181,6 +181,8 @@ type EnhanceJob struct {
 	EncArgs       []string
 	DispW         int
 	DispH         int
+	TargetW       int
+	TargetH       int
 	SuppressLogos bool
 	CropBox       *CropBox
 	AribASS       string
@@ -343,7 +345,11 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 		fallbackMeta()
 		return
 	}
-	workImg, ok := upscaleFn(job.BaseDir, basePNG, job.Preset, job.DispW, job.DispH)
+	outTargetW, outTargetH := job.TargetW, job.TargetH
+	if outTargetW <= 0 || outTargetH <= 0 {
+		outTargetW, outTargetH = job.DispW, job.DispH
+	}
+	workImg, ok := upscaleFn(job.BaseDir, basePNG, job.Preset, outTargetW, outTargetH)
 	if !ok || workImg == nil {
 		fallbackMeta()
 		return
@@ -351,7 +357,8 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 
 	if job.SuppressLogos {
 		if regs, ok := GetCachedLogoRegions(job.Channel, job.DispW, job.DispH); ok && len(regs) > 0 {
-			if cleaned, nRemoved := RemoveLogoRegions(workImg, regs); nRemoved > 0 && cleaned != nil {
+			scaledRegs := scaleLogoRegions(regs, job.DispW, job.DispH, outTargetW, outTargetH)
+			if cleaned, nRemoved := RemoveLogoRegions(workImg, scaledRegs); nRemoved > 0 && cleaned != nil {
 				workImg = cleaned
 			}
 		}
@@ -362,8 +369,8 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 	if job.AribASS != "" || job.NicoASS != "" {
 		workImg, rawPNG, modified, _, _ = burnASSOverlaysOnStill(tmpDir, workImg, rawPNG, modified, job.AribASS, job.NicoASS)
 	}
-	if job.CropBox != nil && workImg != nil {
-		workImg = cropImageInMemory(workImg, job.CropBox)
+	if scaledCrop := scaleCropBox(job.CropBox, job.DispW, job.DispH, outTargetW, outTargetH); scaledCrop != nil && workImg != nil {
+		workImg = cropImageInMemory(workImg, scaledCrop)
 		modified = true
 	}
 	if modified || len(rawPNG) == 0 {
