@@ -96,6 +96,12 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		if _, has := body["upscale4K"]; has {
 			cfg.Upscale4K = jsonBool(body, "upscale4K", cfg.Upscale4K)
 		}
+		if _, has := body["upscaleScale"]; has {
+			cfg.UpscaleScale = NormalizeUpscaleScale(jsonStr(body, "upscaleScale", cfg.UpscaleScale))
+		}
+		if _, has := body["upscaleMethod"]; has {
+			cfg.UpscaleMethod = NormalizeUpscaleMethod(jsonStr(body, "upscaleMethod", cfg.UpscaleMethod))
+		}
 		preset := jsonStr(body, "preset", "")
 		if preset == "" {
 			preset = cfg.CapturePreset
@@ -241,6 +247,12 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		s.mu.RUnlock()
 		if _, has := body["upscale4K"]; has {
 			cfg.Upscale4K = jsonBool(body, "upscale4K", cfg.Upscale4K)
+		}
+		if _, has := body["upscaleScale"]; has {
+			cfg.UpscaleScale = NormalizeUpscaleScale(jsonStr(body, "upscaleScale", cfg.UpscaleScale))
+		}
+		if _, has := body["upscaleMethod"]; has {
+			cfg.UpscaleMethod = NormalizeUpscaleMethod(jsonStr(body, "upscaleMethod", cfg.UpscaleMethod))
 		}
 		tVal := jsonFloat(body, "t", 0)
 		sceneNoteVal := jsonStr(body, "sceneNote", "")
@@ -503,6 +515,17 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		s.mu.RLock()
 		cfg := s.cfg
 		s.mu.RUnlock()
+		if _, has := body["stitchUpscale"]; has {
+			cfg.StitchUpscale = jsonBool(body, "stitchUpscale", cfg.StitchUpscale)
+		} else if _, has := body["upscale4K"]; has {
+			cfg.StitchUpscale = jsonBool(body, "upscale4K", cfg.StitchUpscale)
+		}
+		if _, has := body["upscaleScale"]; has {
+			cfg.UpscaleScale = NormalizeUpscaleScale(jsonStr(body, "upscaleScale", cfg.UpscaleScale))
+		}
+		if _, has := body["upscaleMethod"]; has {
+			cfg.UpscaleMethod = NormalizeUpscaleMethod(jsonStr(body, "upscaleMethod", cfg.UpscaleMethod))
+		}
 		sStart := jsonFloat(body, "start", 0)
 		sEnd := jsonFloat(body, "end", 0)
 		sceneNoteVal := jsonStr(body, "sceneNote", "")
@@ -578,6 +601,18 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	s.mu.RLock()
 	cfg := s.cfg
 	s.mu.RUnlock()
+	if _, has := meta["upscale4K"]; has {
+		cfg.Upscale4K = jsonBool(meta, "upscale4K", cfg.Upscale4K)
+	}
+	if _, has := meta["autoCaptureUpscale"]; has {
+		cfg.AutoCaptureUpscale = jsonBool(meta, "autoCaptureUpscale", cfg.AutoCaptureUpscale)
+	}
+	if _, has := meta["upscaleScale"]; has {
+		cfg.UpscaleScale = NormalizeUpscaleScale(jsonStr(meta, "upscaleScale", cfg.UpscaleScale))
+	}
+	if _, has := meta["upscaleMethod"]; has {
+		cfg.UpscaleMethod = NormalizeUpscaleMethod(jsonStr(meta, "upscaleMethod", cfg.UpscaleMethod))
+	}
 	captureAt := nicoNowFunc()
 
 	isAuto := jsonBool(meta, "isAuto", false)

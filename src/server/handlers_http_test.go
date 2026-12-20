@@ -318,6 +318,10 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 		"stillCopyClipboard":            true,
 		"suppressLogos":                 false,
 		"upscale4K":                     true,
+		"upscaleScale":                  "x2",
+		"upscaleMethod":                 "realesrgan-x4plus-anime",
+		"autoCaptureUpscale":            true,
+		"stitchUpscale":                 true,
 		"enableWebCharacterSearch":      false,
 		"autoFetchNicoComments":         false,
 		"subtitleFontSize":              999,
@@ -359,12 +363,12 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 	if settings["autoCaptureDuplicateThreshold"].(float64) != 50.0 || settings["autoCaptureSceneThreshold"].(float64) != 1.0 {
 		t.Errorf("auto-capture threshold clamp mismatch: %+v", settings)
 	}
-	if settings["suppressLogos"] != false || settings["upscale4K"] != true || settings["enableWebCharacterSearch"] != false || settings["stillCopyClipboard"] != true || settings["autoFetchNicoComments"] != false {
-		t.Errorf("boolean settings not persisted: %+v", settings)
+	if settings["suppressLogos"] != false || settings["upscale4K"] != true || settings["upscaleScale"] != "2x" || settings["upscaleMethod"] != "realesrgan_x4plus_anime" || settings["autoCaptureUpscale"] != true || settings["stitchUpscale"] != true || settings["enableWebCharacterSearch"] != false || settings["stillCopyClipboard"] != true || settings["autoFetchNicoComments"] != false {
+		t.Errorf("boolean/upscale settings not persisted: %+v", settings)
 	}
 
 	reloaded := LoadIniConfig(tmp, iniPath)
-	if reloaded.SubtitleFontSize != 140 || reloaded.SuppressLogos || !reloaded.Upscale4K || reloaded.EnableWebCharacterSearch || !reloaded.StillCopyClipboard || reloaded.FolderStructure != "date_program" ||
+	if reloaded.SubtitleFontSize != 140 || reloaded.SuppressLogos || !reloaded.Upscale4K || reloaded.UpscaleScale != "2x" || reloaded.UpscaleMethod != "realesrgan_x4plus_anime" || !reloaded.AutoCaptureUpscale || !reloaded.StitchUpscale || reloaded.EnableWebCharacterSearch || !reloaded.StillCopyClipboard || reloaded.FolderStructure != "date_program" ||
 		reloaded.CaptureDelayMs != 3000 || reloaded.QuickClipSeconds != 1800 || reloaded.AutoCaptureDuplicateThresh != 50.0 || reloaded.AutoCaptureSceneThresh != 1.0 ||
 		reloaded.SubtitlesDir != filepath.Clean(subDir) || reloaded.NicoCommentsDir != filepath.Clean(nicoDir) || reloaded.AutoFetchNicoComments {
 		t.Errorf("INI reload mismatch: %+v", reloaded)

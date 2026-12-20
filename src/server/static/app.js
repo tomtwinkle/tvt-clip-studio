@@ -182,6 +182,30 @@
       webp_anim: "WebPアニメ",
       apng: "APNG",
     };
+    const upscaleScaleMap = {
+      "4k": "4K",
+      "1.5x": "1.5x",
+      "2x": "2x",
+      "3x": "3x",
+      "4x": "4x",
+    };
+    const upscaleMethodMap = {
+      lanczos: "Lanczos",
+      spline: "Spline",
+      bicubic: "Bicubic",
+      realesrgan_anime: "ESRGAN-v3",
+      realesrgan_x4plus_anime: "ESRGAN-x4a",
+      realesrgan_x4plus: "ESRGAN-x4",
+    };
+    const formatUpscaleSummaryTag = () => {
+      const sKey = normalizeEnum(el("cfgUpscaleScale")?.value || state.settings?.upscaleScale, ["4k", "1.5x", "2x", "3x", "4x"], "4k");
+      const mKey = normalizeEnum(
+        el("cfgUpscaleMethod")?.value || state.settings?.upscaleMethod,
+        ["lanczos", "spline", "bicubic", "realesrgan_anime", "realesrgan_x4plus_anime", "realesrgan_x4plus"],
+        "lanczos"
+      );
+      return `${upscaleScaleMap[sKey] || "4K"}(${upscaleMethodMap[mKey] || "Lanczos"})`;
+    };
     const stillEl = el("stillSummaryText");
     if (stillEl) {
       const pKey = el("cfgCapturePreset")?.value || state.settings?.capturePreset || "anime_ai";
@@ -189,7 +213,7 @@
       const up4kOn = el("cfgUpscale4K") ? el("cfgUpscale4K").checked : !!state.settings?.upscale4K;
       const metaOn = el("cfgEmbedSearchMetadata") ? el("cfgEmbedSearchMetadata").checked : true;
       const aiOn = metaOn && (el("cfgAutoLocalAIMetadata") ? el("cfgAutoLocalAIMetadata").checked : true);
-      stillEl.textContent = `${presetMap[pKey] || pKey} / ${stillFmtMap[fKey] || fKey}${up4kOn ? " / 4K" : ""}${metaOn ? " / メタ埋込ON" : ""}${aiOn ? " / AI自動" : ""}`;
+      stillEl.textContent = `${presetMap[pKey] || pKey} / ${stillFmtMap[fKey] || fKey}${up4kOn ? ` / ${formatUpscaleSummaryTag()}` : ""}${metaOn ? " / メタ埋込ON" : ""}${aiOn ? " / AI自動" : ""}`;
     }
     const gifEl = el("gifSummaryText");
     if (gifEl) {
@@ -213,8 +237,9 @@
       const sfps = el("stitchSampleFps")?.value || "12";
       const logoOn = el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true;
       const cropOn = el("stitchAutoCrop") ? el("stitchAutoCrop").checked : true;
+      const stitchUpOn = el("cfgStitchUpscale") ? el("cfgStitchUpscale").checked : !!state.settings?.stitchUpscale;
       const fKey = el("stillFormat")?.value || "png";
-      stitchEl.textContent = `${sfps}fps解析 / ロゴ軽減${logoOn ? "ON" : "OFF"} / 自動トリム${cropOn ? "ON" : "OFF"} / ${stillFmtMap[fKey] || fKey}`;
+      stitchEl.textContent = `${sfps}fps解析 / ロゴ軽減${logoOn ? "ON" : "OFF"} / 自動トリム${cropOn ? "ON" : "OFF"} / ${stillFmtMap[fKey] || fKey}${stitchUpOn ? ` / ${formatUpscaleSummaryTag()}` : ""}`;
     }
     updateClipOverlayAvailability();
   }
@@ -1403,6 +1428,8 @@
         format: el("stillFormat").value,
         enhancePreset: el("cfgCapturePreset")?.value || state.settings?.capturePreset || "anime_ai",
         upscale4K: el("cfgUpscale4K") ? el("cfgUpscale4K").checked : !!state.settings?.upscale4K,
+        upscaleScale: el("cfgUpscaleScale")?.value || state.settings?.upscaleScale || "4k",
+        upscaleMethod: el("cfgUpscaleMethod")?.value || state.settings?.upscaleMethod || "lanczos",
         crop: state.crop,
         burnSubtitles: burnSub,
         suppressLogos,
@@ -1512,6 +1539,9 @@
         deint: state.deint,
         format: el("stillFormat")?.value || "png",
         enhancePreset: el("cfgCapturePreset")?.value || state.settings?.capturePreset || "anime_ai",
+        stitchUpscale: el("cfgStitchUpscale") ? el("cfgStitchUpscale").checked : !!state.settings?.stitchUpscale,
+        upscaleScale: el("cfgUpscaleScale")?.value || state.settings?.upscaleScale || "4k",
+        upscaleMethod: el("cfgUpscaleMethod")?.value || state.settings?.upscaleMethod || "lanczos",
         crop: state.crop,
         burnSubtitles: burnSub,
         suppressLogos: el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true,
@@ -2672,6 +2702,18 @@
     const logoOn = settings.suppressLogos !== false;
     if (el("cfgSuppressLogos")) el("cfgSuppressLogos").checked = logoOn;
     if (el("cfgUpscale4K")) el("cfgUpscale4K").checked = !!settings.upscale4K;
+    if (el("cfgUpscaleScale")) {
+      el("cfgUpscaleScale").value = normalizeEnum(settings.upscaleScale, ["4k", "1.5x", "2x", "3x", "4x"], "4k");
+    }
+    if (el("cfgUpscaleMethod")) {
+      el("cfgUpscaleMethod").value = normalizeEnum(
+        settings.upscaleMethod,
+        ["lanczos", "spline", "bicubic", "realesrgan_anime", "realesrgan_x4plus_anime", "realesrgan_x4plus"],
+        "lanczos"
+      );
+    }
+    if (el("cfgAutoCaptureUpscale")) el("cfgAutoCaptureUpscale").checked = !!settings.autoCaptureUpscale;
+    if (el("cfgStitchUpscale")) el("cfgStitchUpscale").checked = !!settings.stitchUpscale;
     if (el("cfgSubtitleFontName")) el("cfgSubtitleFontName").value = settings.subtitleFontName || "Yu Gothic UI";
     if (el("cfgSubtitleFontSize")) el("cfgSubtitleFontSize").value = String(settings.subtitleFontSize ?? 64);
     if (el("cfgSubtitleFontColor")) el("cfgSubtitleFontColor").value = (settings.subtitleFontColor || "#ffffff").toLowerCase();
@@ -2970,7 +3012,7 @@
       refreshPathPreview();
     });
   });
-  ["cfgCapturePreset", "cfgUpscale4K", "cfgEmbedSearchMetadata", "cfgIncludeSceneInFilename", "cfgAutoLocalAIMetadata", "cfgSuppressLogos"].forEach((id) => {
+  ["cfgCapturePreset", "cfgUpscale4K", "cfgUpscaleScale", "cfgUpscaleMethod", "cfgAutoCaptureUpscale", "cfgStitchUpscale", "cfgEmbedSearchMetadata", "cfgIncludeSceneInFilename", "cfgAutoLocalAIMetadata", "cfgSuppressLogos"].forEach((id) => {
     el(id)?.addEventListener("change", () => updateOptionSummaries());
   });
   el("cfgInstantCaptureMode")?.addEventListener("change", () => {
@@ -4293,6 +4335,10 @@
         enableWebCharacterSearch: el("cfgEnableWebCharacterSearch") ? el("cfgEnableWebCharacterSearch").checked : true,
         suppressLogos: el("cfgSuppressLogos") ? el("cfgSuppressLogos").checked : true,
         upscale4K: el("cfgUpscale4K") ? el("cfgUpscale4K").checked : false,
+        upscaleScale: el("cfgUpscaleScale")?.value || "4k",
+        upscaleMethod: el("cfgUpscaleMethod")?.value || "lanczos",
+        autoCaptureUpscale: el("cfgAutoCaptureUpscale") ? el("cfgAutoCaptureUpscale").checked : false,
+        stitchUpscale: el("cfgStitchUpscale") ? el("cfgStitchUpscale").checked : false,
         subtitleFontName: el("cfgSubtitleFontName")?.value || "Yu Gothic UI",
         subtitleFontSize: Number(el("cfgSubtitleFontSize")?.value || 64),
         subtitleFontColor: el("cfgSubtitleFontColor")?.value || "#ffffff",

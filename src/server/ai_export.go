@@ -480,22 +480,34 @@ func burnASSOverlaysOnStill(
 	return toNRGBA(sim), sb, false, aribASS != "" && changed, hasNico
 }
 
-func runVulkanESRGANImage(baseDir, inPNG, preset string, dispW, dispH int) (*image.NRGBA, bool) {
+func resolveESRGANModelAndScale(preset, upscaleMethod string, upscaleEnabled bool) (modelName, scale string, useTile bool) {
+	if upscaleEnabled && IsRealESRGANUpscaleMethod(upscaleMethod) {
+		switch NormalizeUpscaleMethod(upscaleMethod) {
+		case "realesrgan_x4plus_anime":
+			return "realesrgan-x4plus-anime", "4", true
+		case "realesrgan_x4plus":
+			return "realesrgan-x4plus", "4", true
+		default:
+			return "realesr-animevideov3-x2", "2", false
+		}
+	}
+	if preset == "live_ai" {
+		return "realesrgan-x4plus", "4", true
+	}
+	return "realesr-animevideov3-x2", "2", false
+}
+
+func runVulkanESRGANImageWithMethod(baseDir, inPNG, preset, upscaleMethod string, upscaleEnabled bool, dispW, dispH int) (*image.NRGBA, bool) {
 	exe, modelsDir := vulkanExecutable(baseDir)
 	if exe == "" {
 		return nil, false
 	}
-	modelName := "realesr-animevideov3-x2"
-	scale := "2"
-	if preset == "live_ai" {
-		modelName = "realesrgan-x4plus"
-		scale = "4"
-	}
+	modelName, scale, useTile := resolveESRGANModelAndScale(preset, upscaleMethod, upscaleEnabled)
 	tmpUp := strings.TrimSuffix(inPNG, ".png") + "_up.png"
 	defer os.Remove(tmpUp)
 
 	args := []string{"-i", inPNG, "-o", tmpUp, "-n", modelName, "-s", scale, "-m", modelsDir, "-f", "png"}
-	if preset == "live_ai" {
+	if useTile {
 		args = append(args, "-t", "512")
 	}
 	if err := runCmdArgs(exe, args...); err != nil {
@@ -517,8 +529,12 @@ func runVulkanESRGANImage(baseDir, inPNG, preset string, dispW, dispH int) (*ima
 	return resizeNRGBABilinear(up, dispW, dispH), true
 }
 
-func calcUpscale4KDims(w, h int, upscale4K bool) (int, int) {
-	if !upscale4K || w <= 0 || h <= 0 || w >= 3840 || h >= 2160 {
+func runVulkanESRGANImage(baseDir, inPNG, preset string, dispW, dispH int) (*image.NRGBA, bool) {
+	return runVulkanESRGANImageWithMethod(baseDir, inPNG, preset, "", false, dispW, dispH)
+}
+
+func calcUpscaleDimsWithMax(w, h int, enabled bool, scale string, maxSide int) (int, int) {
+	if !enabled || w <= 0 || h <= 0 {
 		return w, h
 	}
 	clampEven := func(v, maxV int) int {
@@ -531,14 +547,58 @@ func calcUpscale4KDims(w, h int, upscale4K bool) (int, int) {
 		}
 		return e
 	}
-	if int64(w)*2160 >= int64(h)*3840 {
-		outW := 3840
-		outH := clampEven(int(math.Round(float64(h)*3840.0/float64(w))), 2160)
+	normScale := NormalizeUpscaleScale(scale)
+	if normScale == "4k" {
+		if w >= 3840 || h >= 2160 {
+			return w, h
+		}
+		if int64(w)*2160 >= int64(h)*3840 {
+			outW := 3840
+			outH := clampEven(int(math.Round(float64(h)*3840.0/float64(w))), 2160)
+			return outW, outH
+		}
+		outH := 2160
+		outW := clampEven(int(math.Round(float64(w)*2160.0/float64(h))), 3840)
 		return outW, outH
 	}
-	outH := 2160
-	outW := clampEven(int(math.Round(float64(w)*2160.0/float64(h))), 3840)
+	var mult float64
+	switch normScale {
+	case "1.5x":
+		mult = 1.5
+	case "2x":
+		mult = 2.0
+	case "3x":
+		mult = 3.0
+	case "4x":
+		mult = 4.0
+	default:
+		return w, h
+	}
+	if maxSide <= 0 {
+		maxSide = 7680
+	}
+	if w >= maxSide || h >= maxSide {
+		return w, h
+	}
+	rw := float64(w) * mult
+	rh := float64(h) * mult
+	if rw > float64(maxSide) || rh > float64(maxSide) {
+		f := float64(maxSide) / math.Max(rw, rh)
+		rw *= f
+		rh *= f
+	}
+	maxEven := maxSide &^ 1
+	outW := max(2, min(maxEven, int(math.Round(rw/2.0))*2))
+	outH := max(2, min(maxEven, int(math.Round(rh/2.0))*2))
 	return outW, outH
+}
+
+func calcUpscaleDims(w, h int, enabled bool, scale string) (int, int) {
+	return calcUpscaleDimsWithMax(w, h, enabled, scale, 7680)
+}
+
+func calcUpscale4KDims(w, h int, upscale4K bool) (int, int) {
+	return calcUpscaleDims(w, h, upscale4K, "4k")
 }
 
 func scaleLogoRegions(regs []LogoRegion, srcW, srcH, dstW, dstH int) []LogoRegion {
@@ -593,8 +653,8 @@ func scaleCropBox(cb *CropBox, srcW, srcH, dstW, dstH int) *CropBox {
 	return &CropBox{X: x, Y: y, W: w, H: h}
 }
 
-func runVulkanESRGAN(baseDir, inPNG, outPNG, preset string, dispW, dispH int) bool {
-	resized, ok := runVulkanESRGANImage(baseDir, inPNG, preset, dispW, dispH)
+func runVulkanESRGANWithMethod(baseDir, inPNG, outPNG, preset, upscaleMethod string, upscaleEnabled bool, dispW, dispH int) bool {
+	resized, ok := runVulkanESRGANImageWithMethod(baseDir, inPNG, preset, upscaleMethod, upscaleEnabled, dispW, dispH)
 	if !ok || resized == nil {
 		return false
 	}
@@ -605,7 +665,22 @@ func runVulkanESRGAN(baseDir, inPNG, outPNG, preset string, dispW, dispH int) bo
 	return os.WriteFile(outPNG, pngBytes, 0644) == nil
 }
 
-func buildStillFilterChain(preset, deintMode string, dispW, dispH int, forAI bool) string {
+func runVulkanESRGAN(baseDir, inPNG, outPNG, preset string, dispW, dispH int) bool {
+	return runVulkanESRGANWithMethod(baseDir, inPNG, outPNG, preset, "", false, dispW, dispH)
+}
+
+func ffmpegScaleFlagsForMethod(method string) string {
+	switch NormalizeUpscaleMethod(method) {
+	case "spline":
+		return "spline+accurate_rnd+full_chroma_int"
+	case "bicubic":
+		return "bicubic+accurate_rnd+full_chroma_int"
+	default:
+		return "lanczos+accurate_rnd+full_chroma_int"
+	}
+}
+
+func buildStillFilterChainWithMethod(preset, deintMode string, dispW, dispH int, forAI bool, upscaleMethod string) string {
 	var parts []string
 	switch deintMode {
 	case "ivtc24":
@@ -628,24 +703,31 @@ func buildStillFilterChain(preset, deintMode string, dispW, dispH int, forAI boo
 			"atadenoise=0a=0.015:0b=0.03:1a=0.015:1b=0.03:2a=0.015:2b=0.03:s=5",
 			fmt.Sprintf("scale=w=%d:h=%d:in_color_matrix=bt709:in_range=tv:out_range=pc:flags=lanczos+accurate_rnd+full_chroma_int", dispW, dispH),
 		)
-	} else if preset == "pure" {
-		parts = append(parts, fmt.Sprintf("scale=w=%d:h=%d:flags=lanczos+accurate_rnd+full_chroma_int:in_color_matrix=bt709:in_range=tv:out_range=pc", dispW, dispH))
-	} else if preset == "sharp_deblock" {
-		parts = append(parts,
-			"deblock=filter=strong:block=8:alpha=0.12:beta=0.07:gamma=0.06:delta=0.05",
-			"atadenoise=0a=0.02:0b=0.04:1a=0.02:1b=0.04:2a=0.02:2b=0.04:s=5",
-			fmt.Sprintf("scale=w=%d:h=%d:flags=lanczos+accurate_rnd+full_chroma_int:in_color_matrix=bt709:in_range=tv:out_range=pc", dispW, dispH),
-			"cas=strength=0.30",
-		)
 	} else {
-		// fast_deblock or fallback
-		parts = append(parts,
-			"deblock=filter=strong:block=8:alpha=0.12:beta=0.07:gamma=0.06:delta=0.05",
-			"atadenoise=0a=0.02:0b=0.04:1a=0.02:1b=0.04:2a=0.02:2b=0.04:s=5",
-			fmt.Sprintf("scale=w=%d:h=%d:flags=lanczos+accurate_rnd+full_chroma_int:in_color_matrix=bt709:in_range=tv:out_range=pc", dispW, dispH),
-		)
+		scaleFlags := ffmpegScaleFlagsForMethod(upscaleMethod)
+		if preset == "pure" {
+			parts = append(parts, fmt.Sprintf("scale=w=%d:h=%d:flags=%s:in_color_matrix=bt709:in_range=tv:out_range=pc", dispW, dispH, scaleFlags))
+		} else if preset == "sharp_deblock" {
+			parts = append(parts,
+				"deblock=filter=strong:block=8:alpha=0.12:beta=0.07:gamma=0.06:delta=0.05",
+				"atadenoise=0a=0.02:0b=0.04:1a=0.02:1b=0.04:2a=0.02:2b=0.04:s=5",
+				fmt.Sprintf("scale=w=%d:h=%d:flags=%s:in_color_matrix=bt709:in_range=tv:out_range=pc", dispW, dispH, scaleFlags),
+				"cas=strength=0.30",
+			)
+		} else {
+			// fast_deblock or fallback
+			parts = append(parts,
+				"deblock=filter=strong:block=8:alpha=0.12:beta=0.07:gamma=0.06:delta=0.05",
+				"atadenoise=0a=0.02:0b=0.04:1a=0.02:1b=0.04:2a=0.02:2b=0.04:s=5",
+				fmt.Sprintf("scale=w=%d:h=%d:flags=%s:in_color_matrix=bt709:in_range=tv:out_range=pc", dispW, dispH, scaleFlags),
+			)
+		}
 	}
 	return strings.Join(parts, ",")
+}
+
+func buildStillFilterChain(preset, deintMode string, dispW, dispH int, forAI bool) string {
+	return buildStillFilterChainWithMethod(preset, deintMode, dispW, dispH, forAI, "lanczos")
 }
 
 var reShowinfoPTS = regexp.MustCompile(`\bpts_time:\s*(-?[0-9]+(?:\.[0-9]+)?)`)
@@ -1103,7 +1185,18 @@ func captureFromTSBytesInternal(
 		nicoComments = loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, *liveNicoCaptureAt, probe.Duration)
 	}
 	hasNico := len(nicoComments) > 0
-	useAI := (preset == "anime_ai" || preset == "live_ai") && !burnSubtitles && !hasNico
+	upscaleEnabled := cfg.Upscale4K
+	if isAuto {
+		upscaleEnabled = cfg.AutoCaptureUpscale
+	}
+	upscaleScale := NormalizeUpscaleScale(cfg.UpscaleScale)
+	upscaleMethod := NormalizeUpscaleMethod(cfg.UpscaleMethod)
+	cpuScaleMethod := "lanczos"
+	if upscaleEnabled {
+		cpuScaleMethod = upscaleMethod
+	}
+	wantAI := preset == "anime_ai" || preset == "live_ai" || (upscaleEnabled && IsRealESRGANUpscaleMethod(upscaleMethod))
+	useAI := wantAI && !burnSubtitles && !hasNico
 	if useAI {
 		if exe, _ := vulkanExecutable(baseDir); exe == "" {
 			useAI = false
@@ -1111,7 +1204,7 @@ func captureFromTSBytesInternal(
 	}
 	asyncEnhance := deferMeta && useAI && !copyClipboard
 	cropBox := NormalizeCrop(crop, dispW, dispH)
-	targetW, targetH := calcUpscale4KDims(dispW, dispH, cfg.Upscale4K)
+	targetW, targetH := calcUpscaleDims(dispW, dispH, upscaleEnabled, upscaleScale)
 	scaledCrop := scaleCropBox(cropBox, dispW, dispH, targetW, targetH)
 	ext, encArgs := formatStillExtAndArgs(fmtName)
 
@@ -1127,7 +1220,7 @@ func captureFromTSBytesInternal(
 	modified := false
 	actualSubT := targetT
 	if burnSubtitles && sSpec != "" {
-		chainCPU := buildStillFilterChain(preset, deintMode, targetW, targetH, false)
+		chainCPU := buildStillFilterChainWithMethod(preset, deintMode, targetW, targetH, false, cpuScaleMethod)
 		var exErr error
 		actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
 		if exErr != nil {
@@ -1151,7 +1244,7 @@ func captureFromTSBytesInternal(
 			if err := extractFrameToPNG(probe, targetT, 0.75, chainAI, basePNG); err != nil {
 				return nil, err
 			}
-			if aiImg, ok := runVulkanESRGANImage(baseDir, basePNG, preset, targetW, targetH); ok && aiImg != nil {
+			if aiImg, ok := runVulkanESRGANImageWithMethod(baseDir, basePNG, preset, upscaleMethod, upscaleEnabled, targetW, targetH); ok && aiImg != nil {
 				workImg = aiImg
 				modified = true
 			} else {
@@ -1164,7 +1257,7 @@ func captureFromTSBytesInternal(
 			if asyncEnhance {
 				cpuPreset = "pure"
 			}
-			chainCPU := buildStillFilterChain(cpuPreset, deintMode, targetW, targetH, false)
+			chainCPU := buildStillFilterChainWithMethod(cpuPreset, deintMode, targetW, targetH, false, cpuScaleMethod)
 			if wantExtraSub && sSpec != "" {
 				var exErr error
 				actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
@@ -1432,18 +1525,20 @@ func captureFromTSBytesInternal(
 			Probe:         probe,
 			TargetT:       enhT,
 			Deint:         deintMode,
-			Preset:        preset,
-			Ext:           ext,
-			Channel:       channel,
-			Event:         event,
-			EncArgs:       append([]string{}, encArgs...),
-			DispW:         dispW,
-			DispH:         dispH,
-			TargetW:       targetW,
-			TargetH:       targetH,
-			SuppressLogos: suppressLogos,
-			CropBox:       cropBox,
-			FilePath:      outPath,
+			Preset:         preset,
+			UpscaleMethod:  upscaleMethod,
+			UpscaleEnabled: upscaleEnabled,
+			Ext:            ext,
+			Channel:        channel,
+			Event:          event,
+			EncArgs:        append([]string{}, encArgs...),
+			DispW:          dispW,
+			DispH:          dispH,
+			TargetW:        targetW,
+			TargetH:        targetH,
+			SuppressLogos:  suppressLogos,
+			CropBox:        cropBox,
+			FilePath:       outPath,
 			DT:            dtCap,
 			UseEmbed:      useEmbed,
 		}
@@ -1676,7 +1771,14 @@ func exportStillInternal(
 	}
 	dispW, dispH := probe.DisplayWidth, probe.DisplayHeight
 	cropBox := NormalizeCrop(crop, dispW, dispH)
-	targetW, targetH := calcUpscale4KDims(dispW, dispH, cfg.Upscale4K)
+	upscaleEnabled := cfg.Upscale4K
+	upscaleScale := NormalizeUpscaleScale(cfg.UpscaleScale)
+	upscaleMethod := NormalizeUpscaleMethod(cfg.UpscaleMethod)
+	cpuScaleMethod := "lanczos"
+	if upscaleEnabled {
+		cpuScaleMethod = upscaleMethod
+	}
+	targetW, targetH := calcUpscaleDims(dispW, dispH, upscaleEnabled, upscaleScale)
 	scaledCrop := scaleCropBox(cropBox, dispW, dispH, targetW, targetH)
 	vSpec := ffmpegStreamSpec(probe, "video")
 	sSpec := ""
@@ -1704,7 +1806,8 @@ func exportStillInternal(
 		outDir = cfg.StillOutputDir
 	}
 	ext, encArgs := formatStillExtAndArgs(fmtName)
-	useAI := (preset == "anime_ai" || preset == "live_ai") && burstCount <= 1
+	wantAI := preset == "anime_ai" || preset == "live_ai" || (upscaleEnabled && IsRealESRGANUpscaleMethod(upscaleMethod))
+	useAI := wantAI && burstCount <= 1
 	if useAI {
 		if exe, _ := vulkanExecutable(baseDir); exe == "" {
 			useAI = false
@@ -1741,7 +1844,7 @@ func exportStillInternal(
 			} else if err := extractFrameToPNG(probe, t, 0.75, chainAI, basePNG); err != nil {
 				return nil, err
 			}
-			if aiImg, ok := runVulkanESRGANImage(baseDir, basePNG, preset, targetW, targetH); ok && aiImg != nil {
+			if aiImg, ok := runVulkanESRGANImageWithMethod(baseDir, basePNG, preset, upscaleMethod, upscaleEnabled, targetW, targetH); ok && aiImg != nil {
 				workImg = aiImg
 			} else {
 				syncAI = false
@@ -1754,7 +1857,7 @@ func exportStillInternal(
 			if asyncEnhance {
 				cpuPreset = "pure"
 			}
-			chainCPU := buildStillFilterChain(cpuPreset, deint, targetW, targetH, false)
+			chainCPU := buildStillFilterChainWithMethod(cpuPreset, deint, targetW, targetH, false, cpuScaleMethod)
 			if burnSubtitles {
 				var exErr error
 				actualSubT, exErr = extractFrameToPNGWithPTS(probe, t, 0.75, chainCPU, basePNG)
@@ -1951,18 +2054,20 @@ func exportStillInternal(
 				Probe:         probe,
 				TargetT:       t,
 				Deint:         deint,
-				Preset:        preset,
-				Ext:           ext,
-				Channel:       channel,
-				Event:         event,
-				EncArgs:       append([]string{}, encArgs...),
-				DispW:         dispW,
-				DispH:         dispH,
-				TargetW:       targetW,
-				TargetH:       targetH,
-				SuppressLogos: suppressLogos,
-				CropBox:       cropBox,
-				AribASS:       aribASS,
+				Preset:         preset,
+				UpscaleMethod:  upscaleMethod,
+				UpscaleEnabled: upscaleEnabled,
+				Ext:            ext,
+				Channel:        channel,
+				Event:          event,
+				EncArgs:        append([]string{}, encArgs...),
+				DispW:          dispW,
+				DispH:          dispH,
+				TargetW:        targetW,
+				TargetH:        targetH,
+				SuppressLogos:  suppressLogos,
+				CropBox:        cropBox,
+				AribASS:        aribASS,
 				NicoASS:       nicoASS,
 				FilePath:      outPath,
 				DT:            dt,
@@ -1982,7 +2087,7 @@ func exportStillInternal(
 		preSS = math.Max(0, targetStart-2.0)
 		relSS = math.Max(0, targetStart-preSS)
 	}
-	chain := buildStillFilterChain(preset, deint, targetW, targetH, false)
+	chain := buildStillFilterChainWithMethod(preset, deint, targetW, targetH, false, cpuScaleMethod)
 	if suppressLogos {
 		if boxes := ResolveCornerLogoBoxes(channel, probe, deint); len(boxes) > 0 {
 			scaledBoxes := scaleImageRects(boxes, dispW, dispH, targetW, targetH)

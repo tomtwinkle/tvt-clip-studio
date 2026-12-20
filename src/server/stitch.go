@@ -1252,6 +1252,17 @@ func buildBlendWeightMask(w, h int, suppressLogos bool) []float32 {
 }
 
 // ExportStitch combines a scrolling camera cut [startSec, endSec] into one seamless panorama image.
+func buildStitchPostFilter(preset, upscaleMethod string, outW, outH, targetW, targetH int) string {
+	var parts []string
+	if targetW > 0 && targetH > 0 && (targetW != outW || targetH != outH) {
+		parts = append(parts, fmt.Sprintf("scale=w=%d:h=%d:flags=%s", targetW, targetH, ffmpegScaleFlagsForMethod(upscaleMethod)))
+	}
+	if preset == "sharp_deblock" {
+		parts = append(parts, "cas=strength=0.30")
+	}
+	return strings.Join(parts, ",")
+}
+
 func ExportStitch(
 	baseDir string,
 	probe MediaProbe,
@@ -1674,18 +1685,26 @@ func ExportStitch(
 		}
 	}
 
-	useAI := (preset == "anime_ai" || preset == "live_ai") && max(outW, outH) <= 5000
+	upscaleEnabled := cfg.StitchUpscale
+	upscaleScale := NormalizeUpscaleScale(cfg.UpscaleScale)
+	upscaleMethod := NormalizeUpscaleMethod(cfg.UpscaleMethod)
+	targetW, targetH := calcUpscaleDimsWithMax(outW, outH, upscaleEnabled, upscaleScale, 12000)
+	wantAI := preset == "anime_ai" || preset == "live_ai" || (upscaleEnabled && IsRealESRGANUpscaleMethod(upscaleMethod))
+	useAI := wantAI && max(outW, outH) <= 5000
 	if useAI {
 		aiPNG := filepath.Join(tmpWorkDir, "stitched_ai.png")
-		if runVulkanESRGAN(baseDir, workPNG, aiPNG, preset, outW, outH) {
+		if runVulkanESRGANWithMethod(baseDir, workPNG, aiPNG, preset, upscaleMethod, upscaleEnabled, targetW, targetH) {
 			workPNG = aiPNG
 		} else {
 			useAI = false
 		}
-	} else if preset == "sharp_deblock" {
-		sharpPNG := filepath.Join(tmpWorkDir, "stitched_sharp.png")
-		if err := runFFmpeg("-i", workPNG, "-vf", "cas=strength=0.30", "-c:v", "png", "-compression_level", "1", sharpPNG); err == nil {
-			workPNG = sharpPNG
+	}
+	if !useAI {
+		if vf := buildStitchPostFilter(preset, upscaleMethod, outW, outH, targetW, targetH); vf != "" {
+			postPNG := filepath.Join(tmpWorkDir, "stitched_post.png")
+			if err := runFFmpeg("-i", workPNG, "-vf", vf, "-c:v", "png", "-compression_level", "1", postPNG); err == nil {
+				workPNG = postPNG
+			}
 		}
 	}
 

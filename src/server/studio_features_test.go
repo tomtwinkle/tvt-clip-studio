@@ -1184,3 +1184,98 @@ func TestCalcUpscale4KAndScalingHelpers(t *testing.T) {
 		t.Fatalf("unexpected scaledRects: %+v", rects)
 	}
 }
+
+func TestUpscaleDimsMethodsESRGANAndStitchPostFilter(t *testing.T) {
+	// General scale math (disabled, 4k, 1.5x, 2x, 3x, 4x, proportional maxSide cap)
+	dimCases := []struct {
+		w, h    int
+		enabled bool
+		scale   string
+		maxSide int
+		wantW   int
+		wantH   int
+	}{
+		{1920, 1080, false, "2x", 7680, 1920, 1080},
+		{1920, 1080, true, "4k", 7680, 3840, 2160},
+		{1440, 1080, true, "4k", 7680, 2880, 2160},
+		{1920, 1080, true, "1.5x", 7680, 2880, 1620},
+		{1920, 1080, true, "2x", 7680, 3840, 2160},
+		{1920, 1080, true, "3x", 7680, 5760, 3240},
+		{1920, 1080, true, "4x", 7680, 7680, 4320},
+		{3840, 2160, true, "4x", 7680, 7680, 4320},
+		{7680, 4320, true, "2x", 7680, 7680, 4320},
+		{4000, 1000, true, "4x", 12000, 12000, 3000},
+		{1920, 1080, true, "unknown", 7680, 3840, 2160},
+	}
+	for _, tc := range dimCases {
+		gotW, gotH := calcUpscaleDimsWithMax(tc.w, tc.h, tc.enabled, tc.scale, tc.maxSide)
+		if gotW != tc.wantW || gotH != tc.wantH {
+			t.Errorf("calcUpscaleDimsWithMax(%d,%d,%v,%q,%d) = (%d,%d), want (%d,%d)",
+				tc.w, tc.h, tc.enabled, tc.scale, tc.maxSide, gotW, gotH, tc.wantW, tc.wantH)
+		}
+	}
+	if gotW, gotH := calcUpscaleDims(1920, 1080, true, "2x"); gotW != 3840 || gotH != 2160 {
+		t.Errorf("calcUpscaleDims(2x) = (%d,%d), want (3840,2160)", gotW, gotH)
+	}
+
+	// FFmpeg scale flags and filter chain method wiring
+	if f := ffmpegScaleFlagsForMethod("spline"); f != "spline+accurate_rnd+full_chroma_int" {
+		t.Errorf("spline flags = %q", f)
+	}
+	if f := ffmpegScaleFlagsForMethod("bicubic"); f != "bicubic+accurate_rnd+full_chroma_int" {
+		t.Errorf("bicubic flags = %q", f)
+	}
+	if f := ffmpegScaleFlagsForMethod("unknown"); f != "lanczos+accurate_rnd+full_chroma_int" {
+		t.Errorf("default flags = %q", f)
+	}
+	chainSpline := buildStillFilterChainWithMethod("pure", "none", 3840, 2160, false, "spline")
+	if !strings.Contains(chainSpline, "flags=spline+accurate_rnd+full_chroma_int") {
+		t.Errorf("expected spline flag in %q", chainSpline)
+	}
+	chainSharp := buildStillFilterChainWithMethod("sharp_deblock", "none", 3840, 2160, false, "bicubic")
+	if !strings.Contains(chainSharp, "flags=bicubic+accurate_rnd+full_chroma_int") || !strings.Contains(chainSharp, "cas=strength=0.30") {
+		t.Errorf("unexpected sharp bicubic chain: %q", chainSharp)
+	}
+	chainAI := buildStillFilterChainWithMethod("anime_ai", "none", 1920, 1080, true, "bicubic")
+	if !strings.Contains(chainAI, "flags=lanczos+accurate_rnd+full_chroma_int") {
+		t.Errorf("forAI chain should keep lanczos flag: %q", chainAI)
+	}
+
+	// ESRGAN model/scale/tiling selection
+	esrCases := []struct {
+		preset string
+		method string
+		en     bool
+		model  string
+		scale  string
+		tile   bool
+	}{
+		{"pure", "realesrgan_anime", true, "realesr-animevideov3-x2", "2", false},
+		{"pure", "realesrgan_x4plus_anime", true, "realesrgan-x4plus-anime", "4", true},
+		{"fast_deblock", "realesrgan_x4plus", true, "realesrgan-x4plus", "4", true},
+		{"live_ai", "lanczos", true, "realesrgan-x4plus", "4", true},
+		{"anime_ai", "realesrgan_x4plus_anime", false, "realesr-animevideov3-x2", "2", false},
+		{"live_ai", "realesrgan_anime", false, "realesrgan-x4plus", "4", true},
+	}
+	for _, tc := range esrCases {
+		m, s, tile := resolveESRGANModelAndScale(tc.preset, tc.method, tc.en)
+		if m != tc.model || s != tc.scale || tile != tc.tile {
+			t.Errorf("resolveESRGANModelAndScale(%q,%q,%v) = (%q,%q,%v), want (%q,%q,%v)",
+				tc.preset, tc.method, tc.en, m, s, tile, tc.model, tc.scale, tc.tile)
+		}
+	}
+
+	// Stitch post filter
+	if vf := buildStitchPostFilter("pure", "lanczos", 1920, 1080, 1920, 1080); vf != "" {
+		t.Errorf("expected empty stitch filter for no-op pure, got %q", vf)
+	}
+	if vf := buildStitchPostFilter("pure", "spline", 1920, 1080, 3840, 2160); vf != "scale=w=3840:h=2160:flags=spline+accurate_rnd+full_chroma_int" {
+		t.Errorf("unexpected stitch scale filter: %q", vf)
+	}
+	if vf := buildStitchPostFilter("sharp_deblock", "bicubic", 1920, 1080, 3840, 2160); vf != "scale=w=3840:h=2160:flags=bicubic+accurate_rnd+full_chroma_int,cas=strength=0.30" {
+		t.Errorf("unexpected stitch sharp+scale filter: %q", vf)
+	}
+	if vf := buildStitchPostFilter("sharp_deblock", "lanczos", 1920, 1080, 1920, 1080); vf != "cas=strength=0.30" {
+		t.Errorf("unexpected stitch sharp-only filter: %q", vf)
+	}
+}

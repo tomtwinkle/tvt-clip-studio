@@ -459,3 +459,64 @@ func TestEnhanceQueue_AsyncUpgradeFallbackAndDeletedFile(t *testing.T) {
 		t.Errorf("owned temp TS for deleted file must be removed")
 	}
 }
+
+func TestEnhanceQueue_ForwardsUpscaleMethodAndEnabled(t *testing.T) {
+	dir := t.TempDir()
+	img := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	var pbuf bytes.Buffer
+	if err := png.Encode(&pbuf, img); err != nil {
+		t.Fatalf("png encode failed: %v", err)
+	}
+	outPath := filepath.Join(dir, "up_method.png")
+	if err := os.WriteFile(outPath, pbuf.Bytes(), 0644); err != nil {
+		t.Fatalf("write out failed: %v", err)
+	}
+
+	var gotMethod string
+	var gotEnabled bool
+	var gotW, gotH int
+	called := make(chan struct{}, 1)
+
+	eq := NewEnhanceQueue(nil, nil, func(_ EnhanceJob, _ int64, _ float64) {
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+	})
+	eq.extractFn = func(_ MediaProbe, _, _ float64, _ string, outPNG string) error {
+		return os.WriteFile(outPNG, pbuf.Bytes(), 0644)
+	}
+	eq.upscaleWithMethodFn = func(_, _, _, upscaleMethod string, upscaleEnabled bool, dispW, dispH int) (*image.NRGBA, bool) {
+		gotMethod = upscaleMethod
+		gotEnabled = upscaleEnabled
+		gotW, gotH = dispW, dispH
+		return image.NewNRGBA(image.Rect(0, 0, dispW, dispH)), true
+	}
+
+	if !eq.Enqueue(EnhanceJob{
+		TempDir:        dir,
+		Probe:          MediaProbe{SrcWidth: 16, SrcHeight: 16},
+		Preset:         "pure",
+		UpscaleMethod:  "realesrgan_x4plus_anime",
+		UpscaleEnabled: true,
+		Ext:            "png",
+		DispW:          16,
+		DispH:          16,
+		TargetW:        32,
+		TargetH:        32,
+		FilePath:       outPath,
+		DT:             time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}) {
+		t.Fatal("failed to enqueue enhance job")
+	}
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for enhance job completion")
+	}
+	eq.Stop(5 * time.Second)
+
+	if gotMethod != "realesrgan_x4plus_anime" || !gotEnabled || gotW != 32 || gotH != 32 {
+		t.Fatalf("unexpected upscaleWithMethod args: method=%q enabled=%v size=%dx%d", gotMethod, gotEnabled, gotW, gotH)
+	}
+}

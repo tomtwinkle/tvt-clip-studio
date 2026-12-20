@@ -173,9 +173,11 @@ type EnhanceJob struct {
 	OwnsTS        bool
 	Probe         MediaProbe
 	TargetT       float64
-	Deint         string
-	Preset        string
-	Ext           string
+	Deint          string
+	Preset         string
+	UpscaleMethod  string
+	UpscaleEnabled bool
+	Ext            string
 	Channel       string
 	Event         string
 	EncArgs       []string
@@ -201,8 +203,9 @@ type EnhanceQueue struct {
 	metaQueue  *MetaWriteQueue
 	localAI    *LocalAIManager
 	onEnhanced func(job EnhanceJob, sizeBytes int64, elapsedSec float64)
-	extractFn  func(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string) error
-	upscaleFn  func(baseDir, inPNG, preset string, dispW, dispH int) (*image.NRGBA, bool)
+	extractFn           func(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string) error
+	upscaleFn           func(baseDir, inPNG, preset string, dispW, dispH int) (*image.NRGBA, bool)
+	upscaleWithMethodFn func(baseDir, inPNG, preset, upscaleMethod string, upscaleEnabled bool, dispW, dispH int) (*image.NRGBA, bool)
 	wg         sync.WaitGroup
 	once       sync.Once
 	mu         sync.Mutex
@@ -220,7 +223,7 @@ func NewEnhanceQueue(
 		localAI:    localAI,
 		onEnhanced: onEnhanced,
 		extractFn:  extractFrameToPNG,
-		upscaleFn:  runVulkanESRGANImage,
+		upscaleFn:  nil,
 	}
 	q.wg.Add(1)
 	go q.worker()
@@ -330,11 +333,6 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 	if extractFn == nil {
 		extractFn = extractFrameToPNG
 	}
-	upscaleFn := q.upscaleFn
-	if upscaleFn == nil {
-		upscaleFn = runVulkanESRGANImage
-	}
-
 	basePNG := filepath.Join(tmpDir, "base.png")
 	srcW, srcH := job.Probe.SrcWidth, job.Probe.SrcHeight
 	if srcW <= 0 || srcH <= 0 {
@@ -349,7 +347,16 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 	if outTargetW <= 0 || outTargetH <= 0 {
 		outTargetW, outTargetH = job.DispW, job.DispH
 	}
-	workImg, ok := upscaleFn(job.BaseDir, basePNG, job.Preset, outTargetW, outTargetH)
+	var workImg *image.NRGBA
+	var ok bool
+	switch {
+	case q.upscaleWithMethodFn != nil:
+		workImg, ok = q.upscaleWithMethodFn(job.BaseDir, basePNG, job.Preset, job.UpscaleMethod, job.UpscaleEnabled, outTargetW, outTargetH)
+	case q.upscaleFn != nil:
+		workImg, ok = q.upscaleFn(job.BaseDir, basePNG, job.Preset, outTargetW, outTargetH)
+	default:
+		workImg, ok = runVulkanESRGANImageWithMethod(job.BaseDir, basePNG, job.Preset, job.UpscaleMethod, job.UpscaleEnabled, outTargetW, outTargetH)
+	}
 	if !ok || workImg == nil {
 		fallbackMeta()
 		return

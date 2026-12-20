@@ -599,6 +599,18 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 		if _, has := body["upscale4K"]; has {
 			s.cfg.Upscale4K = jsonBool(body, "upscale4K", s.cfg.Upscale4K)
 		}
+		if _, has := body["upscaleScale"]; has {
+			s.cfg.UpscaleScale = NormalizeUpscaleScale(jsonStr(body, "upscaleScale", s.cfg.UpscaleScale))
+		}
+		if _, has := body["upscaleMethod"]; has {
+			s.cfg.UpscaleMethod = NormalizeUpscaleMethod(jsonStr(body, "upscaleMethod", s.cfg.UpscaleMethod))
+		}
+		if _, has := body["autoCaptureUpscale"]; has {
+			s.cfg.AutoCaptureUpscale = jsonBool(body, "autoCaptureUpscale", s.cfg.AutoCaptureUpscale)
+		}
+		if _, has := body["stitchUpscale"]; has {
+			s.cfg.StitchUpscale = jsonBool(body, "stitchUpscale", s.cfg.StitchUpscale)
+		}
 		if _, has := body["enableWebCharacterSearch"]; has {
 			s.cfg.EnableWebCharacterSearch = jsonBool(body, "enableWebCharacterSearch", s.cfg.EnableWebCharacterSearch)
 		}

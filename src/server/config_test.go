@@ -24,7 +24,7 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	if def.StillCopyClipboard {
 		t.Errorf("StillCopyClipboard default must be false so instant capture never overwrites clipboard unexpectedly")
 	}
-	if !def.SuppressLogos || !def.EnableWebCharacterSearch || !def.AutoFetchNicoComments || def.SubtitleFontSize != 64 || def.SubtitleBgOpacity != 0.68 || def.InstantCaptureMode != "single" {
+	if !def.SuppressLogos || def.Upscale4K || def.UpscaleScale != "4k" || def.UpscaleMethod != "lanczos" || def.AutoCaptureUpscale || def.StitchUpscale || !def.EnableWebCharacterSearch || !def.AutoFetchNicoComments || def.SubtitleFontSize != 64 || def.SubtitleBgOpacity != 0.68 || def.InstantCaptureMode != "single" {
 		t.Errorf("unexpected new default settings: %+v", def)
 	}
 
@@ -110,14 +110,58 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	clamped.AutoCaptureSceneThresh = 15.5
 	clamped.CaptureDelayMs = 250
 	clamped.InstantCaptureMode = "with_sub_nico"
+	clamped.Upscale4K = true
+	clamped.UpscaleScale = "x2"
+	clamped.UpscaleMethod = "realesrgan-x4plus-anime"
+	clamped.AutoCaptureUpscale = true
+	clamped.StitchUpscale = true
 	if err := SaveIniConfig(baseDir, iniFile, clamped); err != nil {
 		t.Fatalf("SaveIniConfig: %v", err)
 	}
 	reloaded := LoadIniConfig(baseDir, iniFile)
 	if reloaded.RingBufferMB != 8192 || reloaded.LocalAIMode != "openai_api" || reloaded.LocalAIEndpoint != "http://127.0.0.1:8080" || !reloaded.IncludeSceneInFilename ||
 		reloaded.AutoCaptureIntervalMs != 1500 || reloaded.AutoCaptureDuplicateThresh != 4.25 || reloaded.AutoCaptureSceneThresh != 15.5 || reloaded.CaptureDelayMs != 250 ||
-		reloaded.InstantCaptureMode != "with_sub_nico" {
+		reloaded.InstantCaptureMode != "with_sub_nico" ||
+		!reloaded.Upscale4K || reloaded.UpscaleScale != "2x" || reloaded.UpscaleMethod != "realesrgan_x4plus_anime" || !reloaded.AutoCaptureUpscale || !reloaded.StitchUpscale {
 		t.Fatalf("round-trip mismatch: %+v", reloaded)
+	}
+
+	// Upscale scale/method normalization aliases
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"1.5", "1.5x"},
+		{"x2", "2x"},
+		{"3X", "3x"},
+		{"4", "4x"},
+		{"2160p", "4k"},
+		{"unknown", "4k"},
+	} {
+		if got := NormalizeUpscaleScale(tc.in); got != tc.want {
+			t.Errorf("NormalizeUpscaleScale(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"spline", "spline"},
+		{"BICUBIC", "bicubic"},
+		{"esrgan_anime", "realesrgan_anime"},
+		{"anime_ai", "realesrgan_anime"},
+		{"realesrgan-x4plus-anime", "realesrgan_x4plus_anime"},
+		{"x4plus_anime", "realesrgan_x4plus_anime"},
+		{"live_ai", "realesrgan_x4plus"},
+		{"realesrgan_general", "realesrgan_x4plus"},
+		{"bogus", "lanczos"},
+	} {
+		if got := NormalizeUpscaleMethod(tc.in); got != tc.want {
+			t.Errorf("NormalizeUpscaleMethod(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if !IsRealESRGANUpscaleMethod("realesrgan_anime") || !IsRealESRGANUpscaleMethod("realesrgan_x4plus_anime") || !IsRealESRGANUpscaleMethod("realesrgan_x4plus") || IsRealESRGANUpscaleMethod("lanczos") || IsRealESRGANUpscaleMethod("spline") || IsRealESRGANUpscaleMethod("bicubic") {
+		t.Errorf("IsRealESRGANUpscaleMethod returned unexpected result")
 	}
 
 	// NormalizeInstantCaptureMode cases

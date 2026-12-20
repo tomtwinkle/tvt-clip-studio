@@ -50,6 +50,10 @@ type StudioConfig struct {
 	CatalogDBPath              string  `json:"catalogDbPath"`
 	SuppressLogos              bool    `json:"suppressLogos"`
 	Upscale4K                  bool    `json:"upscale4K"`
+	UpscaleScale               string  `json:"upscaleScale"`
+	UpscaleMethod              string  `json:"upscaleMethod"`
+	AutoCaptureUpscale         bool    `json:"autoCaptureUpscale"`
+	StitchUpscale              bool    `json:"stitchUpscale"`
 	EnableWebCharacterSearch   bool    `json:"enableWebCharacterSearch"`
 	NicoCommentsDir            string  `json:"nicoCommentsDir"`
 	NicoJKLogDir               string  `json:"nicoJKLogDir"`
@@ -74,6 +78,47 @@ func NormalizeInstantCaptureMode(mode string) string {
 		return m
 	}
 	return "single"
+}
+
+func NormalizeUpscaleScale(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1.5", "1.5x", "x1.5":
+		return "1.5x"
+	case "2", "2x", "x2":
+		return "2x"
+	case "3", "3x", "x3":
+		return "3x"
+	case "4", "4x", "x4":
+		return "4x"
+	default:
+		return "4k"
+	}
+}
+
+func NormalizeUpscaleMethod(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "spline":
+		return "spline"
+	case "bicubic":
+		return "bicubic"
+	case "realesrgan_anime", "esrgan_anime", "anime_ai":
+		return "realesrgan_anime"
+	case "realesrgan_x4plus_anime", "x4plus_anime", "realesrgan-x4plus-anime":
+		return "realesrgan_x4plus_anime"
+	case "realesrgan_x4plus", "realesrgan_general", "realesrgan", "live_ai":
+		return "realesrgan_x4plus"
+	default:
+		return "lanczos"
+	}
+}
+
+func IsRealESRGANUpscaleMethod(raw string) bool {
+	switch NormalizeUpscaleMethod(raw) {
+	case "realesrgan_anime", "realesrgan_x4plus_anime", "realesrgan_x4plus":
+		return true
+	default:
+		return false
+	}
 }
 
 var validFolderStructures = map[string]bool{
@@ -142,6 +187,10 @@ func defaultConfig(baseDir string) StudioConfig {
 		CatalogDBPath:              filepath.Join(baseDir, "Data", "catalog.duckdb"),
 		SuppressLogos:              true,
 		Upscale4K:                  false,
+		UpscaleScale:               "4k",
+		UpscaleMethod:              "lanczos",
+		AutoCaptureUpscale:         false,
+		StitchUpscale:              false,
 		EnableWebCharacterSearch:   true,
 		NicoCommentsDir:            filepath.Join(baseDir, "Data", "NicoComments"),
 		NicoJKLogDir:               "",
@@ -327,6 +376,18 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 	if v, ok := kv["Upscale4K"]; ok {
 		cfg.Upscale4K = parseIniBool(v, false)
 	}
+	if v, ok := kv["UpscaleScale"]; ok {
+		cfg.UpscaleScale = NormalizeUpscaleScale(v)
+	}
+	if v, ok := kv["UpscaleMethod"]; ok {
+		cfg.UpscaleMethod = NormalizeUpscaleMethod(v)
+	}
+	if v, ok := kv["AutoCaptureUpscale"]; ok {
+		cfg.AutoCaptureUpscale = parseIniBool(v, false)
+	}
+	if v, ok := kv["StitchUpscale"]; ok {
+		cfg.StitchUpscale = parseIniBool(v, false)
+	}
 	if v, ok := kv["EnableWebCharacterSearch"]; ok {
 		cfg.EnableWebCharacterSearch = parseIniBool(v, true)
 	}
@@ -427,7 +488,7 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"CustomSubdirTemplate", "CustomFilenameTemplate",
 		"EmbedSearchMetadata", "IncludeSceneInFilename",
 		"AutoLocalAIMetadata", "LocalAIMode", "LocalAIEndpoint", "LocalAIModel", "LocalAIIdleSec",
-		"SuppressLogos", "Upscale4K", "EnableWebCharacterSearch", "NicoCommentsDir", "NicoJKLogDir", "AutoFetchNicoComments", "SubtitlesDir",
+		"SuppressLogos", "Upscale4K", "UpscaleScale", "UpscaleMethod", "AutoCaptureUpscale", "StitchUpscale", "EnableWebCharacterSearch", "NicoCommentsDir", "NicoJKLogDir", "AutoFetchNicoComments", "SubtitlesDir",
 		"SubtitleFontName", "SubtitleFontSize", "SubtitleFontColor", "SubtitleBgOpacity", "InstantCaptureMode",
 		"CatalogDBPath",
 	}
@@ -464,6 +525,10 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"LocalAIIdleSec":                strconv.Itoa(max(30, min(1800, cfg.LocalAIIdleSec))),
 		"SuppressLogos":                 bool01(cfg.SuppressLogos),
 		"Upscale4K":                     bool01(cfg.Upscale4K),
+		"UpscaleScale":                  NormalizeUpscaleScale(cfg.UpscaleScale),
+		"UpscaleMethod":                 NormalizeUpscaleMethod(cfg.UpscaleMethod),
+		"AutoCaptureUpscale":            bool01(cfg.AutoCaptureUpscale),
+		"StitchUpscale":                 bool01(cfg.StitchUpscale),
 		"EnableWebCharacterSearch":      bool01(cfg.EnableWebCharacterSearch),
 		"NicoCommentsDir":               cfg.NicoCommentsDir,
 		"NicoJKLogDir":                  cfg.NicoJKLogDir,

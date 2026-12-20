@@ -593,7 +593,30 @@
                 <label><input type="checkbox" id="cfgSuppressLogos" checked /> 画面四隅の放送局ロゴ・透かしを自動軽減 (静止画・パノラマ・GIF・動画に適用)</label>
               </div>
               <div class="check-row">
-                <label><input type="checkbox" id="cfgUpscale4K" /> 保存時に静止画を4K (3840×2160) にアップスケールする (スタジオ・即座に画像保存に適用)</label>
+                <label><input type="checkbox" id="cfgUpscale4K" /> 保存時に静止画をアップスケールする (スタジオ・即座に画像保存 [V] に適用)</label>
+              </div>
+              <div class="form-2col">
+                <div class="form-row">
+                  <label for="cfgUpscaleScale">アップスケール倍率</label>
+                  <select id="cfgUpscaleScale">
+                    <option value="4k" selected>4K (3840×2160 枠内)</option>
+                    <option value="1.5x">1.5倍 (×1.5)</option>
+                    <option value="2x">2倍 (×2)</option>
+                    <option value="3x">3倍 (×3)</option>
+                    <option value="4x">4倍 (×4)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="cfgUpscaleMethod">アップスケール方式</label>
+                  <select id="cfgUpscaleMethod">
+                    <option value="lanczos" selected>FFmpeg Lanczos (標準・高精細)</option>
+                    <option value="spline">FFmpeg Spline (リンギング抑制)</option>
+                    <option value="bicubic">FFmpeg Bicubic (高速・滑らか)</option>
+                    <option value="realesrgan_anime">Real-ESRGAN アニメ高速 v3-x2 (GPU超解像)</option>
+                    <option value="realesrgan_x4plus_anime">Real-ESRGAN アニメ高精細 x4plus-anime (GPU超解像)</option>
+                    <option value="realesrgan_x4plus">Real-ESRGAN 汎用 x4plus (GPU超解像)</option>
+                  </select>
+                </div>
               </div>
               <div class="form-row">
                 <label for="cfgCaptureDelayMs">ライブキャプチャ遅延 (ms / 50〜3000)</label>
@@ -649,6 +672,9 @@
               </div>
               <div class="check-row">
                 <label><input type="checkbox" id="stitchAutoCrop" checked /> 結合後の端の欠けを自動トリミング</label>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="cfgStitchUpscale" /> パノラマ結合にもアップスケールを適用 (非AIプリセット含む・倍率/方式は共通設定を使用)</label>
               </div>
             </div>
           </div>
@@ -869,6 +895,9 @@
               </div>
               <div class="check-row">
                 <label><input type="checkbox" id="cfgAutoSkipBlack" checked /> 暗転 (黒画面) を自動スキップ</label>
+              </div>
+              <div class="check-row">
+                <label><input type="checkbox" id="cfgAutoCaptureUpscale" /> 自動連続キャプチャにもアップスケールを適用 (倍率/方式は共通設定を使用)</label>
               </div>
               <div class="form-2col">
                 <div class="form-row">
