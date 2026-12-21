@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,6 +29,25 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 		if deint == "" {
 			deint = "bwdif60"
 		}
+		dir := 0
+		if d, dErr := strconv.Atoi(r.URL.Query().Get("dir")); dErr == nil {
+			if d < 0 {
+				dir = -1
+			} else if d > 0 {
+				dir = 1
+			}
+		}
+		stepSec, _ := strconv.ParseFloat(r.URL.Query().Get("step"), 64)
+		opts := FrameFetchOpts{
+			Dir:     dir,
+			Mode:    strings.TrimSpace(r.URL.Query().Get("mode")),
+			StepSec: stepSec,
+		}
+		if r.URL.Query().Get("prefetch") == "1" {
+			s.frameCache.PrefetchAround(st.Probe, t, deint, opts)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		fmtName := r.URL.Query().Get("fmt")
 		var data []byte
 		var actualT float64
@@ -35,9 +56,12 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 			data, actualT, err = s.frameCache.GetFramePNG(st.Probe, t, deint)
 			ctype = "image/png"
 		} else {
-			data, actualT, err = s.frameCache.GetFrameJPEG(st.Probe, t, deint)
+			data, actualT, err = s.frameCache.GetFrameJPEGWithOptions(r.Context(), st.Probe, t, deint, opts)
 		}
 		if err != nil {
+			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				return
+			}
 			http.Error(w, err.Error(), 500)
 			return
 		}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type MediaProbe struct {
@@ -979,16 +981,10 @@ func BuildFFmpegDeintFilter(deint string) string {
 
 func BuildPreviewDeintFilter(deint string) string {
 	switch deint {
-	case "bwdif60":
+	case "bwdif60", "estdif60":
 		return "bwdif=mode=send_field:parity=auto:deint=all"
-	case "bwdif30":
+	case "bwdif30", "estdif", "ivtc24":
 		return "bwdif=mode=send_frame:parity=auto:deint=all"
-	case "estdif":
-		return "estdif=mode=frame:parity=auto:deint=all"
-	case "estdif60":
-		return "estdif=mode=field:parity=auto:deint=all"
-	case "ivtc24":
-		return "fieldmatch=order=auto:combmatch=full"
 	default:
 		return "null"
 	}
@@ -1098,64 +1094,175 @@ type cachedFrame struct {
 	actT float64
 }
 
+// FrameFetchOpts carries optional directional and stepping hints for preview frame decoding.
+type FrameFetchOpts struct {
+	Dir     int     // -1 backward, 0 neutral, +1 forward
+	Mode    string  // "", "step", "jump", "scrub"
+	StepSec float64 // optional jump step in seconds (e.g., +1.0, -1.0, +10.0)
+}
+
+type frameStreamJob struct {
+	path     string
+	vpid     int
+	deint    string
+	startIdx int
+	endIdx   int
+
+	mu      sync.Mutex
+	notify  chan struct{} // closed and swapped on every decoded frame; stays closed when done
+	done    bool
+	err     error
+	lastIdx int
+	waiters int
+	cancel  context.CancelFunc
+	bg      bool
+}
+
 type FrameCache struct {
 	mu      sync.Mutex
 	maxSize int
-	items   map[frameKey]int
-	order   []cachedFrame
+	items   map[frameKey]*list.Element
+	order   *list.List // front = oldest (LRU), back = newest (MRU)
+
+	bgCtx       context.Context
+	bgCancel    context.CancelFunc
+	jobsMu      sync.Mutex
+	activeJobs  []*frameStreamJob
+	prefetchSem chan struct{}
 }
 
 func NewFrameCache(maxSize int) *FrameCache {
 	if maxSize <= 0 {
-		maxSize = 180
+		maxSize = 600
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &FrameCache{
-		maxSize: maxSize,
-		items:   make(map[frameKey]int, maxSize),
-		order:   make([]cachedFrame, 0, maxSize),
+		maxSize:     maxSize,
+		items:       make(map[frameKey]*list.Element, maxSize),
+		order:       list.New(),
+		bgCtx:       bgCtx,
+		bgCancel:    bgCancel,
+		prefetchSem: make(chan struct{}, 2),
+	}
+}
+
+func (fc *FrameCache) Close() {
+	if fc == nil {
+		return
+	}
+	if fc.bgCancel != nil {
+		fc.bgCancel()
+	}
+	fc.cancelMatchingJobs(func(*frameStreamJob) bool { return true })
+}
+
+func (fc *FrameCache) cancelMatchingJobs(match func(*frameStreamJob) bool) {
+	fc.jobsMu.Lock()
+	var toCancel []context.CancelFunc
+	for _, j := range fc.activeJobs {
+		if match(j) && j.cancel != nil {
+			toCancel = append(toCancel, j.cancel)
+		}
+	}
+	fc.jobsMu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
 	}
 }
 
 func (fc *FrameCache) Clear() {
+	fc.cancelMatchingJobs(func(*frameStreamJob) bool { return true })
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	fc.items = make(map[frameKey]int, fc.maxSize)
-	fc.order = fc.order[:0]
+	fc.items = make(map[frameKey]*list.Element, fc.maxSize)
+	fc.order.Init()
 }
 
 func (fc *FrameCache) ClearPath(path string) {
+	fc.cancelMatchingJobs(func(j *frameStreamJob) bool { return j.path == path })
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	var kept []cachedFrame
-	for _, it := range fc.order {
-		if it.key.path != path {
-			kept = append(kept, it)
+	for el := fc.order.Front(); el != nil; {
+		next := el.Next()
+		it := el.Value.(cachedFrame)
+		if it.key.path == path {
+			delete(fc.items, it.key)
+			fc.order.Remove(el)
 		}
+		el = next
 	}
-	fc.order = kept
-	fc.items = make(map[frameKey]int, len(kept))
-	for i, it := range fc.order {
-		fc.items[it.key] = i
-	}
+}
+
+func (fc *FrameCache) Has(k frameKey) bool {
+	fc.mu.Lock()
+	_, ok := fc.items[k]
+	fc.mu.Unlock()
+	return ok
 }
 
 func (fc *FrameCache) Get(k frameKey) ([]byte, float64, bool) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	idx, ok := fc.items[k]
+	el, ok := fc.items[k]
 	if !ok {
 		return nil, 0, false
 	}
-	item := fc.order[idx]
-	// Move to back
-	if idx != len(fc.order)-1 {
-		copy(fc.order[idx:], fc.order[idx+1:])
-		fc.order[len(fc.order)-1] = item
-		for i := idx; i < len(fc.order); i++ {
-			fc.items[fc.order[i].key] = i
+	fc.order.MoveToBack(el)
+	item := el.Value.(cachedFrame)
+	return item.jpg, item.actT, true
+}
+
+func (fc *FrameCache) getNearestInRange(base frameKey, targetIdx, maxDist int) ([]byte, float64, bool) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	k := base
+	k.idx = targetIdx
+	if el, ok := fc.items[k]; ok {
+		fc.order.MoveToBack(el)
+		item := el.Value.(cachedFrame)
+		return item.jpg, item.actT, true
+	}
+	for d := 1; d <= maxDist; d++ {
+		if targetIdx-d >= 0 {
+			k.idx = targetIdx - d
+			if el, ok := fc.items[k]; ok {
+				fc.order.MoveToBack(el)
+				item := el.Value.(cachedFrame)
+				return item.jpg, item.actT, true
+			}
+		}
+		k.idx = targetIdx + d
+		if el, ok := fc.items[k]; ok {
+			fc.order.MoveToBack(el)
+			item := el.Value.(cachedFrame)
+			return item.jpg, item.actT, true
 		}
 	}
-	return item.jpg, item.actT, true
+	return nil, 0, false
+}
+
+func (fc *FrameCache) putLocked(it cachedFrame) {
+	if el, ok := fc.items[it.key]; ok {
+		el.Value = it
+		fc.order.MoveToBack(el)
+		return
+	}
+	for fc.order.Len() >= fc.maxSize {
+		front := fc.order.Front()
+		if front == nil {
+			break
+		}
+		evict := front.Value.(cachedFrame)
+		delete(fc.items, evict.key)
+		fc.order.Remove(front)
+	}
+	fc.items[it.key] = fc.order.PushBack(it)
+}
+
+func (fc *FrameCache) Put(it cachedFrame) {
+	fc.mu.Lock()
+	fc.putLocked(it)
+	fc.mu.Unlock()
 }
 
 func (fc *FrameCache) PutBatch(batch []cachedFrame) {
@@ -1165,47 +1272,38 @@ func (fc *FrameCache) PutBatch(batch []cachedFrame) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	for _, it := range batch {
-		if idx, ok := fc.items[it.key]; ok {
-			fc.order[idx].jpg = it.jpg
-			fc.order[idx].actT = it.actT
-			continue
-		}
-		if len(fc.order) >= fc.maxSize {
-			evict := fc.order[0]
-			delete(fc.items, evict.key)
-			copy(fc.order[0:], fc.order[1:])
-			fc.order[len(fc.order)-1] = it
-			for i := 0; i < len(fc.order); i++ {
-				fc.items[fc.order[i].key] = i
-			}
-		} else {
-			fc.items[it.key] = len(fc.order)
-			fc.order = append(fc.order, it)
-		}
+		fc.putLocked(it)
 	}
 }
 
-func splitMJPEG(raw []byte) [][]byte {
+func extractCompleteMJPEGs(buf []byte) ([][]byte, []byte) {
 	var frames [][]byte
-	n := len(raw)
+	n := len(buf)
 	i := 0
 	for i+2 < n {
-		// Find SOI: FF D8
-		pos := bytes.Index(raw[i:], []byte{0xFF, 0xD8, 0xFF})
+		pos := bytes.Index(buf[i:], []byte{0xFF, 0xD8, 0xFF})
 		if pos < 0 {
-			break
+			if n-i > 2 {
+				return frames, buf[n-2:]
+			}
+			return frames, buf[i:]
 		}
 		start := i + pos
-		endRel := bytes.Index(raw[start+2:], []byte{0xFF, 0xD9})
+		endRel := bytes.Index(buf[start+2:], []byte{0xFF, 0xD9})
 		if endRel < 0 {
-			break
+			return frames, buf[start:]
 		}
 		end := start + 2 + endRel + 2
 		cp := make([]byte, end-start)
-		copy(cp, raw[start:end])
+		copy(cp, buf[start:end])
 		frames = append(frames, cp)
 		i = end
 	}
+	return frames, buf[i:]
+}
+
+func splitMJPEG(raw []byte) [][]byte {
+	frames, _ := extractCompleteMJPEGs(raw)
 	return frames
 }
 
@@ -1260,17 +1358,23 @@ func mjpegScaleFilter(prefix string, w, h int, flags string) string {
 	return scale
 }
 
-func runFFmpegPipe(args ...string) ([]byte, error) {
+func runFFmpegPipeContext(ctx context.Context, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fullArgs := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, args...)
-	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
+	cmdCtx, cancel := context.WithTimeout(ctx, defaultCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", fullArgs...)
+	cmd := exec.CommandContext(cmdCtx, "ffmpeg", fullArgs...)
 	hideCmdWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, context.Canceled
+		}
+		if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
 			return nil, fmt.Errorf("ffmpeg timed out after %v", defaultCmdTimeout)
 		}
 		return nil, fmt.Errorf("ffmpeg failed (%w): %s", err, summarizeFFmpegStderr(stderr.String(), 400))
@@ -1278,7 +1382,407 @@ func runFFmpegPipe(args ...string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-func (fc *FrameCache) GetFrameJPEG(p MediaProbe, t float64, deint string) ([]byte, float64, error) {
+func runFFmpegPipe(args ...string) ([]byte, error) {
+	return runFFmpegPipeContext(context.Background(), args...)
+}
+
+func (fc *FrameCache) removeActiveJob(job *frameStreamJob) {
+	fc.jobsMu.Lock()
+	for i, j := range fc.activeJobs {
+		if j == job {
+			fc.activeJobs = append(fc.activeJobs[:i], fc.activeJobs[i+1:]...)
+			break
+		}
+	}
+	fc.jobsMu.Unlock()
+}
+
+func (fc *FrameCache) findCoveringJob(path string, vpid int, deint string, targetIdx int) *frameStreamJob {
+	fc.jobsMu.Lock()
+	defer fc.jobsMu.Unlock()
+	for _, j := range fc.activeJobs {
+		if j.path == path && j.vpid == vpid && j.deint == deint && j.startIdx <= targetIdx && targetIdx < j.endIdx {
+			return j
+		}
+	}
+	return nil
+}
+
+func (fc *FrameCache) hasOverlappingJob(path string, vpid int, deint string, startIdx, endIdx int) bool {
+	fc.jobsMu.Lock()
+	defer fc.jobsMu.Unlock()
+	for _, j := range fc.activeJobs {
+		if j.path == path && j.vpid == vpid && j.deint == deint && j.startIdx <= startIdx && endIdx <= j.endIdx {
+			return true
+		}
+	}
+	return false
+}
+
+func (fc *FrameCache) cancelDistantIdleJobs(path string, vpid int, deint string, targetIdx int, maxDistFrames int) {
+	fc.jobsMu.Lock()
+	var toCancel []context.CancelFunc
+	for _, j := range fc.activeJobs {
+		if j.path != path || j.vpid != vpid || j.deint != deint {
+			continue
+		}
+		j.mu.Lock()
+		idle := j.waiters == 0
+		j.mu.Unlock()
+		if idle && (targetIdx < j.startIdx-maxDistFrames || targetIdx > j.endIdx+maxDistFrames) && j.cancel != nil {
+			toCancel = append(toCancel, j.cancel)
+		}
+	}
+	fc.jobsMu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
+	}
+}
+
+func (fc *FrameCache) startStreamingWindowJob(p MediaProbe, deint string, startIdx int, winDur, effFPS float64, bg bool) *frameStreamJob {
+	if fc.bgCtx == nil || fc.bgCtx.Err() != nil {
+		return nil
+	}
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	dur := math.Max(0.05, p.Duration)
+	seekRel := float64(startIdx) / effFPS
+	if seekRel >= dur-0.01 {
+		return nil
+	}
+	if winDur < 0.2 {
+		winDur = 0.2
+	}
+	endIdx := startIdx + max(1, int(math.Ceil(winDur*effFPS)))
+	lastValidIdx := max(0, int(math.Round((dur-0.01)*effFPS)))
+	preSS := math.Max(0, seekRel-0.9)
+	relSS := math.Max(0, seekRel-preSS)
+	vSpec := ffmpegStreamSpec(p, "video")
+	deintFlt := BuildPreviewDeintFilter(deint)
+	vf := mjpegScaleFilter(deintFlt, p.DisplayWidth, p.DisplayHeight, "fast_bilinear")
+
+	jobCtx, cancel := context.WithTimeout(fc.bgCtx, 10*time.Second)
+	args := []string{
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-analyzeduration", "2000000",
+		"-probesize", "3000000",
+		"-ss", fmt.Sprintf("%.3f", preSS),
+		"-i", p.Path,
+		"-ss", fmt.Sprintf("%.3f", relSS),
+		"-t", fmt.Sprintf("%.3f", winDur),
+		"-map", vSpec,
+		"-vf", vf,
+		"-an", "-sn",
+		"-strict", "unofficial",
+		"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "pipe:1",
+	}
+
+	initWaiters := 0
+	if !bg {
+		initWaiters = 1
+	}
+	job := &frameStreamJob{
+		path:     p.Path,
+		vpid:     p.VideoPID,
+		deint:    deint,
+		startIdx: startIdx,
+		endIdx:   endIdx,
+		notify:   make(chan struct{}),
+		lastIdx:  -1,
+		waiters:  initWaiters,
+		cancel:   cancel,
+		bg:       bg,
+	}
+
+	fc.jobsMu.Lock()
+	if fc.bgCtx.Err() != nil {
+		fc.jobsMu.Unlock()
+		cancel()
+		return nil
+	}
+	fc.activeJobs = append(fc.activeJobs, job)
+	fc.jobsMu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			fc.removeActiveJob(job)
+			if bg {
+				<-fc.prefetchSem
+			}
+		}()
+
+		cmd := exec.CommandContext(jobCtx, "ffmpeg", args...)
+		hideCmdWindow(cmd)
+		stdout, err := cmd.StdoutPipe()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err == nil {
+			err = cmd.Start()
+		}
+		if err != nil {
+			job.mu.Lock()
+			job.done = true
+			job.err = err
+			close(job.notify)
+			job.mu.Unlock()
+			return
+		}
+
+		readBuf := make([]byte, 64*1024)
+		var rem []byte
+		frameCount := 0
+		for {
+			n, rErr := stdout.Read(readBuf)
+			if n > 0 {
+				combined := append(rem, readBuf[:n]...)
+				frames, tail := extractCompleteMJPEGs(combined)
+				if len(tail) > 0 {
+					rem = make([]byte, len(tail))
+					copy(rem, tail)
+				} else {
+					rem = rem[:0]
+				}
+				if len(frames) > 0 {
+					highestIdx := -1
+					for _, jb := range frames {
+						rt := seekRel + float64(frameCount)/effFPS
+						fidx := startIdx + frameCount
+						if rt >= dur {
+							rt = dur - 0.01
+							fidx = lastValidIdx
+						}
+						fc.Put(cachedFrame{
+							key:  frameKey{path: p.Path, vpid: p.VideoPID, deint: deint, idx: fidx},
+							jpg:  jb,
+							actT: rt,
+						})
+						if fidx > highestIdx {
+							highestIdx = fidx
+						}
+						frameCount++
+					}
+					job.mu.Lock()
+					if highestIdx > job.lastIdx {
+						job.lastIdx = highestIdx
+					}
+					old := job.notify
+					job.notify = make(chan struct{})
+					close(old)
+					job.mu.Unlock()
+				}
+			}
+			if rErr != nil {
+				break
+			}
+		}
+
+		waitErr := cmd.Wait()
+		var jobErr error
+		if waitErr != nil && frameCount == 0 {
+			jobErr = fmt.Errorf("ffmpeg failed (%w): %s", waitErr, summarizeFFmpegStderr(stderr.String(), 400))
+		} else if frameCount == 0 && jobCtx.Err() != nil {
+			jobErr = jobCtx.Err()
+		}
+
+		job.mu.Lock()
+		job.done = true
+		job.err = jobErr
+		close(job.notify)
+		job.mu.Unlock()
+	}()
+
+	return job
+}
+
+func (fc *FrameCache) waitForJobFrame(ctx context.Context, job *frameStreamJob, key frameKey, targetIdx int, abortOnCancel, alreadyCounted bool) ([]byte, float64, bool, error) {
+	if job == nil {
+		return nil, 0, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !alreadyCounted {
+		job.mu.Lock()
+		job.waiters++
+		job.mu.Unlock()
+	}
+	defer func() {
+		job.mu.Lock()
+		if job.waiters > 0 {
+			job.waiters--
+		}
+		remaining := job.waiters
+		job.mu.Unlock()
+		if abortOnCancel && remaining == 0 && ctx.Err() != nil && !job.bg && job.cancel != nil {
+			job.cancel()
+		}
+	}()
+
+	for {
+		if jb, actT, ok := fc.Get(key); ok {
+			return jb, actT, true, nil
+		}
+		job.mu.Lock()
+		lastIdx := job.lastIdx
+		done := job.done
+		jobErr := job.err
+		ch := job.notify
+		job.mu.Unlock()
+
+		if lastIdx >= targetIdx {
+			if jb, actT, ok := fc.getNearestInRange(key, targetIdx, 2); ok {
+				return jb, actT, true, nil
+			}
+		}
+		if done {
+			if jb, actT, ok := fc.getNearestInRange(key, targetIdx, 3); ok {
+				return jb, actT, true, nil
+			}
+			return nil, 0, false, jobErr
+		}
+		select {
+		case <-ctx.Done():
+			return nil, 0, false, ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+func (fc *FrameCache) schedulePrefetchWindow(p MediaProbe, deint string, startIdx int, winDur, effFPS float64) {
+	if fc.bgCtx == nil || fc.bgCtx.Err() != nil {
+		return
+	}
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	dur := math.Max(0.05, p.Duration)
+	if float64(startIdx)/effFPS >= dur-0.02 {
+		return
+	}
+	endIdx := startIdx + max(1, int(math.Ceil(winDur*effFPS)))
+	lastValidIdx := max(0, int(math.Round((dur-0.01)*effFPS)))
+	chkEnd := min(endIdx-1, lastValidIdx)
+	if chkEnd < startIdx {
+		chkEnd = startIdx
+	}
+	chkMid := (startIdx + chkEnd) / 2
+	base := frameKey{path: p.Path, vpid: p.VideoPID, deint: deint}
+	kStart, kMid, kEnd := base, base, base
+	kStart.idx, kMid.idx, kEnd.idx = startIdx, chkMid, chkEnd
+	if fc.Has(kStart) && fc.Has(kMid) && fc.Has(kEnd) {
+		return
+	}
+	if fc.hasOverlappingJob(p.Path, p.VideoPID, deint, startIdx, min(endIdx, lastValidIdx+1)) {
+		return
+	}
+	select {
+	case fc.prefetchSem <- struct{}{}:
+		if job := fc.startStreamingWindowJob(p, deint, startIdx, winDur, effFPS, true); job == nil {
+			<-fc.prefetchSem
+		}
+	default:
+	}
+}
+
+func (fc *FrameCache) triggerReadAhead(p MediaProbe, t float64, deint string, effFPS float64, targetIdx int, winDur float64, leadFrames int, opts FrameFetchOpts) {
+	dur := math.Max(0.05, p.Duration)
+	winFrames := max(1, int(math.Ceil(winDur*effFPS)))
+	overlap := max(2, int(math.Round(0.15*effFPS)))
+	base := frameKey{path: p.Path, vpid: p.VideoPID, deint: deint}
+
+	if opts.Mode == "jump" && math.Abs(opts.StepSec) >= 0.45 && math.Abs(opts.StepSec) <= 2.5 {
+		nextT := t + opts.StepSec
+		if nextT >= 0 && nextT < dur-0.02 {
+			nextIdx := max(0, int(math.Round(nextT*effFPS)))
+			kNext := base
+			kNext.idx = nextIdx
+			if !fc.Has(kNext) {
+				if opts.StepSec > 0 {
+					fc.schedulePrefetchWindow(p, deint, max(0, nextIdx-overlap), winDur, effFPS)
+				} else {
+					lead := max(4, int(math.Round(0.25*effFPS)))
+					fc.schedulePrefetchWindow(p, deint, max(0, nextIdx-(winFrames-lead)), winDur, effFPS)
+				}
+			}
+		}
+		return
+	}
+	if opts.Mode == "scrub" {
+		return
+	}
+	if opts.Dir > 0 {
+		aheadIdx := targetIdx + leadFrames
+		if float64(aheadIdx)/effFPS < dur-0.02 {
+			kAhead := base
+			kAhead.idx = aheadIdx
+			if !fc.Has(kAhead) {
+				fc.schedulePrefetchWindow(p, deint, max(0, aheadIdx-overlap), winDur, effFPS)
+			}
+		}
+		return
+	}
+	if opts.Dir < 0 {
+		if targetIdx > 0 {
+			behindIdx := max(0, targetIdx-leadFrames)
+			kBehind := base
+			kBehind.idx = behindIdx
+			if !fc.Has(kBehind) {
+				fc.schedulePrefetchWindow(p, deint, max(0, behindIdx-winFrames+overlap), winDur, effFPS)
+			}
+		}
+		return
+	}
+	if t > dur-1.5 && targetIdx > 0 {
+		behindIdx := max(0, targetIdx-leadFrames)
+		kBehind := base
+		kBehind.idx = behindIdx
+		if !fc.Has(kBehind) {
+			fc.schedulePrefetchWindow(p, deint, max(0, behindIdx-winFrames+overlap), winDur, effFPS)
+		}
+		return
+	}
+	aheadIdx := targetIdx + leadFrames
+	if float64(aheadIdx)/effFPS < dur-0.02 {
+		kAhead := base
+		kAhead.idx = aheadIdx
+		if !fc.Has(kAhead) {
+			fc.schedulePrefetchWindow(p, deint, max(0, aheadIdx-overlap), winDur, effFPS)
+		}
+	}
+}
+
+func (fc *FrameCache) fetchSingleFrameFast(ctx context.Context, p MediaProbe, t float64, deint string, preLookback float64, analyzeDur, probeSize string) ([]byte, error) {
+	preSS := math.Max(0, t-preLookback)
+	relSS := math.Max(0, t-preSS)
+	vSpec := ffmpegStreamSpec(p, "video")
+	deintFlt := BuildPreviewDeintFilter(deint)
+	vf := mjpegScaleFilter(deintFlt, p.DisplayWidth, p.DisplayHeight, "fast_bilinear")
+	raw, err := runFFmpegPipeContext(ctx,
+		"-analyzeduration", analyzeDur,
+		"-probesize", probeSize,
+		"-ss", fmt.Sprintf("%.3f", preSS),
+		"-i", p.Path,
+		"-ss", fmt.Sprintf("%.3f", relSS),
+		"-map", vSpec,
+		"-vf", vf,
+		"-frames:v", "1",
+		"-an", "-sn",
+		"-strict", "unofficial",
+		"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "pipe:1",
+	)
+	if err != nil {
+		return nil, err
+	}
+	jpegs := splitMJPEG(raw)
+	if len(jpegs) == 0 {
+		return nil, errors.New("single-frame decode returned no jpeg")
+	}
+	return jpegs[0], nil
+}
+
+func (fc *FrameCache) PrefetchAround(p MediaProbe, t float64, deint string, opts FrameFetchOpts) {
 	if deint == "" {
 		deint = "bwdif60"
 	}
@@ -1289,92 +1793,183 @@ func (fc *FrameCache) GetFrameJPEG(p MediaProbe, t float64, deint string) ([]byt
 		t = math.Max(0, dur-0.01)
 	}
 	effFPS := DeintEffectiveFPS(p.FPS, deint, true)
-	targetIdx := int(math.Round(t * effFPS))
-	if targetIdx < 0 {
-		targetIdx = 0
+	if effFPS <= 0 {
+		effFPS = 29.97
 	}
+	targetIdx := max(0, int(math.Round(t*effFPS)))
+	winDur := 2.0
+	if effFPS > 35 {
+		winDur = 1.4
+	}
+	winFrames := max(1, int(math.Ceil(winDur*effFPS)))
+	overlap := max(2, int(math.Round(0.2*effFPS)))
+
+	if opts.Dir < 0 || t > dur-1.5 {
+		fc.schedulePrefetchWindow(p, deint, max(0, targetIdx-winFrames+overlap), winDur, effFPS)
+		return
+	}
+	fc.schedulePrefetchWindow(p, deint, max(0, targetIdx-overlap), winDur, effFPS)
+	if opts.Dir == 0 && t > 0.5 {
+		bwdStart := max(0, targetIdx-winFrames+overlap)
+		if bwdStart < targetIdx {
+			fc.schedulePrefetchWindow(p, deint, bwdStart, math.Min(1.6, winDur), effFPS)
+		}
+	}
+}
+
+func (fc *FrameCache) GetFrameJPEG(p MediaProbe, t float64, deint string) ([]byte, float64, error) {
+	return fc.GetFrameJPEGWithOptions(context.Background(), p, t, deint, FrameFetchOpts{})
+}
+
+func (fc *FrameCache) GetFrameJPEGWithOptions(ctx context.Context, p MediaProbe, t float64, deint string, opts FrameFetchOpts) ([]byte, float64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, t, err
+	}
+	if deint == "" {
+		deint = "bwdif60"
+	}
+	dur := math.Max(0.05, p.Duration)
+	if t < 0 {
+		t = 0
+	} else if t > dur-0.01 {
+		t = math.Max(0, dur-0.01)
+	}
+	effFPS := DeintEffectiveFPS(p.FPS, deint, true)
+	if effFPS <= 0 {
+		effFPS = 29.97
+	}
+	targetIdx := max(0, int(math.Round(t*effFPS)))
 	key := frameKey{path: p.Path, vpid: p.VideoPID, deint: deint, idx: targetIdx}
+	winDur := 2.0
+	if effFPS > 35 {
+		winDur = 1.4
+	}
+	winFrames := max(1, int(math.Ceil(winDur*effFPS)))
+	leadFrames := max(8, int(math.Round(0.85*effFPS)))
+	overlap := max(2, int(math.Round(0.15*effFPS)))
+
+	// Step A: Tier-2 RAM cache hit
 	if jb, actT, ok := fc.Get(key); ok {
+		fc.triggerReadAhead(p, t, deint, effFPS, targetIdx, winDur, leadFrames, opts)
 		return jb, actT, nil
 	}
 
-	winBefore := 0.25
-	winDur := 1.05
-	seekRel := math.Max(0, t-winBefore)
-	preSS := math.Max(0, seekRel-1.4)
-	relSS := math.Max(0, seekRel-preSS)
+	// Step B: join existing in-flight streaming job covering targetIdx
+	if job := fc.findCoveringJob(p.Path, p.VideoPID, deint, targetIdx); job != nil {
+		if jb, actT, ok, _ := fc.waitForJobFrame(ctx, job, key, targetIdx, false, false); ok {
+			fc.triggerReadAhead(p, t, deint, effFPS, targetIdx, winDur, leadFrames, opts)
+			return jb, actT, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, t, err
+		}
+		if jb, actT, ok := fc.Get(key); ok {
+			fc.triggerReadAhead(p, t, deint, effFPS, targetIdx, winDur, leadFrames, opts)
+			return jb, actT, nil
+		}
+	}
+
+	// Step C: cache miss strategy
+	fc.cancelDistantIdleJobs(p.Path, p.VideoPID, deint, targetIdx, int(3.0*effFPS))
+	var lastErr error
+
+	if opts.Mode == "scrub" || (opts.Mode == "jump" && math.Abs(opts.StepSec) > 2.5) {
+		jb, err := fc.fetchSingleFrameFast(ctx, p, t, deint, 0.9, "2000000", "3000000")
+		if err == nil {
+			fc.Put(cachedFrame{key: key, jpg: jb, actT: t})
+			return jb, t, nil
+		}
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return nil, t, ctx.Err()
+		}
+		lastErr = err
+	} else if opts.Mode == "jump" && opts.Dir < 0 {
+		jb, err := fc.fetchSingleFrameFast(ctx, p, t, deint, 0.9, "2000000", "3000000")
+		if err == nil {
+			fc.Put(cachedFrame{key: key, jpg: jb, actT: t})
+			bwdWin := 2.15
+			if effFPS > 35 {
+				bwdWin = 1.5
+			}
+			bwdFrames := max(1, int(math.Ceil(bwdWin*effFPS)))
+			fc.schedulePrefetchWindow(p, deint, max(0, targetIdx-bwdFrames+overlap), bwdWin, effFPS)
+			return jb, t, nil
+		}
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return nil, t, ctx.Err()
+		}
+		lastErr = err
+	} else if (opts.Mode == "step" && opts.Dir < 0) || (opts.Dir == 0 && t > dur-1.5) {
+		shortBefore := int(math.Round(0.45 * effFPS))
+		startIdx := max(0, targetIdx-shortBefore)
+		if job := fc.startStreamingWindowJob(p, deint, startIdx, 0.55, effFPS, false); job != nil {
+			if startIdx > 0 {
+				prevStart := max(0, startIdx-winFrames+overlap)
+				if prevStart < startIdx {
+					fc.schedulePrefetchWindow(p, deint, prevStart, winDur, effFPS)
+				}
+			}
+			jb, actT, ok, jErr := fc.waitForJobFrame(ctx, job, key, targetIdx, true, true)
+			if ok {
+				return jb, actT, nil
+			}
+			if ctx.Err() != nil {
+				return nil, t, ctx.Err()
+			}
+			if jErr != nil {
+				lastErr = jErr
+			}
+		}
+	} else {
+		beforeFrames := int(math.Round(0.15 * effFPS))
+		startIdx := max(0, targetIdx-beforeFrames)
+		if job := fc.startStreamingWindowJob(p, deint, startIdx, winDur, effFPS, false); job != nil {
+			if opts.Dir == 0 && t > 0.5 && startIdx > 0 {
+				prevStart := max(0, startIdx-winFrames+overlap)
+				if prevStart < startIdx {
+					fc.schedulePrefetchWindow(p, deint, prevStart, math.Min(1.8, winDur), effFPS)
+				}
+			}
+			jb, actT, ok, jErr := fc.waitForJobFrame(ctx, job, key, targetIdx, true, true)
+			if ok {
+				return jb, actT, nil
+			}
+			if ctx.Err() != nil {
+				return nil, t, ctx.Err()
+			}
+			if jErr != nil {
+				lastErr = jErr
+			}
+		}
+	}
+
+	// Step D: near-EOF / multi-program TS fallbacks
+	if err := ctx.Err(); err != nil {
+		return nil, t, err
+	}
 	vSpec := ffmpegStreamSpec(p, "video")
 	deintFlt := BuildPreviewDeintFilter(deint)
-	vf := mjpegScaleFilter(deintFlt, p.DisplayWidth, p.DisplayHeight, "lanczos")
+	vf := mjpegScaleFilter(deintFlt, p.DisplayWidth, p.DisplayHeight, "fast_bilinear")
 
-	raw, err := runFFmpegPipe(
-		"-analyzeduration", "8000000",
-		"-probesize", "10000000",
-		"-ss", fmt.Sprintf("%.3f", preSS),
-		"-i", p.Path,
-		"-ss", fmt.Sprintf("%.3f", relSS),
-		"-t", fmt.Sprintf("%.3f", winDur),
-		"-map", vSpec,
-		"-vf", vf,
-		"-an", "-sn",
-		"-strict", "unofficial",
-		"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "pipe:1",
-	)
-	if err == nil {
-		jpegs := splitMJPEG(raw)
-		if len(jpegs) > 0 {
-			batch := make([]cachedFrame, 0, len(jpegs)+1)
-			bestIdx := 0
-			bestDiff := 1e18
-			for i, jb := range jpegs {
-				rt := seekRel + float64(i)/effFPS
-				if rt >= dur {
-					rt = dur - 0.01
-				}
-				fidx := int(math.Round(rt * effFPS))
-				k := frameKey{path: p.Path, vpid: p.VideoPID, deint: deint, idx: fidx}
-				batch = append(batch, cachedFrame{key: k, jpg: jb, actT: rt})
-				if d := math.Abs(rt - t); d < bestDiff {
-					bestDiff = d
-					bestIdx = i
-				}
-			}
-			bestRT := seekRel + float64(bestIdx)/effFPS
-			bestJB := jpegs[bestIdx]
-			if batch[bestIdx].key != key {
-				batch = append(batch, cachedFrame{key: key, jpg: bestJB, actT: bestRT})
-			}
-			fc.PutBatch(batch)
-			return bestJB, bestRT, nil
-		}
-	}
-
-	// Single-frame fallback (e.g. near EOF)
-	preSS2 := math.Max(0, t-1.8)
-	relSS2 := math.Max(0, t-preSS2)
-	raw2, err2 := runFFmpegPipe(
-		"-analyzeduration", "8000000",
-		"-probesize", "10000000",
-		"-ss", fmt.Sprintf("%.3f", preSS2),
-		"-i", p.Path,
-		"-ss", fmt.Sprintf("%.3f", relSS2),
-		"-map", vSpec,
-		"-vf", vf,
-		"-frames:v", "1",
-		"-an", "-sn",
-		"-strict", "unofficial",
-		"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "pipe:1",
-	)
+	jb2, err2 := fc.fetchSingleFrameFast(ctx, p, t, deint, 1.8, "8000000", "10000000")
 	if err2 == nil {
-		if jpegs := splitMJPEG(raw2); len(jpegs) > 0 {
-			fc.PutBatch([]cachedFrame{{key: key, jpg: jpegs[0], actT: t}})
-			return jpegs[0], t, nil
-		}
+		fc.Put(cachedFrame{key: key, jpg: jb2, actT: t})
+		return jb2, t, nil
 	}
+	if errors.Is(err2, context.Canceled) || ctx.Err() != nil {
+		return nil, t, ctx.Err()
+	}
+	lastErr = err2
 
 	// Third near-EOF fallback without output -ss (handles multi-program TS where container duration exceeds primary video)
 	for _, preSS3 := range []float64{math.Max(0, t-4.5), 0} {
-		raw3, err3 := runFFmpegPipe(
+		if err := ctx.Err(); err != nil {
+			return nil, t, err
+		}
+		raw3, err3 := runFFmpegPipeContext(ctx,
 			"-analyzeduration", "8000000",
 			"-probesize", "10000000",
 			"-ss", fmt.Sprintf("%.3f", preSS3),
@@ -1384,23 +1979,26 @@ func (fc *FrameCache) GetFrameJPEG(p MediaProbe, t float64, deint string) ([]byt
 			"-vf", vf,
 			"-an", "-sn",
 			"-strict", "unofficial",
-			"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "pipe:1",
+			"-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "pipe:1",
 		)
 		if err3 == nil {
 			if jpegs := splitMJPEG(raw3); len(jpegs) > 0 {
 				lastJB := jpegs[len(jpegs)-1]
-				fc.PutBatch([]cachedFrame{{key: key, jpg: lastJB, actT: t}})
+				fc.Put(cachedFrame{key: key, jpg: lastJB, actT: t})
 				return lastJB, t, nil
 			}
-		} else if err2 == nil {
-			err2 = err3
+		} else {
+			if errors.Is(err3, context.Canceled) || ctx.Err() != nil {
+				return nil, t, ctx.Err()
+			}
+			lastErr = err3
 		}
 		if preSS3 == 0 {
 			break
 		}
 	}
-	if err2 != nil {
-		return nil, t, err2
+	if lastErr != nil {
+		return nil, t, lastErr
 	}
 	return nil, t, errors.New("could not decode frame at requested timestamp")
 }

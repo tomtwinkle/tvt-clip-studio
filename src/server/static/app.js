@@ -24,9 +24,23 @@
     draggingCrop: false,
     cropStart: null,
     lastImage: null,
+    lastImageEntry: null,
+    retiredFrameEntry: null,
     lastResult: null,
     frameInFlight: false,
-    pendingTime: null,
+    frameInFlightTime: null,
+    frameInFlightDir: 0,
+    frameAbortCtrl: null,
+    frameReqSeq: 0,
+    pendingFrameReq: null,
+    lastSeekDir: 0,
+    frameCache: new Map(),
+    prefetchAbortCtrl: null,
+    prefetchInFlight: new Set(),
+    prefetchQueue: [],
+    prefetchActiveCount: 0,
+    prefetchGen: 0,
+    scrubSettleTimer: null,
     activeTab: "still",
     settings: null,
     lastPreviewDir: "",
@@ -279,8 +293,14 @@
 
   function effFps() {
     const base = state.probe ? state.probe.fps : 29.97;
-    if (state.deint === "bwdif60") return base * 2;
+    if (state.deint === "bwdif60" || state.deint === "estdif60") return base * 2;
     if (state.deint === "ivtc24") return base * 0.8;
+    return base;
+  }
+
+  function previewCacheFps() {
+    const base = state.probe ? state.probe.fps : 29.97;
+    if (state.deint === "bwdif60" || state.deint === "estdif60") return base * 2;
     return base;
   }
 
@@ -598,6 +618,239 @@
     }
   }
 
+  const MAX_CLIENT_FRAME_CACHE = 160;
+
+  function frameCacheKey(t) {
+    const fps = previewCacheFps();
+    const idx = Math.max(0, Math.round(clampTime(t) * fps));
+    return `${state.loadId}|${state.deint}|${idx}`;
+  }
+
+  function releaseFrameEntry(entry) {
+    if (!entry) return;
+    if (entry.isBitmap && entry.img && typeof entry.img.close === "function") {
+      try { entry.img.close(); } catch (_) {}
+    } else if (entry.objectUrl) {
+      try { URL.revokeObjectURL(entry.objectUrl); } catch (_) {}
+    }
+  }
+
+  function getClientCachedFrame(key) {
+    const entry = state.frameCache.get(key);
+    if (!entry) return null;
+    state.frameCache.delete(key);
+    state.frameCache.set(key, entry);
+    return entry;
+  }
+
+  function putClientCachedFrame(key, entry) {
+    if (!key || !entry) return;
+    const existing = state.frameCache.get(key);
+    if (existing) {
+      if (existing !== entry) {
+        if (existing === state.lastImageEntry) {
+          if (state.retiredFrameEntry && state.retiredFrameEntry !== existing) {
+            releaseFrameEntry(state.retiredFrameEntry);
+          }
+          state.retiredFrameEntry = existing;
+        } else {
+          releaseFrameEntry(existing);
+        }
+      }
+      state.frameCache.delete(key);
+    }
+    state.frameCache.set(key, entry);
+    while (state.frameCache.size > MAX_CLIENT_FRAME_CACHE) {
+      let evicted = false;
+      for (const [oldKey, oldEntry] of state.frameCache.entries()) {
+        if (oldEntry === state.lastImageEntry) continue;
+        state.frameCache.delete(oldKey);
+        releaseFrameEntry(oldEntry);
+        evicted = true;
+        break;
+      }
+      if (!evicted) break;
+    }
+  }
+
+  function clearClientFrameCache(keepVisibleImage = false) {
+    state.frameReqSeq++;
+    if (state.frameAbortCtrl) {
+      try { state.frameAbortCtrl.abort(); } catch (_) {}
+      state.frameAbortCtrl = null;
+    }
+    state.frameInFlight = false;
+    state.frameInFlightTime = null;
+    state.frameInFlightDir = 0;
+    state.pendingFrameReq = null;
+    state.prefetchGen++;
+    if (state.prefetchAbortCtrl) {
+      try { state.prefetchAbortCtrl.abort(); } catch (_) {}
+      state.prefetchAbortCtrl = null;
+    }
+    state.prefetchQueue = [];
+    state.prefetchInFlight.clear();
+    state.prefetchActiveCount = 0;
+    if (state.scrubSettleTimer) {
+      clearTimeout(state.scrubSettleTimer);
+      state.scrubSettleTimer = null;
+    }
+    for (const entry of state.frameCache.values()) {
+      if (keepVisibleImage && entry === state.lastImageEntry) {
+        if (state.retiredFrameEntry && state.retiredFrameEntry !== entry) {
+          releaseFrameEntry(state.retiredFrameEntry);
+        }
+        state.retiredFrameEntry = entry;
+      } else {
+        releaseFrameEntry(entry);
+      }
+    }
+    state.frameCache.clear();
+    if (!keepVisibleImage) {
+      if (state.retiredFrameEntry) {
+        releaseFrameEntry(state.retiredFrameEntry);
+        state.retiredFrameEntry = null;
+      }
+      if (state.lastImageEntry && state.lastImageEntry !== state.retiredFrameEntry) {
+        releaseFrameEntry(state.lastImageEntry);
+      }
+      state.lastImageEntry = null;
+      state.lastImage = null;
+    }
+  }
+
+  async function decodeFrameBlob(blob) {
+    if (typeof createImageBitmap === "function") {
+      const bitmap = await createImageBitmap(blob);
+      return { img: bitmap, isBitmap: true, objectUrl: "" };
+    }
+    const objUrl = URL.createObjectURL(blob);
+    const img = new Image();
+    try {
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = objUrl;
+      });
+    } catch (err) {
+      URL.revokeObjectURL(objUrl);
+      throw err;
+    }
+    return { img, isBitmap: false, objectUrl: objUrl };
+  }
+
+  function applyDisplayedFrame(entry) {
+    if (!entry || !entry.img) return;
+    state.lastImage = entry.img;
+    state.lastImageEntry = entry;
+    if (state.retiredFrameEntry && state.retiredFrameEntry !== entry) {
+      releaseFrameEntry(state.retiredFrameEntry);
+      state.retiredFrameEntry = null;
+    }
+    drawCanvas();
+    const actHdr = entry.actualTime;
+    if (Number.isFinite(actHdr)) {
+      state.displayedTime = actHdr;
+      const dur = state.probe ? Math.max(0.01, state.probe.duration) : 1.0;
+      const hudTxt = `${fmtTime(actHdr)} / ${fmtTime(dur)}`;
+      if (hudTxt !== state.lastHudTimeText) {
+        state.lastHudTimeText = hudTxt;
+        el("hudTime").textContent = hudTxt;
+      }
+      updatePreviewSubtitleOverlay(actHdr);
+      syncAutoDialogue(actHdr);
+    }
+    updatePreviewNicoOverlay(getPreviewNicoTime());
+  }
+
+  function warmServerWindow(t, dir) {
+    if (!state.loaded || !state.probe || state.playing || state.playingSegments) return;
+    const url = `/api/frame?instance=${INSTANCE_ID}&t=${encodeURIComponent(clampTime(t).toFixed(4))}&deint=${encodeURIComponent(state.deint)}&fmt=jpg&path=${encodeURIComponent(state.path || "")}&dir=${dir || 0}&prefetch=1`;
+    fetch(url).catch(() => {});
+  }
+
+  function pumpClientPrefetch() {
+    if (!state.loaded || !state.probe || state.playing || state.playingSegments || state.draggingCrop) return;
+    if (state.frameInFlight) return;
+    const pfGen = state.prefetchGen;
+    const reqLoadId = state.loadId;
+    const reqDeint = state.deint;
+    const reqPath = state.path || "";
+    while (state.prefetchActiveCount < 2 && state.prefetchQueue.length > 0) {
+      const item = state.prefetchQueue.shift();
+      if (!item || state.frameCache.has(item.key) || state.prefetchInFlight.has(item.key)) {
+        continue;
+      }
+      if (!state.prefetchAbortCtrl) {
+        state.prefetchAbortCtrl = new AbortController();
+      }
+      const ac = state.prefetchAbortCtrl;
+      state.prefetchInFlight.add(item.key);
+      state.prefetchActiveCount++;
+      const url = `/api/frame?instance=${INSTANCE_ID}&t=${encodeURIComponent(item.t.toFixed(4))}&deint=${encodeURIComponent(reqDeint)}&fmt=jpg&path=${encodeURIComponent(reqPath)}&dir=${item.dir || 0}&mode=step`;
+      fetch(url, { signal: ac.signal })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const actHdr = parseFloat(res.headers.get("X-Actual-Time"));
+          const blob = await res.blob();
+          const entry = await decodeFrameBlob(blob);
+          entry.actualTime = Number.isFinite(actHdr) ? actHdr : item.t;
+          if (state.prefetchGen !== pfGen || state.loadId !== reqLoadId || state.deint !== reqDeint) {
+            releaseFrameEntry(entry);
+            return;
+          }
+          if (state.frameCache.has(item.key)) {
+            releaseFrameEntry(entry);
+            return;
+          }
+          putClientCachedFrame(item.key, entry);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (state.prefetchGen === pfGen) {
+            state.prefetchInFlight.delete(item.key);
+            if (state.prefetchActiveCount > 0) state.prefetchActiveCount--;
+            pumpClientPrefetch();
+          }
+        });
+    }
+  }
+
+  function scheduleClientPrefetch(t, dir, mode, stepSec) {
+    if (!state.loaded || !state.probe || state.playing || state.playingSegments || state.draggingCrop) return;
+    const dur = Math.max(0.05, state.probe.duration);
+    const fps = effFps();
+    const candidates = [];
+    if (mode === "jump" && Math.abs(stepSec || 0) >= 0.45 && Math.abs(stepSec || 0) <= 2.5) {
+      const d = dir || (stepSec >= 0 ? 1 : -1);
+      candidates.push(
+        { t: t + stepSec, dir: d },
+        { t: t + 2 * stepSec, dir: d },
+        { t: t + d / fps, dir: d },
+        { t: t - d / fps, dir: -d }
+      );
+    } else {
+      const d = dir || (t > dur - 1.5 ? -1 : 1);
+      for (let k = 1; k <= 6; k++) {
+        candidates.push({ t: t + (d * k) / fps, dir: d });
+      }
+      candidates.push({ t: t - d / fps, dir: -d });
+      candidates.push({ t: t + d * 1.0, dir: d });
+    }
+    const seen = new Set();
+    const nextQueue = [];
+    for (const c of candidates) {
+      if (nextQueue.length >= 8) break;
+      const ct = clampTime(c.t);
+      const key = frameCacheKey(ct);
+      if (seen.has(key) || state.frameCache.has(key) || state.prefetchInFlight.has(key)) continue;
+      seen.add(key);
+      nextQueue.push({ key, t: ct, dir: c.dir });
+    }
+    state.prefetchQueue = nextQueue;
+    pumpClientPrefetch();
+  }
+
   function drawCanvas() {
     const canvas = el("previewCanvas");
     const ctx = canvas.getContext("2d");
@@ -612,62 +865,129 @@
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       return;
     }
-    if (canvas.width !== state.lastImage.naturalWidth || canvas.height !== state.lastImage.naturalHeight) {
-      canvas.width = state.lastImage.naturalWidth;
-      canvas.height = state.lastImage.naturalHeight;
+    const imgW = state.lastImage.naturalWidth || state.lastImage.width || (state.probe ? state.probe.displayWidth : 0);
+    const imgH = state.lastImage.naturalHeight || state.lastImage.height || (state.probe ? state.probe.displayHeight : 0);
+    const targetW = (state.probe && state.probe.displayWidth > 0) ? state.probe.displayWidth : imgW;
+    const targetH = (state.probe && state.probe.displayHeight > 0) ? state.probe.displayHeight : imgH;
+    if (targetW > 0 && targetH > 0 && (canvas.width !== targetW || canvas.height !== targetH)) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
-    ctx.drawImage(state.lastImage, 0, 0);
+    ctx.drawImage(state.lastImage, 0, 0, canvas.width, canvas.height);
     drawCropOverlay(ctx, canvas);
     syncPreviewNicoBounds();
   }
 
-  async function fetchFrame(t) {
+  async function fetchFrame(t, reqOpts = {}) {
     if (!state.loaded) return;
-    if (state.frameInFlight) {
-      state.pendingTime = t;
+    const targetT = clampTime(t);
+    const dir = typeof reqOpts.dir === "number" ? (reqOpts.dir < 0 ? -1 : reqOpts.dir > 0 ? 1 : 0) : (state.lastSeekDir || 0);
+    const mode = typeof reqOpts.mode === "string" ? reqOpts.mode : "";
+    const stepSec = typeof reqOpts.stepSec === "number" && Number.isFinite(reqOpts.stepSec) ? reqOpts.stepSec : 0;
+    const key = frameCacheKey(targetT);
+
+    // Tier-1 client ImageBitmap cache hit (< 1ms synchronous draw)
+    const cached = getClientCachedFrame(key);
+    if (cached) {
+      state.frameReqSeq++;
+      if (state.frameAbortCtrl) {
+        const oldAc = state.frameAbortCtrl;
+        state.frameAbortCtrl = null;
+        state.frameInFlight = false;
+        state.frameInFlightTime = null;
+        state.frameInFlightDir = 0;
+        try { oldAc.abort(); } catch (_) {}
+      }
+      state.pendingFrameReq = null;
+      if (!state.videoStreamActive) {
+        applyDisplayedFrame(cached);
+      }
+      if (mode === "scrub") {
+        clearTimeout(state.scrubSettleTimer);
+        state.scrubSettleTimer = setTimeout(() => warmServerWindow(targetT, dir), 180);
+      } else {
+        scheduleClientPrefetch(targetT, dir, mode, stepSec);
+      }
       return;
     }
-    state.frameInFlight = true;
+
+    if (state.frameInFlight) {
+      const farOrJump =
+        mode === "jump" ||
+        mode === "scrub" ||
+        Math.abs(targetT - (state.frameInFlightTime !== null ? state.frameInFlightTime : targetT)) > 0.55 ||
+        (dir !== 0 && state.frameInFlightDir !== 0 && dir !== state.frameInFlightDir);
+      if (!farOrJump) {
+        state.pendingFrameReq = { t: targetT, dir, mode, stepSec };
+        return;
+      }
+      if (state.frameAbortCtrl) {
+        const oldAc = state.frameAbortCtrl;
+        state.frameAbortCtrl = null;
+        state.frameInFlight = false;
+        state.frameInFlightTime = null;
+        state.frameInFlightDir = 0;
+        try { oldAc.abort(); } catch (_) {}
+      }
+      state.pendingFrameReq = null;
+    }
+
+    const ac = new AbortController();
+    const seq = ++state.frameReqSeq;
     const reqLoadId = state.loadId;
+    const reqDeint = state.deint;
+    state.frameAbortCtrl = ac;
+    state.frameInFlight = true;
+    state.frameInFlightTime = targetT;
+    state.frameInFlightDir = dir;
     try {
-      const url = `/api/frame?instance=${INSTANCE_ID}&t=${encodeURIComponent(t.toFixed(4))}&deint=${encodeURIComponent(state.deint)}&fmt=jpg&path=${encodeURIComponent(state.path || "")}&_=${Date.now()}`;
-      const res = await fetch(url);
+      const url =
+        `/api/frame?instance=${INSTANCE_ID}` +
+        `&t=${encodeURIComponent(targetT.toFixed(4))}` +
+        `&deint=${encodeURIComponent(reqDeint)}` +
+        `&fmt=jpg&path=${encodeURIComponent(state.path || "")}` +
+        `&dir=${dir}&mode=${encodeURIComponent(mode)}&step=${encodeURIComponent(stepSec.toFixed(3))}`;
+      const res = await fetch(url, { signal: ac.signal });
       if (!res.ok) return;
       const actHdr = parseFloat(res.headers.get("X-Actual-Time"));
       const blob = await res.blob();
-      const objUrl = URL.createObjectURL(blob);
-      const img = new Image();
-      await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-        img.src = objUrl;
-      });
-      if (state.loadId !== reqLoadId) {
-        URL.revokeObjectURL(objUrl);
+      const entry = await decodeFrameBlob(blob);
+      entry.actualTime = Number.isFinite(actHdr) ? actHdr : targetT;
+      if (state.loadId !== reqLoadId || state.deint !== reqDeint) {
+        releaseFrameEntry(entry);
         return;
       }
-      if (state.lastImage && state.lastImage.src.startsWith("blob:")) {
-        URL.revokeObjectURL(state.lastImage.src);
-      }
-      state.lastImage = img;
-      if (state.videoStreamActive) return;
-      drawCanvas();
-      if (Number.isFinite(actHdr)) {
-        state.displayedTime = actHdr;
-        const dur = state.probe ? Math.max(0.01, state.probe.duration) : 1.0;
-        el("hudTime").textContent = `${fmtTime(actHdr)} / ${fmtTime(dur)}`;
-        updatePreviewSubtitleOverlay(actHdr);
-        syncAutoDialogue(actHdr);
-        updatePreviewNicoOverlay(getPreviewNicoTime());
+      if (state.frameCache.has(key)) {
+        releaseFrameEntry(entry);
       } else {
-        updatePreviewNicoOverlay(getPreviewNicoTime());
+        putClientCachedFrame(key, entry);
       }
+      const displayEntry = state.frameCache.get(key) || entry;
+      if (state.videoStreamActive || seq !== state.frameReqSeq) return;
+      applyDisplayedFrame(displayEntry);
+      if (mode === "scrub") {
+        clearTimeout(state.scrubSettleTimer);
+        state.scrubSettleTimer = setTimeout(() => warmServerWindow(targetT, dir), 180);
+      } else {
+        scheduleClientPrefetch(targetT, dir, mode, stepSec);
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
     } finally {
-      state.frameInFlight = false;
-      if (state.pendingTime !== null) {
-        const next = state.pendingTime;
-        state.pendingTime = null;
-        fetchFrame(next);
+      if (state.frameAbortCtrl === ac) {
+        state.frameAbortCtrl = null;
+        state.frameInFlight = false;
+        state.frameInFlightTime = null;
+        state.frameInFlightDir = 0;
+      }
+      if (!state.frameInFlight) {
+        if (state.pendingFrameReq !== null) {
+          const next = state.pendingFrameReq;
+          state.pendingFrameReq = null;
+          fetchFrame(next.t, next);
+        } else {
+          pumpClientPrefetch();
+        }
       }
     }
   }
@@ -677,8 +997,14 @@
     if (opts.pausePlayback && (state.playing || state.playingSegments)) {
       stopPlayback({ skipFrameRefresh: true, keepCurrentTime: true });
     }
+    const prevT = state.t;
     state.t = Math.max(0, Math.min(state.probe.duration - 0.01, newT));
     state.displayedTime = state.t;
+    const delta = state.t - prevT;
+    const dir = delta > 1e-6 ? 1 : (delta < -1e-6 ? -1 : (typeof opts.dir === "number" ? opts.dir : (state.lastSeekDir || 0)));
+    if (dir !== 0) state.lastSeekDir = dir;
+    const mode = opts.mode || (Math.abs(delta) >= 2.0 ? "scrub" : Math.abs(delta) >= 0.45 ? "jump" : "step");
+    const stepSec = typeof opts.stepSec === "number" ? opts.stepSec : delta;
     if (!state.segDrag && state.timelineZoom && state.timelineZoom !== "all") {
       const { vStart, vEnd } = getTimelineWindow();
       if (state.t < vStart || state.t > vEnd) {
@@ -687,14 +1013,18 @@
       }
     }
     const audio = el("previewAudio");
-    if (audio && state.audioReady && opts.syncAudio !== false) {
+    if (audio && state.audioReady && !audio.paused && opts.syncAudio !== false) {
       try {
         if (Math.abs((audio.currentTime || 0) - state.t) > 0.02) {
           audio.currentTime = state.t;
         }
       } catch (_) {}
     }
-    updateRangeUI();
+    if (opts.updateSegments === true) {
+      updateRangeUI();
+    } else {
+      updatePlayheadAndHud();
+    }
     if (!opts.pausePlayback && state.videoStreamActive) {
       const video = el("previewVideo");
       if (state.videoStreamReady && state.videoStreamUsingMSE && video && video.buffered && video.buffered.length > 0) {
@@ -717,7 +1047,7 @@
         return;
       }
     }
-    fetchFrame(state.t);
+    fetchFrame(state.t, { dir, mode, stepSec });
   }
 
   function syncAudioControls() {
@@ -1162,7 +1492,7 @@
       cancelAnimationFrame(state.playRaf);
       state.playRaf = 0;
     }
-    detachPreviewVideo(!opts.skipFrameRefresh);
+    detachPreviewVideo(hadVideo && !opts.noSnapshot);
     const audio = el("previewAudio");
     if (audio && !audio.paused) {
       try { audio.pause(); } catch (_) {}
@@ -1177,8 +1507,10 @@
 
   function applyLoadedState(st, snapshots) {
     const prevPath = state.path;
-    stopPlayback({ skipFrameRefresh: true, keepCurrentTime: true });
+    stopPlayback({ skipFrameRefresh: true, keepCurrentTime: true, noSnapshot: true });
     clearTimeout(state.audioPollTimer);
+    clearClientFrameCache(false);
+    state.lastSeekDir = 0;
     state.loaded = true;
     state.path = st.path;
     state.loadId = st.loadId || String(Date.now());
@@ -1278,7 +1610,7 @@
 
     if (snapshots) renderSnapshots(snapshots);
     updateRangeUI();
-    fetchFrame(state.t);
+    fetchFrame(state.t, { dir: state.t > st.probe.duration - 1.5 ? -1 : 0, mode: "step", stepSec: 0 });
     loadFilmstrip();
     loadAudioAndWaveform(state.path, state.loadId);
     refreshPathPreview();
@@ -1862,7 +2194,7 @@
       } else {
         state.segments[drag.createdIdx] = { start: a, end: b };
       }
-      seekTo(curT);
+      seekTo(curT, { updateSegments: true, mode: "scrub" });
       return;
     }
 
@@ -1870,17 +2202,17 @@
     if (!seg) return;
     if (drag.mode === "left") {
       seg.start = Math.max(0, Math.min(seg.end - minSpan, curT));
-      seekTo(seg.start);
+      seekTo(seg.start, { updateSegments: true, mode: "scrub" });
     } else if (drag.mode === "right") {
       seg.end = Math.max(seg.start + minSpan, Math.min(dur, curT));
-      seekTo(seg.end);
+      seekTo(seg.end, { updateSegments: true, mode: "scrub" });
     } else if (drag.mode === "body") {
       const dt = trackTimeFromEvent(evt) - drag.anchorT;
       const span = drag.origEnd - drag.origStart;
       const ns = Math.max(0, Math.min(dur - span, snapFrame(drag.origStart + dt)));
       seg.start = ns;
       seg.end = ns + span;
-      seekTo(seg.start);
+      seekTo(seg.start, { updateSegments: true, mode: "scrub" });
     }
   });
 
@@ -1910,6 +2242,11 @@
     const scale = evt.deltaMode === 1 ? 40 : (evt.deltaMode === 2 ? 120 : 1);
     const scaled = raw * scale;
     const now = performance.now();
+    if (Math.abs(scaled) >= 180) {
+      wheelAccum = 0;
+      lastWheelAt = now;
+      return Math.max(-3, Math.min(3, Math.trunc(scaled / 100)));
+    }
     if (Math.abs(scaled) >= 40) {
       wheelAccum = 0;
       lastWheelAt = now;
@@ -1938,7 +2275,7 @@
     if (evt.altKey) {
       nudgeActiveSegment("move", step * mult);
     } else {
-      seekTo(state.t + (step * mult) / effFps(), { pausePlayback: true });
+      seekTo(state.t + (step * mult) / effFps(), { pausePlayback: true, mode: "step" });
     }
   }
 
@@ -1947,6 +2284,7 @@
 
   el("deintSelect").addEventListener("change", () => {
     state.deint = el("deintSelect").value;
+    clearClientFrameCache(true);
     saveUiPrefs();
     updateOptionSummaries();
     if (state.playing && state.videoStreamActive) {
@@ -1954,15 +2292,18 @@
     } else if (state.playingSegments && state.videoStreamActive && state.segments.length > 0) {
       startSegmentStream(state.activeSegIdx, state.t);
     } else {
-      fetchFrame(state.t);
+      fetchFrame(state.t, { dir: state.lastSeekDir || 0, mode: "step", stepSec: 0 });
     }
   });
 
   document.querySelectorAll("[data-step]").forEach((b) => {
-    b.addEventListener("click", () => seekTo(state.t + Number(b.dataset.step)));
+    b.addEventListener("click", () => {
+      const step = Number(b.dataset.step);
+      seekTo(state.t + step, { mode: Math.abs(step) >= 2 ? "scrub" : "jump", stepSec: step });
+    });
   });
   document.querySelectorAll("[data-frames]").forEach((b) => {
-    b.addEventListener("click", () => seekTo(state.t + Number(b.dataset.frames) / effFps(), { pausePlayback: true }));
+    b.addEventListener("click", () => seekTo(state.t + Number(b.dataset.frames) / effFps(), { pausePlayback: true, mode: "step" }));
   });
   document.querySelectorAll(".zoom-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -4400,20 +4741,22 @@
     else if (evt.key === "ArrowLeft") {
       evt.preventDefault();
       if (evt.altKey) nudgeActiveSegment("move", -mult);
-      else seekTo(state.t - mult / effFps(), { pausePlayback: true });
+      else seekTo(state.t - mult / effFps(), { pausePlayback: true, mode: "step" });
     }
     else if (evt.key === "ArrowRight") {
       evt.preventDefault();
       if (evt.altKey) nudgeActiveSegment("move", mult);
-      else seekTo(state.t + mult / effFps(), { pausePlayback: true });
+      else seekTo(state.t + mult / effFps(), { pausePlayback: true, mode: "step" });
     }
     else if (evt.key === "PageUp") {
       evt.preventDefault();
-      seekTo(state.t - (evt.shiftKey ? 10.0 : 1.0), { pausePlayback: true });
+      const stepSec = evt.shiftKey ? -10.0 : -1.0;
+      seekTo(state.t + stepSec, { pausePlayback: true, mode: evt.shiftKey ? "scrub" : "jump", stepSec });
     }
     else if (evt.key === "PageDown") {
       evt.preventDefault();
-      seekTo(state.t + (evt.shiftKey ? 10.0 : 1.0), { pausePlayback: true });
+      const stepSec = evt.shiftKey ? 10.0 : 1.0;
+      seekTo(state.t + stepSec, { pausePlayback: true, mode: evt.shiftKey ? "scrub" : "jump", stepSec });
     }
     else if (k === "a") { evt.preventDefault(); nudgeActiveSegment("start", -mult); }
     else if (k === "d") { evt.preventDefault(); nudgeActiveSegment("start", mult); }

@@ -206,7 +206,7 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 		port:           port,
 		standalone:     standalone,
 		sessionsDir:    sessDir,
-		frameCache:     NewFrameCache(180),
+		frameCache:     NewFrameCache(600),
 		subCache:       NewSubtitleCache(16),
 		sessions:       make(map[int]*InstanceSession),
 		outputTokens:   make(map[string]string),
@@ -1736,6 +1736,9 @@ func main() {
 	<-srv.shutdownCh
 	logMsg("TVTClipStudio Go server shutting down...")
 	_ = httpSrv.Close()
+	if srv.frameCache != nil {
+		srv.frameCache.Close()
+	}
 	if srv.enhanceQueue != nil {
 		srv.enhanceQueue.Stop(8 * time.Second)
 	}

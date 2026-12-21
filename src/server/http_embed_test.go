@@ -93,7 +93,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 
 	jsBytes, _ := fs.ReadFile(sub, "app.js")
 	js := string(jsBytes)
-	for _, wantJS := range []string{"previewSub: true", "previewNico: true", "syncPreviewNicoBounds", "getPreviewSubTime", "getPreviewNicoTime", "translateX(-", "getInstantCaptureMode", "instantCaptureMode", "handleFrameWheel", "/api/preview_stream", "attachMSEPreviewStream", "MediaSource", "PageUp", "PageDown", "nicoDomPool", "cfgUpscale4K", "upscale4K", "cfgUpscaleScale", "cfgUpscaleMethod", "cfgAutoCaptureUpscale", "cfgStitchUpscale", "upscaleScale", "upscaleMethod", "autoCaptureUpscale", "stitchUpscale", "allowConcurrent", "origLabel"} {
+	for _, wantJS := range []string{"previewSub: true", "previewNico: true", "syncPreviewNicoBounds", "getPreviewSubTime", "getPreviewNicoTime", "translateX(-", "getInstantCaptureMode", "instantCaptureMode", "handleFrameWheel", "/api/preview_stream", "attachMSEPreviewStream", "MediaSource", "PageUp", "PageDown", "nicoDomPool", "cfgUpscale4K", "upscale4K", "cfgUpscaleScale", "cfgUpscaleMethod", "cfgAutoCaptureUpscale", "cfgStitchUpscale", "upscaleScale", "upscaleMethod", "autoCaptureUpscale", "stitchUpscale", "allowConcurrent", "origLabel", "createImageBitmap", "previewCacheFps", "scheduleClientPrefetch", "AbortController"} {
 		if !strings.Contains(js, wantJS) {
 			t.Errorf("embedded app.js missing expected token %q", wantJS)
 		}

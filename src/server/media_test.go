@@ -2,11 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"image"
 	"image/jpeg"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMediaPureHelpers(t *testing.T) {
@@ -58,6 +64,19 @@ func TestMediaPureHelpers(t *testing.T) {
 	if BuildFFmpegDeintFilter("ivtc24") == "" || BuildPreviewDeintFilter("unknown") != "null" {
 		t.Errorf("deint filter mismatch")
 	}
+	if !strings.Contains(BuildFFmpegDeintFilter("ivtc24"), "fieldmatch") || !strings.Contains(BuildFFmpegDeintFilter("ivtc24"), "decimate") {
+		t.Errorf("export ivtc24 filter must keep fieldmatch+decimate, got %q", BuildFFmpegDeintFilter("ivtc24"))
+	}
+	for _, d := range []string{"bwdif30", "estdif", "ivtc24"} {
+		if got := BuildPreviewDeintFilter(d); got != "bwdif=mode=send_frame:parity=auto:deint=all" {
+			t.Errorf("BuildPreviewDeintFilter(%q) = %q, want send_frame bwdif", d, got)
+		}
+	}
+	for _, d := range []string{"bwdif60", "estdif60"} {
+		if got := BuildPreviewDeintFilter(d); got != "bwdif=mode=send_field:parity=auto:deint=all" {
+			t.Errorf("BuildPreviewDeintFilter(%q) = %q, want send_field bwdif", d, got)
+		}
+	}
 }
 
 func TestFrameCacheAndSplitMJPEG(t *testing.T) {
@@ -84,10 +103,26 @@ func TestFrameCacheAndSplitMJPEG(t *testing.T) {
 	if _, _, ok := fc.Get(k3); !ok {
 		t.Error("ClearPath(a.ts) must keep k3")
 	}
+	// Has must not promote k3 ahead of k4 in LRU order
+	k4 := frameKey{path: "b.ts", idx: 4, deint: "bwdif60"}
+	k5 := frameKey{path: "b.ts", idx: 5, deint: "bwdif60"}
+	fc.Put(cachedFrame{key: k4, jpg: []byte{4}, actT: 4.0})
+	if !fc.Has(k3) {
+		t.Error("Has(k3) expected true")
+	}
+	fc.Put(cachedFrame{key: k5, jpg: []byte{5}, actT: 5.0})
+	if fc.Has(k3) {
+		t.Error("expected k3 evicted because Has must not bump LRU")
+	}
+	if !fc.Has(k4) || !fc.Has(k5) {
+		t.Error("expected k4 and k5 retained")
+	}
 	fc.Clear()
-	if _, _, ok := fc.Get(k3); ok {
+	if _, _, ok := fc.Get(k4); ok {
 		t.Error("Clear must empty cache")
 	}
+	fc.Close()
+	fc.Close() // double close must be safe
 
 	var j1, j2 bytes.Buffer
 	im := makeSolidTestImage(16, 16)
@@ -102,6 +137,153 @@ func TestFrameCacheAndSplitMJPEG(t *testing.T) {
 		if _, err := jpeg.Decode(bytes.NewReader(part)); err != nil {
 			t.Errorf("part %d invalid jpeg: %v", i, err)
 		}
+	}
+
+	// Chunked extraction across 1-byte and 7-byte boundaries with trailing incomplete frame
+	incomplete := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46}
+	stream := append(append([]byte(nil), combined...), incomplete...)
+	for _, chunkSize := range []int{1, 7} {
+		var rem []byte
+		var got [][]byte
+		for off := 0; off < len(stream); off += chunkSize {
+			end := off + chunkSize
+			if end > len(stream) {
+				end = len(stream)
+			}
+			chunk := append(append([]byte(nil), rem...), stream[off:end]...)
+			frames, tail := extractCompleteMJPEGs(chunk)
+			got = append(got, frames...)
+			rem = append([]byte(nil), tail...)
+		}
+		if len(got) != 2 {
+			t.Fatalf("chunkSize=%d: extracted %d frames, want 2", chunkSize, len(got))
+		}
+		for i, part := range got {
+			if _, err := jpeg.Decode(bytes.NewReader(part)); err != nil {
+				t.Errorf("chunkSize=%d part %d invalid jpeg: %v", chunkSize, i, err)
+			}
+		}
+		if !bytes.Equal(rem, incomplete) {
+			t.Errorf("chunkSize=%d tail = %x, want %x", chunkSize, rem, incomplete)
+		}
+	}
+}
+
+func TestFrameCacheStreamingAndHTTP(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not in PATH")
+	}
+	dir := t.TempDir()
+	tsPath := filepath.Join(dir, "sample.ts")
+	gen := exec.Command(
+		"ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=30",
+		"-c:v", "mpeg2video", "-b:v", "1500k",
+		"-f", "mpegts", tsPath,
+	)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("generate synthetic ts failed: %v (%s)", err, string(out))
+	}
+
+	probe := MediaProbe{
+		Path:          tsPath,
+		Duration:      6.0,
+		FPS:           30.0,
+		SrcWidth:      640,
+		SrcHeight:     360,
+		DisplayWidth:  640,
+		DisplayHeight: 360,
+	}
+	fc := NewFrameCache(600)
+	defer fc.Close()
+
+	// Cold miss returns valid 640x360 JPEG and starts background window drain.
+	jb, actT, err := fc.GetFrameJPEGWithOptions(context.Background(), probe, 2.0, "ivtc24", FrameFetchOpts{Dir: 1, Mode: "step"})
+	if err != nil {
+		t.Fatalf("cold GetFrameJPEGWithOptions failed: %v", err)
+	}
+	im, err := jpeg.Decode(bytes.NewReader(jb))
+	if err != nil {
+		t.Fatalf("decoded cold frame invalid: %v", err)
+	}
+	if im.Bounds().Dx() != 640 || im.Bounds().Dy() != 360 {
+		t.Fatalf("decoded cold frame size = %dx%d, want 640x360", im.Bounds().Dx(), im.Bounds().Dy())
+	}
+	if actT < 1.5 || actT > 2.5 {
+		t.Errorf("unexpected actT = %v", actT)
+	}
+
+	// Wait briefly for the streaming window to populate forward neighbors (up to +1s).
+	deadline := time.Now().Add(3 * time.Second)
+	kStep := frameKey{path: tsPath, deint: "ivtc24", idx: int(2.1 * 30)}
+	kPageDown := frameKey{path: tsPath, deint: "ivtc24", idx: int(3.0 * 30)}
+	for time.Now().Before(deadline) && (!fc.Has(kStep) || !fc.Has(kPageDown)) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !fc.Has(kStep) || !fc.Has(kPageDown) {
+		t.Fatalf("expected streaming drain to populate forward step (has=%v) and +1s (has=%v)", fc.Has(kStep), fc.Has(kPageDown))
+	}
+
+	t0 := time.Now()
+	if _, _, err := fc.GetFrameJPEGWithOptions(context.Background(), probe, 2.1, "ivtc24", FrameFetchOpts{Dir: 1, Mode: "step"}); err != nil {
+		t.Fatalf("cached step failed: %v", err)
+	}
+	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
+		t.Errorf("cached forward step took %v, want < 50ms", elapsed)
+	}
+
+	t1 := time.Now()
+	if _, _, err := fc.GetFrameJPEGWithOptions(context.Background(), probe, 3.0, "ivtc24", FrameFetchOpts{Dir: 1, Mode: "jump", StepSec: 1.0}); err != nil {
+		t.Fatalf("cached PageDown failed: %v", err)
+	}
+	if elapsed := time.Since(t1); elapsed > 50*time.Millisecond {
+		t.Errorf("cached PageDown took %v, want < 50ms", elapsed)
+	}
+
+	// PageUp back to cached 2.0s should be instant.
+	t2 := time.Now()
+	if _, _, err := fc.GetFrameJPEGWithOptions(context.Background(), probe, 2.0, "ivtc24", FrameFetchOpts{Dir: -1, Mode: "jump", StepSec: -1.0}); err != nil {
+		t.Fatalf("cached PageUp failed: %v", err)
+	}
+	if elapsed := time.Since(t2); elapsed > 50*time.Millisecond {
+		t.Errorf("cached PageUp took %v, want < 50ms", elapsed)
+	}
+
+	// Cold backward jump should succeed and schedule earlier-window prefetch.
+	jbBwd, _, err := fc.GetFrameJPEGWithOptions(context.Background(), probe, 0.8, "ivtc24", FrameFetchOpts{Dir: -1, Mode: "jump", StepSec: -1.0})
+	if err != nil || len(jbBwd) == 0 {
+		t.Fatalf("cold backward jump failed: err=%v len=%d", err, len(jbBwd))
+	}
+
+	// Pre-canceled context must return context.Canceled cleanly.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := fc.GetFrameJPEGWithOptions(canceledCtx, probe, 4.5, "ivtc24", FrameFetchOpts{Dir: 1, Mode: "step"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx got err=%v, want context.Canceled", err)
+	}
+
+	// HTTP /api/frame?prefetch=1 returns 204 No Content.
+	srv := &StudioServer{
+		frameCache: fc,
+		sessions: map[int]*InstanceSession{
+			1: {
+				ID: 1,
+				CurrentState: &SessionState{
+					Loaded: true,
+					Path:   tsPath,
+					Probe:  probe,
+				},
+			},
+		},
+	}
+	mux := http.NewServeMux()
+	srv.registerMediaAndSubtitleRoutes(mux)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/frame?instance=1&t=4.0&deint=ivtc24&dir=1&prefetch=1", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("GET /api/frame?prefetch=1 status = %d, want 204", rec.Code)
 	}
 }
 
