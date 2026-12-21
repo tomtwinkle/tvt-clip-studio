@@ -201,6 +201,64 @@ func TestProgramAndEpisodeNormalization(t *testing.T) {
 	if CanonicalEpisodeKey("第1話 テスト") != CanonicalEpisodeKey("第01話_テスト別") {
 		t.Errorf("CanonicalEpisodeKey mismatch: %q vs %q", CanonicalEpisodeKey("第1話 テスト"), CanonicalEpisodeKey("第01話_テスト別"))
 	}
+
+	// EPG noise stripping (100% fictional titles)
+	normCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "trailing_bracket_cast", in: "架空ドラマX【俳優A×脚本Bの政治風刺！サンプル】", want: "架空ドラマX"},
+		{name: "unclosed_bracket_headline", in: "NNM【暗号資産価格が急落した背景", want: "NNM"},
+		{name: "inline_bracket_news_headline", in: "sample news【新情報】駅で“緊急会見”担当者「検討を続ける」", want: "sample news"},
+		{name: "leading_bracket_preserved", in: "【架空タイトル】", want: "【架空タイトル】"},
+		{name: "leading_bracket_plus_trailing", in: "【架空タイトル】 サブ【出演者紹介】", want: "【架空タイトル】 サブ"},
+		{name: "particle_continuation_preserved", in: "記念番組30周年【架空バラエティ！】が土曜の夜に帰ってくる", want: "記念番組30周年【架空バラエティ！】が土曜の夜に帰ってくる"},
+		{name: "genre_quote_and_star", in: "ドラマ「架空食堂 season4」 ★", want: "架空食堂 season4"},
+		{name: "genre_leading_prefix", in: "TVアニメ 星降る町の物語", want: "星降る町の物語"},
+		{name: "angle_slot_prefix", in: "〈アニメ枠〉 星降る町の物語", want: "星降る町の物語"},
+		{name: "angle_slot_suffix", in: "星降る町の物語 ＜再放送枠＞", want: "星降る町の物語"},
+		{name: "broadcast_slot_prefix", in: "火アニバル 超架空ヒーロー", want: "超架空ヒーロー"},
+		{name: "broadcast_slot_suffix", in: "灯台守の記録 FRIDAY ANIME NIGHT", want: "灯台守の記録"},
+		{name: "edition_bracket_suffix", in: "架空学園の日常！ 【規制解除版】", want: "架空学園の日常！"},
+		{name: "edition_bare_suffix", in: "架空学園の日常！ 規制解除版", want: "架空学園の日常！"},
+		{name: "tokuban_suffix", in: "架空学園の日常！特番", want: "架空学園の日常！"},
+		{name: "tokuban_short_kept", in: "特番", want: "特番"},
+		{name: "space_headline_with_question", in: "NNM 国際会議が開幕 各国の思惑と成果は？", want: "NNM"},
+		{name: "space_headline_with_exclaim", in: "架空ステーション 災害時代にどう備える!_ 各地の現場から報告", want: "架空ステーション"},
+		{name: "multiword_anime_preserved", in: "架空テニス部 U-99 SAMPLE CUP 決勝メンバー決定戦", want: "架空テニス部 U-99 SAMPLE CUP 決勝メンバー決定戦"},
+		{name: "space_subtitle_preserved", in: "架空ロボ戦記 湖畔の術師", want: "架空ロボ戦記 湖畔の術師"},
+		{name: "inner_star_preserved", in: "マジカル★サンプル", want: "マジカル★サンプル"},
+		{name: "single_clause_exclaim_preserved", in: "合唱部！ そら∞うた", want: "合唱部！ そら∞うた"},
+	}
+	for _, tc := range normCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeProgramName(tc.in); got != tc.want {
+				t.Errorf("NormalizeProgramName(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// Comma differences unify under CanonicalProgramKey
+	k1 := CanonicalProgramKey("冒険者になってしまったので、静かな村で暮らすためにゆっくり旅をして")
+	k2 := CanonicalProgramKey("冒険者になってしまったので静かな村で暮らすためにゆっくり旅をして")
+	if k1 != k2 {
+		t.Errorf("CanonicalProgramKey comma mismatch: %q vs %q", k1, k2)
+	}
+
+	// Distinct seasons must not match as truncation or headline extension
+	if isLongTitleTruncationMatch(CanonicalProgramKey("探偵ロボットの長い事件簿記録シリーズ"), CanonicalProgramKey("探偵ロボットの長い事件簿記録シリーズSeason2")) {
+		t.Errorf("Season2 must not merge as long-title truncation")
+	}
+	if isExistingHeadlineExtension("架空カフェの物語", "架空カフェの物語 Season2 特別放送開始") {
+		t.Errorf("Season2 must not merge as headline extension")
+	}
+
+	// rePat4 must not treat parenthesized numbers inside unclosed 【...】 as episode numbers
+	progUnclosed, epUnclosed := ParseProgramAndEpisode("NNM【特集(1)経済の見通し", "サンプルCH")
+	if progUnclosed != "NNM" || epUnclosed != "" {
+		t.Errorf("unclosed bracket with (1): got prog=%q ep=%q, want prog=NNM ep=''", progUnclosed, epUnclosed)
+	}
 }
 
 func TestResolveOutputPathParts_AllModesAndSecurity(t *testing.T) {
@@ -309,6 +367,126 @@ func TestNormalizeAndMergeOutputDirs(t *testing.T) {
 	})
 	if found != 2 {
 		t.Errorf("expected 2 png files preserved after merge, got %d", found)
+	}
+}
+
+func TestNormalizeAndMergeOutputDirs_EPGVariantsAndTruncation(t *testing.T) {
+	baseDir := t.TempDir()
+	capDir := filepath.Join(baseDir, "Output", "Capture")
+	skipDir := filepath.Join(capDir, "GIF")
+	dotDir := filepath.Join(capDir, ".tmp.sync")
+	shortTrunc := "冒険者になってしまったので、静かな村で暮らすためにゆっくり旅をして"
+	fullTitle := "冒険者になってしまったので静かな村で暮らすためにゆっくり旅をして自由に過ごしたい"
+
+	mkFile := func(rel string) {
+		p := filepath.Join(capDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Dot-dir & skipAbs dir must remain untouched
+	mkFile(filepath.Join(".tmp.sync", "keep.tmp"))
+	mkFile(filepath.Join("GIF", "架空学園の日常！特番", "g.gif"))
+	// News show split across base, headline, and unclosed bracket
+	mkFile(filepath.Join("NNM", "n1.png"))
+	mkFile(filepath.Join("NNM 国際会議が開幕 各国の思惑と成果は？", "n2.png"))
+	mkFile(filepath.Join("NNM【暗号資産価格が急落した背景", "n3.png"))
+	// Broadcast slot prefix & suffix
+	mkFile(filepath.Join("超架空ヒーロー", "h1.png"))
+	mkFile(filepath.Join("火アニバル 超架空ヒーロー", "h2.png"))
+	mkFile(filepath.Join("灯台守の記録", "y1.png"))
+	mkFile(filepath.Join("灯台守の記録 FRIDAY ANIME NIGHT", "y2.png"))
+	// Edition & tokuban variants
+	mkFile(filepath.Join("架空学園の日常！", "s1.png"))
+	mkFile(filepath.Join("架空学園の日常！ 【規制解除版】", "s2.png"))
+	mkFile(filepath.Join("架空学園の日常！特番", "s3.png"))
+	// Long-title truncation + comma diff + episode merge (第11話 + 第11話_襲撃 -> 第11話_襲撃)
+	mkFile(filepath.Join(shortTrunc, "第09話", "t1.png"))
+	mkFile(filepath.Join(shortTrunc, "第11話", "t2.png"))
+	mkFile(filepath.Join(fullTitle, "第11話_襲撃", "t3.png"))
+	// Distinct season must NOT merge
+	mkFile(filepath.Join("探偵ロボットの長い事件簿記録シリーズ", "r1.png"))
+	mkFile(filepath.Join("探偵ロボットの長い事件簿記録シリーズSeason2", "r2.png"))
+	// Existing headline extension (base + space + >=10-rune multi-clause headline without punct)
+	mkFile(filepath.Join("架空ショー", "e1.png"))
+	mkFile(filepath.Join("架空ショー 特別企画 今日の注目トピックまとめ", "e2.png"))
+
+	// Check matchExistingProgramDir before merge
+	if got := matchExistingProgramDir(capDir, fullTitle); got != fullTitle {
+		t.Errorf("matchExistingProgramDir exact long title got %q", got)
+	}
+	if got := matchExistingProgramDir(capDir, "探偵ロボットの長い事件簿記録シリーズSeason2"); got != "探偵ロボットの長い事件簿記録シリーズSeason2" {
+		t.Errorf("matchExistingProgramDir season2 got %q", got)
+	}
+	if got := matchExistingProgramDir(capDir, "架空ショー 特別企画 別の長いサブ見出しテスト"); got != "架空ショー" {
+		t.Errorf("matchExistingProgramDir headline extension got %q, want 架空ショー", got)
+	}
+	if got := matchExistingProgramDir(capDir, ".tmp.sync"); got != ".tmp.sync" {
+		t.Errorf("matchExistingProgramDir dot dir got %q", got)
+	}
+
+	skipAbs := map[string]bool{strings.ToLower(skipDir): true}
+	_ = NormalizeAndMergeOutputDirs(capDir, skipAbs)
+
+	// Verify dot-dir and GIF untouched
+	if _, err := os.Stat(filepath.Join(dotDir, "keep.tmp")); err != nil {
+		t.Errorf("dot-dir should remain untouched: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(skipDir, "架空学園の日常！特番", "g.gif")); err != nil {
+		t.Errorf("skipAbs GIF subdir should remain untouched: %v", err)
+	}
+
+	// Verify expected top-level program dirs
+	entries, err := os.ReadDir(capDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDirs := make(map[string]bool)
+	for _, ent := range entries {
+		if ent.IsDir() {
+			gotDirs[ent.Name()] = true
+		}
+	}
+	wantDirs := []string{
+		".tmp.sync",
+		"GIF",
+		"NNM",
+		"超架空ヒーロー",
+		"灯台守の記録",
+		"架空学園の日常！",
+		fullTitle,
+		"探偵ロボットの長い事件簿記録シリーズ",
+		"探偵ロボットの長い事件簿記録シリーズSeason2",
+		"架空ショー",
+	}
+	if len(gotDirs) != len(wantDirs) {
+		t.Fatalf("top-level dirs mismatch: got %v, want %v", gotDirs, wantDirs)
+	}
+	for _, w := range wantDirs {
+		if !gotDirs[w] {
+			t.Errorf("missing expected dir %q in %v", w, gotDirs)
+		}
+	}
+
+	// Verify episode merge inside fullTitle
+	if _, err := os.Stat(filepath.Join(capDir, fullTitle, "第11話_襲撃", "t2.png")); err != nil {
+		t.Errorf("expected 第11話 merged into 第11話_襲撃: %v", err)
+	}
+
+	// Verify total file count preserved (19 files total)
+	totalFiles := 0
+	_ = filepath.Walk(capDir, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			totalFiles++
+		}
+		return nil
+	})
+	if totalFiles != 19 {
+		t.Errorf("expected 19 files preserved, got %d", totalFiles)
 	}
 }
 

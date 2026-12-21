@@ -570,7 +570,17 @@ var (
 	reMultiSpace      = regexp.MustCompile(`\s+`)
 	reMultiUnderscore = regexp.MustCompile(`_{2,}`)
 	reEpgStrip        = regexp.MustCompile(`(?i)(?:\[(?:字|新|終|再|解|二|デ|S|SS|多|無|無料|生|初|HV|映|手|双|N|B|MV|5\.1|22\.2)\]|【(?:新|終|再|字|二|解|無|無料|生|初|映|HV)】|[\x{1F100}-\x{1F2FF}])`)
-	reCanonStrip      = regexp.MustCompile(`[\s\-_・･:：!！?？「」『』()（）\[\]/\\~～〜]+`)
+	reCanonStrip          = regexp.MustCompile(`[\s\-_・･、。，．,.:：!！?？「」『』()（）\[\]【】/／\\~～〜★☆◆◇●○♪♫“”’´'"]+`)
+	reAngleSlotPrefix     = regexp.MustCompile(`^(?:<[^>]{1,24}>|＜[^＞]{1,24}＞|〈[^〉]{1,24}〉|《[^》]{1,24}》|≪[^≫]{1,24}≫)\s*`)
+	reAngleSlotSuffix     = regexp.MustCompile(`\s*(?:<[^>]{1,24}>|＜[^＞]{1,24}＞|〈[^〉]{1,24}〉|《[^》]{1,24}》|≪[^≫]{1,24}≫)$`)
+	reGenreQuoteWrap      = regexp.MustCompile(`^(?:連続ドラマ|金曜ドラマ|日曜劇場|月9ドラマ|月曜ドラマ|火曜ドラマ|水曜ドラマ|木曜ドラマ|土曜ドラマ|夜ドラ|連ドラ|ドラマ|TVアニメ|テレビアニメ|ミニアニメ|新アニメ|アニメ|映画|シネマ)\s*[「『]([^」』]+)[」』]\s*[ 　\-ー:：・★☆◆◇▽▼♪※]*$`)
+	reGenreLeadingPrefix  = regexp.MustCompile(`^(?:連続ドラマW|連続ドラマ|金曜ドラマ|日曜劇場|月9ドラマ|月曜ドラマ|火曜ドラマ|水曜ドラマ|木曜ドラマ|土曜ドラマ|夜ドラ|連ドラ|ドラマ|TVアニメ|テレビアニメ|ミニアニメ|新アニメ|アニメ)\s+`)
+	reBroadcastSlotPrefix = regexp.MustCompile(`(?i)^(?:火アニバル|月アニ|火アニ|水アニ|木アニ|金アニ|土アニ|日アニ|日5|日５|土6|土６|ノイタミナ|noitaminA|アニメイズム|スーパーアニメイズム(?:\s*TURBO)?|NUMAnimation|ANiMAZiNG!{0,3}|FRIDAY\s+ANIME\s+NIGHT|アニアカ|アニメの森|アニメギルド|アニメリコ|ドラマL|ドラマ24|ドラマ25|ドラマ10|木ドラ24|火ドラ★イレブン|水ドラ25|金ドラ|土ドラ|月9|月10|水10|木10|土9|土10|日9|金曜ナイトドラマ|オシドラサタデー|ドラマプレミア23|ドラマチューズ！?|ドラマストリーム|ドラマイズム|シンドラ|日曜劇場|火曜ドラマ|金曜ドラマ|土曜ドラマ|水曜ドラマ|木曜ドラマ|月曜ドラマ|夜ドラ|大河ドラマ|連続テレビ小説)\s+`)
+	reBroadcastSlotSuffix = regexp.MustCompile(`(?i)(?:\s+|[/／])\s*[\(（\[【]?(?:火アニバル|月アニ|火アニ|水アニ|木アニ|金アニ|土アニ|日アニ|日5|日５|土6|土６|ノイタミナ|noitaminA|アニメイズム|スーパーアニメイズム(?:\s*TURBO)?|NUMAnimation|ANiMAZiNG!{0,3}|FRIDAY\s+ANIME\s+NIGHT|アニアカ|アニメの森|アニメギルド|アニメリコ|ドラマL|ドラマ24|ドラマ25|ドラマ10|木ドラ24|火ドラ★イレブン|水ドラ25|金ドラ|土ドラ|月9|月10|水10|木10|土9|土10|日9|金曜ナイトドラマ|オシドラサタデー|ドラマプレミア23|ドラマチューズ！?|ドラマストリーム|ドラマイズム|シンドラ|日曜劇場|火曜ドラマ|金曜ドラマ|土曜ドラマ|水曜ドラマ|木曜ドラマ|月曜ドラマ|夜ドラ|大河ドラマ|連続テレビ小説)[\)）\]】]?$`)
+	reEditionSuffix       = regexp.MustCompile(`(?i)(?:(?:\s+|[/／])\s*[\(（\[【]?(?:規制解除版|無修正版|完全版|特別編集版|ディレクターズカット版|AT-X版|地上波版|放送版|リマスター版|デジタルリマスター版|HDリマスター版|BD版|TV版|未公開版|ノーカット版)[\)）\]】]?|[\(（\[【](?:規制解除版|無修正版|完全版|特別編集版|ディレクターズカット版|AT-X版|地上波版|放送版|リマスター版|デジタルリマスター版|HDリマスター版|BD版|TV版|未公開版|ノーカット版)[\)）\]】])$`)
+	reTokubanSuffix       = regexp.MustCompile(`\s*(?:直前特番|事前特番|総集編特番|スペシャル特番|特別番組|特番)$`)
+	reHeadlinePunct       = regexp.MustCompile(`[?？!！…「“]`)
+	reSequelMarkerPrefix  = regexp.MustCompile(`(?i)^(?:[0-9０-９]|s[0-9０-９]|sp(?:[0-9０-９]|$)|(?:season|part|cour|movie|ova|oad|special|final|episode|ep|stage|chapter|act|vol|ver|return|returns|reborn|next|plus|zero|alpha|beta|omega|neo|dx|ex|turbo|kai|gt|ii+|iv|vi{1,3}|ix)|(?:第[0-9０-９一二三四五六七八九十]|[期弐参改]|続編|新章|外伝|スピンオフ|劇場版|総集編|前編|中編|後編|完結編|特番))`)
 	reEpRangeCanon    = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?:[-~～〜・、,/&]+\s*(?:\d+(?:\.\d+)?\s*[-~～〜・、,/&]+\s*)*)(?P<n2>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])(?:\s*[_\s]\s*(?P<sub>.+))?$`)
 	reEpLegacyMulti   = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])\s*(?:[_\s]*(?:[-~～〜・、,/&]+\s*)?(?:#|第)\s*)(?P<n2>\d+(?:\.\d+)?)\s*(?:[話回夜幕章編講戦])?(?:\s*[_\s]\s*(?P<sub>.+))?$`)
 	reEpSingle        = regexp.MustCompile(`^第\s*(?P<n1>\d+(?:\.\d+)?)\s*(?P<unit>[話回夜幕章編講戦])(?:\s*[_\s]\s*(?P<sub>.+))?$`)
@@ -632,7 +642,83 @@ func formatEpNum(raw string) string {
 	return norm
 }
 
-func NormalizeProgramName(name string) string {
+const programOuterTrimChars = " 　-:：・★☆◆◇▽▼♪※"
+
+var titleContinuationParticles = []string{
+	"から", "まで", "より", "って",
+	"が", "を", "は", "に", "の", "で", "と", "も", "へ", "や", "て",
+}
+
+func startsWithTitleContinuationParticle(s string) bool {
+	for _, p := range titleContinuationParticles {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripEPGBracketBlocks(s string) string {
+	pos := 0
+	for {
+		rel := strings.Index(s[pos:], "【")
+		if rel < 0 {
+			break
+		}
+		idx := pos + rel
+		afterOpen := idx + len("【")
+		relEnd := strings.Index(s[afterOpen:], "】")
+		if relEnd < 0 {
+			// Unclosed bracket: preserve index-0 title brackets, drop trailing EPG truncation.
+			if idx == 0 {
+				break
+			}
+			before := strings.TrimSpace(s[:idx])
+			if len([]rune(before)) >= 2 {
+				s = before
+			}
+			break
+		}
+		endIdx := afterOpen + relEnd
+		afterClose := endIdx + len("】")
+		if idx == 0 {
+			// Leading title bracket like 【タイトル】 is preserved.
+			pos = afterClose
+			continue
+		}
+		before := strings.TrimSpace(s[:idx])
+		after := strings.TrimSpace(s[afterClose:])
+		if len([]rune(before)) < 2 {
+			pos = afterClose
+			continue
+		}
+		if after == "" {
+			s = before
+			break
+		}
+		if startsWithTitleContinuationParticle(after) {
+			pos = afterClose
+			continue
+		}
+		if reHeadlinePunct.MatchString(after) {
+			s = before
+			break
+		}
+		s = before + " " + after
+		pos = len(before) + 1
+	}
+	return s
+}
+
+func stripIfRemainingRunes(s string, re *regexp.Regexp, minRunes int) string {
+	cand := strings.TrimSpace(re.ReplaceAllString(s, ""))
+	if cand != s && len([]rune(cand)) >= minRunes {
+		return cand
+	}
+	return s
+}
+
+func stripEPGProgramNoise(name string) string {
 	cleaned := reEpgStrip.ReplaceAllString(name, "")
 	var b strings.Builder
 	for _, ch := range cleaned {
@@ -645,14 +731,94 @@ func NormalizeProgramName(name string) string {
 			b.WriteRune(ch)
 		}
 	}
-	norm := reMultiSpace.ReplaceAllString(b.String(), " ")
-	norm = strings.Trim(norm, " 　-ー:：・")
-	return SanitizeFilename(norm)
+	cur := reMultiSpace.ReplaceAllString(b.String(), " ")
+	cur = strings.TrimLeft(strings.Trim(cur, programOuterTrimChars), "ー")
+
+	for iter := 0; iter < 3; iter++ {
+		prev := cur
+		cur = stripIfRemainingRunes(cur, reAngleSlotPrefix, 2)
+		cur = stripIfRemainingRunes(cur, reAngleSlotSuffix, 2)
+		if m := reGenreQuoteWrap.FindStringSubmatch(cur); m != nil {
+			inner := strings.TrimSpace(m[1])
+			if len([]rune(inner)) >= 2 {
+				cur = inner
+			}
+		}
+		cur = stripIfRemainingRunes(cur, reGenreLeadingPrefix, 2)
+		cur = stripIfRemainingRunes(cur, reBroadcastSlotPrefix, 2)
+		cur = stripIfRemainingRunes(cur, reBroadcastSlotSuffix, 2)
+		cur = stripEPGBracketBlocks(cur)
+		cur = stripIfRemainingRunes(cur, reEditionSuffix, 2)
+		cur = stripIfRemainingRunes(cur, reTokubanSuffix, 3)
+		if sp := strings.IndexByte(cur, ' '); sp > 0 {
+			head := strings.TrimSpace(cur[:sp])
+			tail := strings.TrimSpace(cur[sp+1:])
+			if len([]rune(head)) >= 2 && len([]rune(tail)) >= 10 && strings.Contains(tail, " ") && reHeadlinePunct.MatchString(tail) {
+				cur = head
+			}
+		}
+		cur = reMultiSpace.ReplaceAllString(cur, " ")
+		cur = strings.TrimLeft(strings.Trim(cur, programOuterTrimChars), "ー")
+		if cur == prev {
+			break
+		}
+	}
+	return cur
+}
+
+func NormalizeProgramName(name string) string {
+	return SanitizeFilename(stripEPGProgramNoise(name))
+}
+
+func canonicalKeyRaw(s string) string {
+	base := strings.ToLower(toHalfWidthASCII(reEpgStrip.ReplaceAllString(s, "")))
+	return reCanonStrip.ReplaceAllString(base, "")
 }
 
 func CanonicalProgramKey(name string) string {
-	base := strings.ToLower(toHalfWidthASCII(reEpgStrip.ReplaceAllString(name, "")))
-	return reCanonStrip.ReplaceAllString(base, "")
+	return canonicalKeyRaw(stripEPGProgramNoise(name))
+}
+
+func isLongTitleTruncationMatch(shortKey, longKey string) bool {
+	if shortKey == "" || longKey == "" || shortKey == longKey {
+		return false
+	}
+	shortRunes := []rune(shortKey)
+	if len(shortRunes) < 16 || len([]rune(longKey)) <= len(shortRunes) {
+		return false
+	}
+	if !strings.HasPrefix(longKey, shortKey) {
+		return false
+	}
+	rem := longKey[len(shortKey):]
+	if rem == "" || reSequelMarkerPrefix.MatchString(rem) {
+		return false
+	}
+	return true
+}
+
+func isExistingHeadlineExtension(shortName, longName string) bool {
+	sNorm := NormalizeProgramName(shortName)
+	lNorm := NormalizeProgramName(longName)
+	if sNorm == "" || lNorm == "" {
+		return false
+	}
+	if len([]rune(canonicalKeyRaw(sNorm))) < 2 {
+		return false
+	}
+	sLow := strings.ToLower(sNorm) + " "
+	lLow := strings.ToLower(lNorm)
+	if !strings.HasPrefix(lLow, sLow) {
+		return false
+	}
+	tail := strings.TrimSpace(lLow[len(sLow):])
+	if len([]rune(tail)) < 10 {
+		return false
+	}
+	if reSequelMarkerPrefix.MatchString(canonicalKeyRaw(tail)) {
+		return false
+	}
+	return reHeadlinePunct.MatchString(tail) || strings.Contains(tail, " ")
 }
 
 func matchNamed(re *regexp.Regexp, s string) map[string]string {
@@ -742,6 +908,9 @@ func ParseProgramAndEpisode(eventName, channelName string) (string, string) {
 		if gd == nil {
 			continue
 		}
+		if item.re == rePat4 && strings.Count(gd["prog"], "【") > strings.Count(gd["prog"], "】") {
+			continue
+		}
 		prog := NormalizeProgramName(gd["prog"])
 		if prog == "" {
 			prog = "Uncategorized"
@@ -799,7 +968,10 @@ func matchExistingSubdir(parent, targetName string, keyFn func(string) string) s
 	}
 	var matches []string
 	for _, ent := range entries {
-		if ent.IsDir() && keyFn(ent.Name()) == tgtKey {
+		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		if keyFn(ent.Name()) == tgtKey {
 			matches = append(matches, ent.Name())
 		}
 	}
@@ -821,6 +993,79 @@ func matchExistingSubdir(parent, targetName string, keyFn func(string) string) s
 		return len([]rune(a)) < len([]rune(b))
 	})
 	return matches[0]
+}
+
+func matchExistingProgramDir(parent, targetName string) string {
+	if targetName == "" {
+		return targetName
+	}
+	if info, err := os.Stat(filepath.Join(parent, targetName)); err == nil && info.IsDir() {
+		return targetName
+	}
+	tgtKey := CanonicalProgramKey(targetName)
+	if tgtKey == "" {
+		return targetName
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return targetName
+	}
+	var exactMatches, truncMatches, headlineMatches []string
+	for _, ent := range entries {
+		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		name := ent.Name()
+		entKey := CanonicalProgramKey(name)
+		if entKey == "" {
+			continue
+		}
+		switch {
+		case entKey == tgtKey:
+			exactMatches = append(exactMatches, name)
+		case isLongTitleTruncationMatch(entKey, tgtKey) || isLongTitleTruncationMatch(tgtKey, entKey):
+			truncMatches = append(truncMatches, name)
+		case isExistingHeadlineExtension(name, targetName) || isExistingHeadlineExtension(targetName, name):
+			headlineMatches = append(headlineMatches, name)
+		}
+	}
+	if len(exactMatches) > 0 {
+		sort.Slice(exactMatches, func(i, j int) bool {
+			a, b := exactMatches[i], exactMatches[j]
+			aNoSpace := !strings.Contains(a, " ")
+			bNoSpace := !strings.Contains(b, " ")
+			if aNoSpace != bNoSpace {
+				return aNoSpace
+			}
+			aLen, bLen := len([]rune(a)), len([]rune(b))
+			if aLen != bLen {
+				return aLen < bLen
+			}
+			return a < b
+		})
+		return exactMatches[0]
+	}
+	if len(truncMatches) > 0 {
+		sort.Slice(truncMatches, func(i, j int) bool {
+			aLen, bLen := len([]rune(truncMatches[i])), len([]rune(truncMatches[j]))
+			if aLen != bLen {
+				return aLen > bLen
+			}
+			return truncMatches[i] < truncMatches[j]
+		})
+		return truncMatches[0]
+	}
+	if len(headlineMatches) > 0 {
+		sort.Slice(headlineMatches, func(i, j int) bool {
+			aLen, bLen := len([]rune(headlineMatches[i])), len([]rune(headlineMatches[j]))
+			if aLen != bLen {
+				return aLen < bLen
+			}
+			return headlineMatches[i] < headlineMatches[j]
+		})
+		return headlineMatches[0]
+	}
+	return targetName
 }
 
 func buildTemplateTokens(channel, event, tag, scene string, now time.Time) (map[string]string, string, string) {
@@ -886,7 +1131,7 @@ func ResolveOutputPathParts(
 	switch fs {
 	case "program_episode":
 		if progDir != "" {
-			progDir = matchExistingSubdir(d, progDir, CanonicalProgramKey)
+			progDir = matchExistingProgramDir(d, progDir)
 			d = filepath.Join(d, progDir)
 		}
 		if epDir != "" {
@@ -910,7 +1155,7 @@ func ResolveOutputPathParts(
 		}
 	case "program":
 		if progDir != "" {
-			progDir = matchExistingSubdir(d, progDir, CanonicalProgramKey)
+			progDir = matchExistingProgramDir(d, progDir)
 			d = filepath.Join(d, progDir)
 		}
 		parts = []string{stamp}
@@ -923,7 +1168,7 @@ func ResolveOutputPathParts(
 	case "date_program":
 		d = filepath.Join(d, tokens["date_dash"])
 		if progDir != "" {
-			progDir = matchExistingSubdir(d, progDir, CanonicalProgramKey)
+			progDir = matchExistingProgramDir(d, progDir)
 			d = filepath.Join(d, progDir)
 		}
 		parts = []string{stamp}
@@ -1102,7 +1347,7 @@ func safeMoveTree(srcDir, dstDir string) int {
 				cand = filepath.Join(dstDir, fmt.Sprintf("%s_%d%s", stem, idx, ext))
 				idx++
 			}
-			if os.Rename(sp, cand) == nil {
+			if renameWithRetry(sp, cand) == nil {
 				moved++
 			}
 		}
@@ -1123,7 +1368,13 @@ func NormalizeAndMergeOutputDirs(baseDir string, skipAbs map[string]bool) map[st
 	if err != nil {
 		return map[string]any{"baseDir": baseDir, "renamedDirs": renamed, "mergedDirs": merged, "movedFiles": 0}
 	}
-	progGroups := make(map[string][]string)
+	type progGroup struct {
+		key     string
+		dirs    []string
+		repName string
+	}
+	// Pass 1a: group by exact canonical program key.
+	groupsByKey := make(map[string]*progGroup)
 	for _, ent := range entries {
 		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
 			continue
@@ -1134,16 +1385,21 @@ func NormalizeAndMergeOutputDirs(baseDir string, skipAbs map[string]bool) map[st
 			continue
 		}
 		k := CanonicalProgramKey(ent.Name())
-		if k != "" {
-			progGroups[k] = append(progGroups[k], p)
+		if k == "" {
+			continue
 		}
+		g, ok := groupsByKey[k]
+		if !ok {
+			g = &progGroup{key: k}
+			groupsByKey[k] = g
+		}
+		g.dirs = append(g.dirs, p)
 	}
-	var mergedProgDirs []string
-	for _, dirs := range progGroups {
-		sort.Strings(dirs)
-		bestName := filepath.Base(dirs[0])
+	for _, g := range groupsByKey {
+		sort.Strings(g.dirs)
+		bestName := filepath.Base(g.dirs[0])
 		bestScore := [3]int{99, 99, 9999}
-		for _, d := range dirs {
+		for _, d := range g.dirs {
 			orig := filepath.Base(d)
 			canon := NormalizeProgramName(orig)
 			if canon == "" {
@@ -1155,9 +1411,95 @@ func NormalizeAndMergeOutputDirs(baseDir string, skipAbs map[string]bool) map[st
 				bestName = canon
 			}
 		}
+		g.repName = bestName
+	}
+
+	// Pass 1b (truncation): merge truncated long-title groups into their full untruncated key.
+	keysByLen := make([]string, 0, len(groupsByKey))
+	for k := range groupsByKey {
+		keysByLen = append(keysByLen, k)
+	}
+	sort.Slice(keysByLen, func(i, j int) bool {
+		aLen, bLen := len([]rune(keysByLen[i])), len([]rune(keysByLen[j]))
+		if aLen != bLen {
+			return aLen < bLen
+		}
+		return keysByLen[i] < keysByLen[j]
+	})
+	for _, kShort := range keysByLen {
+		gShort, ok := groupsByKey[kShort]
+		if !ok {
+			continue
+		}
+		bestLong := ""
+		bestLongLen := 0
+		for _, kLong := range keysByLen {
+			if kLong == kShort {
+				continue
+			}
+			if _, exists := groupsByKey[kLong]; !exists {
+				continue
+			}
+			if isLongTitleTruncationMatch(kShort, kLong) {
+				l := len([]rune(kLong))
+				if l > bestLongLen || (l == bestLongLen && kLong < bestLong) {
+					bestLong = kLong
+					bestLongLen = l
+				}
+			}
+		}
+		if bestLong != "" {
+			groupsByKey[bestLong].dirs = append(groupsByKey[bestLong].dirs, gShort.dirs...)
+			delete(groupsByKey, kShort)
+		}
+	}
+
+	// Pass 1b (headline extension): merge base + headline groups into the shorter base title.
+	remKeys := make([]string, 0, len(groupsByKey))
+	for k := range groupsByKey {
+		remKeys = append(remKeys, k)
+	}
+	sort.Slice(remKeys, func(i, j int) bool {
+		aLen, bLen := len([]rune(remKeys[i])), len([]rune(remKeys[j]))
+		if aLen != bLen {
+			return aLen < bLen
+		}
+		return remKeys[i] < remKeys[j]
+	})
+	for _, kShort := range remKeys {
+		gShort, ok := groupsByKey[kShort]
+		if !ok {
+			continue
+		}
+		for _, kLong := range remKeys {
+			if kLong == kShort {
+				continue
+			}
+			gLong, exists := groupsByKey[kLong]
+			if !exists {
+				continue
+			}
+			if isExistingHeadlineExtension(gShort.repName, gLong.repName) {
+				gShort.dirs = append(gShort.dirs, gLong.dirs...)
+				delete(groupsByKey, kLong)
+			}
+		}
+	}
+
+	finalKeys := make([]string, 0, len(groupsByKey))
+	for k := range groupsByKey {
+		finalKeys = append(finalKeys, k)
+	}
+	sort.Strings(finalKeys)
+
+	var mergedProgDirs []string
+	for _, k := range finalKeys {
+		g := groupsByKey[k]
+		sort.Strings(g.dirs)
+		bestName := g.repName
 		targetDir := filepath.Join(baseDir, bestName)
-		if len(dirs) > 1 || filepath.Base(dirs[0]) != bestName {
-			for _, src := range dirs {
+		if len(g.dirs) > 1 || filepath.Base(g.dirs[0]) != bestName {
+			for _, src := range g.dirs {
 				absS, _ := filepath.Abs(src)
 				absT, _ := filepath.Abs(targetDir)
 				if strings.EqualFold(absS, absT) {
@@ -1166,7 +1508,7 @@ func NormalizeAndMergeOutputDirs(baseDir string, skipAbs map[string]bool) map[st
 				if st, err := os.Stat(targetDir); err == nil && st.IsDir() {
 					movedFiles += safeMoveTree(src, targetDir)
 					merged = append(merged, filepath.Base(src)+" -> "+bestName)
-				} else if os.Rename(src, targetDir) == nil {
+				} else if renameWithRetry(src, targetDir) == nil {
 					renamed = append(renamed, filepath.Base(src)+" -> "+bestName)
 				}
 			}
@@ -1185,7 +1527,7 @@ func NormalizeAndMergeOutputDirs(baseDir string, skipAbs map[string]bool) map[st
 		}
 		epGroups := make(map[string][]string)
 		for _, sub := range subs {
-			if !sub.IsDir() {
+			if !sub.IsDir() || strings.HasPrefix(sub.Name(), ".") {
 				continue
 			}
 			sp := filepath.Join(pdir, sub.Name())
@@ -1225,7 +1567,7 @@ func NormalizeAndMergeOutputDirs(baseDir string, skipAbs map[string]bool) map[st
 					if st, err := os.Stat(targetEp); err == nil && st.IsDir() {
 						movedFiles += safeMoveTree(src, targetEp)
 						merged = append(merged, filepath.Base(pdir)+`\`+filepath.Base(src)+" -> "+filepath.Base(pdir)+`\`+bestEp)
-					} else if os.Rename(src, targetEp) == nil {
+					} else if renameWithRetry(src, targetEp) == nil {
 						renamed = append(renamed, filepath.Base(pdir)+`\`+filepath.Base(src)+" -> "+filepath.Base(pdir)+`\`+bestEp)
 					}
 				}

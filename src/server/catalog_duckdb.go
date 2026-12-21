@@ -1500,7 +1500,7 @@ func (m *CatalogManager) runScanInternal(cfg StudioConfig) (int, error) {
 			}
 			if d.IsDir() {
 				name := strings.ToLower(d.Name())
-				if name == ".tmp" || name == "thumbcache" || name == "sessions" {
+				if strings.HasPrefix(name, ".") || name == "thumbcache" || name == "sessions" {
 					return filepath.SkipDir
 				}
 				return nil
