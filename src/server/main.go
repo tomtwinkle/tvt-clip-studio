@@ -69,6 +69,26 @@ func initPaths() {
 	}
 }
 
+func setLogPath(p string) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return
+	}
+	logMu.Lock()
+	logPath = filepath.Clean(p)
+	logMu.Unlock()
+}
+
+func resolveStudioDataDir(baseDir string, cfg StudioConfig) string {
+	if p := strings.TrimSpace(cfg.CatalogDBPath); p != "" {
+		dir := filepath.Dir(filepath.Clean(p))
+		if dir != "" && dir != "." {
+			return dir
+		}
+	}
+	return filepath.Join(baseDir, "Data")
+}
+
 func logMsg(format string, args ...any) {
 	logMu.Lock()
 	defer logMu.Unlock()
@@ -195,6 +215,10 @@ func inferCapturedAtForMedia(mediaPath string) string {
 
 func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string) *StudioServer {
 	cfg := LoadIniConfig(baseDir, iniPath)
+	if strings.TrimSpace(cfg.TempDir) != "" {
+		setLogPath(filepath.Join(cfg.TempDir, "TVTClipStudio_server.log"))
+	}
+	dataDir := resolveStudioDataDir(baseDir, cfg)
 	port := cfg.ServerPort
 	if portOverride > 0 {
 		port = portOverride
@@ -250,8 +274,8 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 			"elapsedSec": aiRes.ElapsedSec,
 		})
 	})
-	LoadLogoProfiles(baseDir)
-	SetCastCacheDir(baseDir)
+	LoadLogoProfilesFromDir(dataDir)
+	SetCastCacheDataDir(dataDir)
 	s.captureGate = NewCapturePriorityGate(1200 * time.Millisecond)
 	s.metaQueue = NewMetaWriteQueue(s.localAI, 2)
 	s.metaQueue.SetCaptureGate(s.captureGate)
@@ -1302,7 +1326,7 @@ func (s *StudioServer) loadMediaWithEventText(instanceID int, path, channel, eve
 						regions = append(regions, LogoMaskToRegion(m))
 					}
 					if len(regions) > 0 {
-						SaveLogoProfile(baseDir, ch, pr.DisplayWidth, pr.DisplayHeight, regions)
+						SaveLogoProfileToDir(resolveStudioDataDir(baseDir, cfgSnap), ch, pr.DisplayWidth, pr.DisplayHeight, regions)
 						rg0 := regions[0]
 						logMsg("[logo] Verified %d station watermark region(s) for %s (%dx%d, box=%dx%d@%d,%d, source=%s)",
 							len(regions), ch, pr.DisplayWidth, pr.DisplayHeight, rg0.W, rg0.H, rg0.X, rg0.Y, rg0.Source)

@@ -42,16 +42,24 @@ var (
 	castCacheDir string
 )
 
+// SetCastCacheDataDir configures persistent disk caching under <dataDir>/cast_cache.
+func SetCastCacheDataDir(dataDir string) {
+	if strings.TrimSpace(dataDir) == "" {
+		return
+	}
+	dir := filepath.Join(filepath.Clean(dataDir), "cast_cache")
+	_ = os.MkdirAll(dir, 0755)
+	castCacheMu.Lock()
+	castCacheDir = dir
+	castCacheMu.Unlock()
+}
+
 // SetCastCacheDir configures persistent disk caching under <baseDir>/Data/cast_cache.
 func SetCastCacheDir(baseDir string) {
 	if strings.TrimSpace(baseDir) == "" {
 		return
 	}
-	dir := filepath.Join(baseDir, "Data", "cast_cache")
-	_ = os.MkdirAll(dir, 0755)
-	castCacheMu.Lock()
-	castCacheDir = dir
-	castCacheMu.Unlock()
+	SetCastCacheDataDir(filepath.Join(baseDir, "Data"))
 }
 
 var (

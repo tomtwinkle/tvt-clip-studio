@@ -486,6 +486,7 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 		}
 		if v, ok := dirKeys["tempDir"]; ok {
 			s.cfg.TempDir = v
+			setLogPath(filepath.Join(v, "TVTClipStudio_server.log"))
 			s.sessionsDir = filepath.Join(v, "Sessions")
 			_ = os.MkdirAll(s.sessionsDir, 0755)
 			for id, inst := range s.sessions {
@@ -686,6 +687,9 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 		if s.catalog != nil {
 			s.catalog.UpdateConfig(cfgCopy)
 			if dbChanged {
+				dataDir := resolveStudioDataDir(baseDir, cfgCopy)
+				SetCastCacheDataDir(dataDir)
+				LoadLogoProfilesFromDir(dataDir)
 				go s.catalog.InitialScanIfNeeded(cfgCopy)
 			}
 		}

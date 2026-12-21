@@ -1,6 +1,7 @@
 package main
 
 import (
+	"image"
 	"os"
 	"path/filepath"
 	"strings"
@@ -598,5 +599,80 @@ func TestExtractLeadingEpisodeToken_AndTSFallback(t *testing.T) {
 	daiText := []byte{0x42, 0x68, 0x23, 0x31, 0x23, 0x30, 0x4F, 0x43}
 	if got := ExtractLeadingEpisodeFromTSBytes(buildEITPkt(daiText), 23608); got != "第10話" {
 		t.Errorf("ExtractLeadingEpisodeFromTSBytes JIS got %q, want 第10話", got)
+	}
+}
+
+func TestResolveStudioDataDirAndCustomPaths(t *testing.T) {
+	origLog := logPath
+	castCacheMu.Lock()
+	origCastDir := castCacheDir
+	castCacheMu.Unlock()
+	t.Cleanup(func() {
+		logMu.Lock()
+		logPath = origLog
+		logMu.Unlock()
+		castCacheMu.Lock()
+		castCacheDir = origCastDir
+		castCacheMu.Unlock()
+	})
+
+	fakeBase := filepath.Join(t.TempDir(), "appbase")
+	customData := filepath.Join(t.TempDir(), "extdata")
+	customTemp := filepath.Join(t.TempDir(), "exttemp")
+
+	// Empty CatalogDBPath falls back to <baseDir>/Data
+	if got := resolveStudioDataDir(fakeBase, StudioConfig{}); got != filepath.Join(fakeBase, "Data") {
+		t.Fatalf("empty CatalogDBPath -> %q, want %q", got, filepath.Join(fakeBase, "Data"))
+	}
+	// Custom CatalogDBPath derives its parent directory
+	customDB := filepath.Join(customData, "catalog.duckdb")
+	if got := resolveStudioDataDir(fakeBase, StudioConfig{CatalogDBPath: customDB}); got != filepath.Clean(customData) {
+		t.Fatalf("custom CatalogDBPath -> %q, want %q", got, filepath.Clean(customData))
+	}
+
+	// Custom data/temp helpers write exclusively under customData / customTemp, never fakeBase
+	SetCastCacheDataDir(customData)
+	castCacheMu.Lock()
+	gotCastDir := castCacheDir
+	castCacheMu.Unlock()
+	if gotCastDir != filepath.Join(customData, "cast_cache") {
+		t.Fatalf("castCacheDir = %q, want %q", gotCastDir, filepath.Join(customData, "cast_cache"))
+	}
+
+	mask := LogoMask{
+		Bounds: image.Rect(1700, 20, 1740, 40),
+		Alpha:  make([]float32, 40*20),
+		GradX:  make([]int8, 40*20),
+		GradY:  make([]int8, 40*20),
+		Source: "temporal",
+	}
+	mask.Alpha[10*40+20] = 1.0
+	mask.GradX[10*40+20] = 24
+	mask.GradY[10*40+20] = -12
+	reg := LogoMaskToRegion(mask)
+	SaveLogoProfileToDir(customData, "SAMPLE CH X", 1920, 1080, []LogoRegion{reg})
+	if _, err := os.Stat(filepath.Join(customData, "logo_profiles.json")); err != nil {
+		t.Fatalf("expected logo_profiles.json in customData: %v", err)
+	}
+	logoProfileMu.Lock()
+	delete(logoProfiles, logoProfileKey("SAMPLE CH X", 1920, 1080))
+	logoProfileMu.Unlock()
+	LoadLogoProfilesFromDir(customData)
+	if regs, ok := GetCachedLogoRegions("SAMPLE CH X", 1920, 1080); !ok || len(regs) == 0 {
+		t.Fatalf("LoadLogoProfilesFromDir failed to load saved profile: ok=%v len=%d", ok, len(regs))
+	}
+
+	customLog := filepath.Join(customTemp, "TVTClipStudio_server.log")
+	setLogPath(customLog)
+	logMsg("custom temp path test")
+	if _, err := os.Stat(customLog); err != nil {
+		t.Fatalf("expected server log in customTemp: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(fakeBase, "Data")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected Data dir created under fakeBase")
+	}
+	if _, err := os.Stat(filepath.Join(fakeBase, "Temp")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected Temp dir created under fakeBase")
 	}
 }

@@ -258,7 +258,14 @@ func filterValidLogoRegions(regions []LogoRegion, w, h int) []LogoRegion {
 }
 
 func LoadLogoProfiles(baseDir string) {
-	p := filepath.Join(baseDir, "Data", "logo_profiles.json")
+	LoadLogoProfilesFromDir(filepath.Join(baseDir, "Data"))
+}
+
+func LoadLogoProfilesFromDir(dataDir string) {
+	if strings.TrimSpace(dataDir) == "" {
+		return
+	}
+	p := filepath.Join(filepath.Clean(dataDir), "logo_profiles.json")
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		return
@@ -296,6 +303,13 @@ func LoadLogoProfiles(baseDir string) {
 }
 
 func SaveLogoProfile(baseDir, channel string, w, h int, regions []LogoRegion) {
+	SaveLogoProfileToDir(filepath.Join(baseDir, "Data"), channel, w, h, regions)
+}
+
+func SaveLogoProfileToDir(dataDir, channel string, w, h int, regions []LogoRegion) {
+	if strings.TrimSpace(dataDir) == "" {
+		return
+	}
 	ch := strings.TrimSpace(channel)
 	if normalizeLogoChannelKey(ch) == "" || w <= 0 || h <= 0 {
 		return
@@ -318,7 +332,7 @@ func SaveLogoProfile(baseDir, channel string, w, h int, regions []LogoRegion) {
 	}
 	logoProfileMu.Unlock()
 
-	dir := filepath.Join(baseDir, "Data")
+	dir := filepath.Clean(dataDir)
 	_ = os.MkdirAll(dir, 0755)
 	if b, err := json.MarshalIndent(list, "", "  "); err == nil {
 		_ = atomicWriteFile(filepath.Join(dir, "logo_profiles.json"), b, 0644)
