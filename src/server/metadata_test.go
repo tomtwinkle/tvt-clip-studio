@@ -738,4 +738,113 @@ func TestStagedTempLifecycle_MetaEnhanceAndLocalAI(t *testing.T) {
 	if _, err := os.Stat(goneTmp); !os.IsNotExist(err) {
 		t.Errorf("(f) deleted tmp_gone.png must not be resurrected")
 	}
+
+	// (g) EnhanceQueue and MetaWriteQueue finalize tmp_ BEFORE handing off to LocalAIManager
+	// so slow/queued VLM tagging never keeps output files prefixed with tmp_.
+	gEnhFinal := filepath.Join(dir, "g_enh.png")
+	gEnhTmp := withTempPrefix(gEnhFinal)
+	gMetaFinal := filepath.Join(dir, "g_meta.png")
+	gMetaTmp := withTempPrefix(gMetaFinal)
+	_ = os.WriteFile(gEnhTmp, pbuf.Bytes(), 0644)
+	_ = os.WriteFile(gMetaTmp, pbuf.Bytes(), 0644)
+
+	aiUnstarted := newTestLocalAIManager(aiCfg)
+	var gEnhFin, gMetaFin atomic.Int32
+	mqG := NewMetaWriteQueue(aiUnstarted, 1)
+	mqG.SetOnFinalized(func(_ int, fp string, sz int64) {
+		if fp == gMetaFinal && sz > 0 {
+			gMetaFin.Add(1)
+		}
+	})
+	eqG := NewEnhanceQueue(mqG, aiUnstarted, nil)
+	eqG.SetOnFinalized(func(_ int, fp string, sz int64) {
+		if fp == gEnhFinal && sz > 0 {
+			gEnhFin.Add(1)
+		}
+	})
+	eqG.extractFn = func(_ MediaProbe, _, _ float64, _ string, outPNG string) error {
+		return os.WriteFile(outPNG, pbuf.Bytes(), 0644)
+	}
+	eqG.upscaleFn = func(_, _, _ string, _, _ int) (*image.NRGBA, bool) {
+		return toNRGBA(makeTestPatternImage(32, 32)), true
+	}
+
+	if !eqG.Enqueue(EnhanceJob{
+		TempDir:    dir,
+		Probe:      MediaProbe{SrcWidth: 16, SrcHeight: 16, DisplayWidth: 32, DisplayHeight: 32},
+		Preset:     "anime_ai",
+		Ext:        "png",
+		DispW:      32,
+		DispH:      32,
+		Channel:    "サンプルCH",
+		Event:      "サンプル作品G #01",
+		FilePath:   gEnhFinal,
+		DT:         dt,
+		UseEmbed:   true,
+		StagedTemp: true,
+		MetaJob: &MetaWriteJob{
+			FilePath:   gEnhFinal,
+			Ext:        "png",
+			Channel:    "サンプルCH",
+			Event:      "サンプル作品G #01",
+			DT:         dt,
+			Preset:     "anime_ai",
+			StagedTemp: true,
+			AIJob: &AIEnrichJob{
+				FilePath:   gEnhFinal,
+				Ext:        "png",
+				StagedTemp: true,
+			},
+		},
+	}) {
+		t.Fatal("(g) enqueue enhance failed")
+	}
+	if !mqG.Enqueue(MetaWriteJob{
+		FilePath:   gMetaFinal,
+		Ext:        "png",
+		Channel:    "サンプルCH",
+		Event:      "サンプル作品G #02",
+		DT:         dt,
+		Preset:     "pure",
+		StagedTemp: true,
+		AIJob: &AIEnrichJob{
+			FilePath:   gMetaFinal,
+			Ext:        "png",
+			StagedTemp: true,
+		},
+	}) {
+		t.Fatal("(g) enqueue meta failed")
+	}
+
+	eqG.Stop(5 * time.Second)
+	mqG.Stop(5 * time.Second)
+
+	if gEnhFin.Load() != 1 || gMetaFin.Load() != 1 {
+		t.Errorf("(g) expected both finalized before AI ran: enh=%d meta=%d", gEnhFin.Load(), gMetaFin.Load())
+	}
+	for _, p := range []string{gEnhTmp, gMetaTmp} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("(g) staged tmp file still exists while AI job queued: %s", p)
+		}
+	}
+	for _, p := range []string{gEnhFinal, gMetaFinal} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("(g) final file missing while AI job queued: %s (%v)", p, err)
+		}
+	}
+	seenAI := make(map[string]bool)
+	for i := 0; i < 2; i++ {
+		select {
+		case aj := <-aiUnstarted.queue:
+			if aj.StagedTemp {
+				t.Errorf("(g) AI job %s must have StagedTemp=false", aj.FilePath)
+			}
+			seenAI[aj.FilePath] = true
+		default:
+			t.Fatalf("(g) expected 2 AI jobs queued in LocalAIManager, got %d", i)
+		}
+	}
+	if !seenAI[gEnhFinal] || !seenAI[gMetaFinal] {
+		t.Errorf("(g) missing expected AI jobs: %+v", seenAI)
+	}
 }

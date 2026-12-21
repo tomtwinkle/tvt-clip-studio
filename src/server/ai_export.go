@@ -1538,7 +1538,8 @@ func captureFromTSBytesInternal(
 	if !deferMeta || needSceneBeforeWrite {
 		syncMeta = metaVal
 	}
-	stagePrimary := asyncEnhance || (deferMeta && useEmbed)
+	queuedMeta := useEmbed && syncMeta == nil
+	stagePrimary := asyncEnhance || queuedMeta
 	diskPath := outPath
 	if stagePrimary {
 		diskPath = withTempPrefix(outPath)
@@ -1568,7 +1569,6 @@ func captureFromTSBytesInternal(
 		metaText = syncMeta.Description
 		capTimeStr = syncMeta.DT.Format("2006-01-02 15:04:05")
 	}
-	queuedMeta := useEmbed && syncMeta == nil
 	var stagedPaths []string
 	if stagePrimary {
 		stagedPaths = append(stagedPaths, outPath)
@@ -1612,7 +1612,7 @@ func captureFromTSBytesInternal(
 			CutType:        sceneInfo.CutType,
 			BaseVisualTags: append([]string{}, sceneInfo.VisualTags...),
 			IsLive:         true,
-			StagedTemp:     stagePrimary,
+			StagedTemp:     false,
 		}
 		if queuedMeta {
 			res["_metaJobs"] = []MetaWriteJob{{
@@ -2235,7 +2235,8 @@ func exportStillInternal(
 		if !deferMeta || needSceneBeforeWrite {
 			syncMeta = metaVal
 		}
-		stagePrimary := asyncEnhance || (deferMeta && useEmbed)
+		queuedMeta := useEmbed && syncMeta == nil
+		stagePrimary := asyncEnhance || queuedMeta
 		diskPath := outPath
 		if stagePrimary {
 			diskPath = withTempPrefix(outPath)
@@ -2267,7 +2268,6 @@ func exportStillInternal(
 			metaText = syncMeta.Description
 			capTimeStr = syncMeta.DT.Format("2006-01-02 15:04:05")
 		}
-		queuedMeta := useEmbed && syncMeta == nil
 		res := map[string]any{
 			"ok":               true,
 			"path":             outPath,
@@ -2309,7 +2309,7 @@ func exportStillInternal(
 				BaseVisualTags: append([]string{}, sceneInfo.VisualTags...),
 				UserTags:       append([]string{}, userTags...),
 				TimeSec:        &tVal,
-				StagedTemp:     stagePrimary,
+				StagedTemp:     false,
 			}
 			if queuedMeta {
 				res["_metaJobs"] = []MetaWriteJob{{
@@ -2649,7 +2649,7 @@ func exportStillInternal(
 			BaseVisualTags: append([]string{}, scInfo.VisualTags...),
 			UserTags:       append([]string{}, userTags...),
 			TimeSec:        &tVal,
-			StagedTemp:     queuedMeta,
+			StagedTemp:     false,
 		}
 	}
 	return res, nil

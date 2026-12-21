@@ -586,7 +586,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 			jsonBool(body, "copyClipboard", false),
 			jsonStr(body, "outputDir", ""), jsonStr(body, "folderStructure", ""),
 			st.CapturedAt, sceneNoteVal, jsonStr(body, "sceneTags", ""),
-			tagsList, embedPtr, incScenePtr, true,
+			tagsList, embedPtr, incScenePtr, false,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})

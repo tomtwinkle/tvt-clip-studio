@@ -42,16 +42,16 @@ func checkFreeDiskSpace(dir string, requiredBytes uint64) error {
 }
 
 // renameWithRetry atomically replaces dst with src, retrying briefly on
-// transient Windows file-sharing locks (Explorer/Defender/search indexer).
+// transient Windows file-sharing locks (Explorer/Defender/search indexer/cloud sync).
 func renameWithRetry(src, dst string) error {
 	var lastErr error
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 12; attempt++ {
 		if err := os.Rename(src, dst); err == nil {
 			return nil
 		} else {
 			lastErr = err
 		}
-		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+		time.Sleep(time.Duration(min((attempt+1)*25, 300)) * time.Millisecond)
 	}
 	return lastErr
 }
@@ -156,6 +156,7 @@ func finalizeTempOutput(finalPath string) (bool, int64, error) {
 		return false, fileSizeOrZero(clean), nil
 	}
 	if err := renameWithRetry(tmpPath, clean); err != nil {
+		logMsg("[finalize] Rename failed for %s -> %s: %v", tmpPath, clean, err)
 		return false, fileSizeOrZero(tmpPath), err
 	}
 	return true, fileSizeOrZero(clean), nil

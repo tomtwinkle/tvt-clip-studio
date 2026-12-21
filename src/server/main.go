@@ -603,6 +603,7 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 	wantAI := !skipAI && hasAI && s.localAI != nil
 	if wantAI {
 		rawAI.InstanceID = effInst
+		rawAI.StagedTemp = false
 	}
 	if hasEnh {
 		enhJob.InstanceID = effInst
@@ -632,7 +633,7 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 		}
 		if wantAI && matchedMeta != nil {
 			aiCopy := rawAI
-			aiCopy.StagedTemp = enhJob.StagedTemp
+			aiCopy.StagedTemp = false
 			matchedMeta.AIJob = &aiCopy
 		}
 		enhJob.MetaJob = matchedMeta
@@ -675,7 +676,7 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 			for i := range metaJobs {
 				if metaJobs[i].FilePath == rawAI.FilePath {
 					aiCopy := rawAI
-					aiCopy.StagedTemp = metaJobs[i].StagedTemp
+					aiCopy.StagedTemp = false
 					metaJobs[i].AIJob = &aiCopy
 					aiAttached = true
 					break
@@ -683,7 +684,7 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 			}
 			if !aiAttached {
 				aiCopy := rawAI
-				aiCopy.StagedTemp = metaJobs[0].StagedTemp
+				aiCopy.StagedTemp = false
 				metaJobs[0].AIJob = &aiCopy
 				aiAttached = true
 			}
@@ -721,9 +722,6 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 		return
 	}
 	if wantAI && s.localAI.EnqueueEnrich(rawAI) {
-		if rawAI.StagedTemp {
-			owned[normKey(rawAI.FilePath)] = true
-		}
 		res["aiMetadataQueued"] = true
 	}
 	updateStatus()

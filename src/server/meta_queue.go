@@ -212,22 +212,21 @@ func processMetaWriteJob(job MetaWriteJob, localAI *LocalAIManager, onFinalized 
 		}
 	}
 
-	aiQueued := false
-	if job.AIJob != nil && localAI != nil {
-		aiCopy := *job.AIJob
-		aiCopy.StagedTemp = job.StagedTemp
-		if aiCopy.InstanceID <= 0 {
-			aiCopy.InstanceID = max(1, job.InstanceID)
-		}
-		aiQueued = localAI.EnqueueEnrich(aiCopy)
-	}
-	if job.StagedTemp && !aiQueued {
+	if job.StagedTemp {
 		if renamed, sz, fErr := finalizeTempOutput(job.FilePath); fErr == nil && renamed && onFinalized != nil {
 			onFinalized(max(1, job.InstanceID), job.FilePath, sz)
 		}
 	}
 	if job.AfterWrite != nil {
 		job.AfterWrite(job.FilePath)
+	}
+	if job.AIJob != nil && localAI != nil {
+		aiCopy := *job.AIJob
+		aiCopy.StagedTemp = false
+		if aiCopy.InstanceID <= 0 {
+			aiCopy.InstanceID = max(1, job.InstanceID)
+		}
+		localAI.EnqueueEnrich(aiCopy)
 	}
 }
 
@@ -569,25 +568,7 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 		return
 	}
 
-	aiQueued := false
-	if job.MetaJob != nil && job.MetaJob.AIJob != nil && q.localAI != nil {
-		aiCopy := *job.MetaJob.AIJob
-		if aiCopy.Width <= 0 || aiCopy.Height <= 0 {
-			aiCopy.Width, aiCopy.Height = outW, outH
-		}
-		if aiCopy.CutType == "" || aiCopy.CutType == "通常カット" {
-			aiCopy.CutType = sc.CutType
-		}
-		if len(aiCopy.BaseVisualTags) == 0 && len(sc.VisualTags) > 0 {
-			aiCopy.BaseVisualTags = append([]string{}, sc.VisualTags...)
-		}
-		aiCopy.StagedTemp = job.StagedTemp
-		if aiCopy.InstanceID <= 0 {
-			aiCopy.InstanceID = max(1, job.InstanceID)
-		}
-		aiQueued = q.localAI.EnqueueEnrich(aiCopy)
-	}
-	if job.StagedTemp && !aiQueued {
+	if job.StagedTemp {
 		if renamed, fsz, fErr := finalizeTempOutput(job.FilePath); fErr == nil {
 			if fsz > 0 {
 				sz = fsz
@@ -603,7 +584,26 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 	if q.onEnhanced != nil {
 		q.onEnhanced(job, sz, elapsed)
 	}
-	if job.MetaJob != nil && job.MetaJob.AfterWrite != nil {
-		job.MetaJob.AfterWrite(job.FilePath)
+	if job.MetaJob != nil {
+		if job.MetaJob.AfterWrite != nil {
+			job.MetaJob.AfterWrite(job.FilePath)
+		}
+		if job.MetaJob.AIJob != nil && q.localAI != nil {
+			aiCopy := *job.MetaJob.AIJob
+			if aiCopy.Width <= 0 || aiCopy.Height <= 0 {
+				aiCopy.Width, aiCopy.Height = outW, outH
+			}
+			if aiCopy.CutType == "" || aiCopy.CutType == "通常カット" {
+				aiCopy.CutType = sc.CutType
+			}
+			if len(aiCopy.BaseVisualTags) == 0 && len(sc.VisualTags) > 0 {
+				aiCopy.BaseVisualTags = append([]string{}, sc.VisualTags...)
+			}
+			aiCopy.StagedTemp = false
+			if aiCopy.InstanceID <= 0 {
+				aiCopy.InstanceID = max(1, job.InstanceID)
+			}
+			q.localAI.EnqueueEnrich(aiCopy)
+		}
 	}
 }
