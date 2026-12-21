@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -39,6 +40,8 @@ type MetaWriteJob struct {
 type MetaWriteQueue struct {
 	ch      chan MetaWriteJob
 	localAI *LocalAIManager
+	gate    *CapturePriorityGate
+	drainCh chan struct{}
 	wg      sync.WaitGroup
 	once    sync.Once
 	mu      sync.Mutex
@@ -52,12 +55,22 @@ func NewMetaWriteQueue(localAI *LocalAIManager, workers int) *MetaWriteQueue {
 	q := &MetaWriteQueue{
 		ch:      make(chan MetaWriteJob, 256),
 		localAI: localAI,
+		drainCh: make(chan struct{}),
 	}
 	for i := 0; i < workers; i++ {
 		q.wg.Add(1)
 		go q.worker()
 	}
 	return q
+}
+
+func (q *MetaWriteQueue) SetCaptureGate(g *CapturePriorityGate) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.gate = g
+	q.mu.Unlock()
 }
 
 func (q *MetaWriteQueue) Enqueue(job MetaWriteJob) bool {
@@ -85,6 +98,7 @@ func (q *MetaWriteQueue) Stop(timeout time.Duration) {
 	q.once.Do(func() {
 		q.mu.Lock()
 		q.closed = true
+		close(q.drainCh)
 		close(q.ch)
 		q.mu.Unlock()
 	})
@@ -106,6 +120,10 @@ func (q *MetaWriteQueue) Stop(timeout time.Duration) {
 func (q *MetaWriteQueue) worker() {
 	defer q.wg.Done()
 	for job := range q.ch {
+		q.mu.Lock()
+		gate := q.gate
+		q.mu.Unlock()
+		gate.WaitUntilQuiet(q.drainCh)
 		processMetaWriteJob(job, q.localAI)
 	}
 }
@@ -202,6 +220,9 @@ type EnhanceQueue struct {
 	ch         chan EnhanceJob
 	metaQueue  *MetaWriteQueue
 	localAI    *LocalAIManager
+	gate       *CapturePriorityGate
+	drainCh    chan struct{}
+	pending    atomic.Int32
 	onEnhanced func(job EnhanceJob, sizeBytes int64, elapsedSec float64)
 	extractFn           func(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string) error
 	upscaleFn           func(baseDir, inPNG, preset string, dispW, dispH int) (*image.NRGBA, bool)
@@ -221,6 +242,7 @@ func NewEnhanceQueue(
 		ch:         make(chan EnhanceJob, 64),
 		metaQueue:  metaQueue,
 		localAI:    localAI,
+		drainCh:    make(chan struct{}),
 		onEnhanced: onEnhanced,
 		extractFn:  extractFrameToPNG,
 		upscaleFn:  nil,
@@ -228,6 +250,22 @@ func NewEnhanceQueue(
 	q.wg.Add(1)
 	go q.worker()
 	return q
+}
+
+func (q *EnhanceQueue) SetCaptureGate(g *CapturePriorityGate) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.gate = g
+	q.mu.Unlock()
+}
+
+func (q *EnhanceQueue) HasPending() bool {
+	if q == nil {
+		return false
+	}
+	return q.pending.Load() > 0 || len(q.ch) > 0
 }
 
 func (q *EnhanceQueue) Enqueue(job EnhanceJob) bool {
@@ -242,6 +280,7 @@ func (q *EnhanceQueue) Enqueue(job EnhanceJob) bool {
 	}
 	select {
 	case q.ch <- job:
+		q.pending.Add(1)
 		return true
 	default:
 		return false
@@ -255,11 +294,13 @@ func (q *EnhanceQueue) Stop(timeout time.Duration) {
 	q.once.Do(func() {
 		q.mu.Lock()
 		q.closed = true
+		close(q.drainCh)
 		close(q.ch)
 		q.mu.Unlock()
 	})
 	cleanup := func() {
 		for job := range q.ch {
+			q.pending.Add(-1)
 			if job.OwnsTS && job.SrcTSPath != "" {
 				_ = os.Remove(job.SrcTSPath)
 			}
@@ -289,6 +330,7 @@ func (q *EnhanceQueue) Stop(timeout time.Duration) {
 				if job.OwnsTS && job.SrcTSPath != "" {
 					_ = os.Remove(job.SrcTSPath)
 				}
+				q.pending.Add(-1)
 			default:
 				q.mu.Unlock()
 				return
@@ -300,11 +342,16 @@ func (q *EnhanceQueue) Stop(timeout time.Duration) {
 func (q *EnhanceQueue) worker() {
 	defer q.wg.Done()
 	for job := range q.ch {
+		q.mu.Lock()
+		gate := q.gate
+		q.mu.Unlock()
+		gate.WaitUntilQuiet(q.drainCh)
 		q.processEnhanceJob(job)
 	}
 }
 
 func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
+	defer q.pending.Add(-1)
 	t0 := time.Now()
 	if job.OwnsTS && job.SrcTSPath != "" {
 		defer os.Remove(job.SrcTSPath)

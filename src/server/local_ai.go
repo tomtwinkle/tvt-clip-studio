@@ -97,7 +97,9 @@ type LocalAIManager struct {
 	stopCh     chan struct{}
 	wg         sync.WaitGroup
 	stopped    bool
-	onComplete func(AIEnrichJob, LocalAIAnalysis)
+	onComplete       func(AIEnrichJob, LocalAIAnalysis)
+	gate             *CapturePriorityGate
+	enhancePendingFn func() bool
 	// inflight / recentDone track save-time enrichment jobs (keyed by CanonicalFileID)
 	// so the library backfill never analyzes the same file twice in parallel.
 	inflight   map[string]bool
@@ -122,6 +124,16 @@ func NewLocalAIManager(baseDir string, cfg StudioConfig, onComplete func(AIEnric
 	go m.workerLoop()
 	go m.reaperLoop()
 	return m
+}
+
+func (m *LocalAIManager) SetCaptureGate(g *CapturePriorityGate, enhancePendingFn func() bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.gate = g
+	m.enhancePendingFn = enhancePendingFn
+	m.mu.Unlock()
 }
 
 func (m *LocalAIManager) UpdateConfig(cfg StudioConfig) {
@@ -189,6 +201,23 @@ func (m *LocalAIManager) workerLoop() {
 		case <-m.stopCh:
 			return
 		case job := <-m.queue:
+			m.mu.Lock()
+			gate := m.gate
+			enhPending := m.enhancePendingFn
+			m.mu.Unlock()
+			for {
+				if !gate.WaitUntilQuiet(m.stopCh) {
+					return
+				}
+				if enhPending == nil || !enhPending() {
+					break
+				}
+				select {
+				case <-m.stopCh:
+					return
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
 			m.enrichFile(job)
 		}
 	}

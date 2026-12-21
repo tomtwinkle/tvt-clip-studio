@@ -163,10 +163,12 @@ type StudioServer struct {
 	nicoMu         sync.Mutex
 	nicoInflight   map[string]*nicoInflightCall
 	nicoEmptyCache map[string]nicoEmptyCacheEntry
-	localAI        *LocalAIManager
-	metaQueue      *MetaWriteQueue
-	enhanceQueue   *EnhanceQueue
-	catalog        *CatalogManager
+	localAI           *LocalAIManager
+	metaQueue         *MetaWriteQueue
+	enhanceQueue      *EnhanceQueue
+	aribDialogueQueue *ARIBDialogueQueue
+	captureGate       *CapturePriorityGate
+	catalog           *CatalogManager
 	shutdownCh     chan struct{}
 	shutdownOnce   sync.Once
 	// Automatic AI metadata backfill for library items (see ai_backfill.go)
@@ -250,7 +252,9 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 	})
 	LoadLogoProfiles(baseDir)
 	SetCastCacheDir(baseDir)
+	s.captureGate = NewCapturePriorityGate(1200 * time.Millisecond)
 	s.metaQueue = NewMetaWriteQueue(s.localAI, 2)
+	s.metaQueue.SetCaptureGate(s.captureGate)
 	s.enhanceQueue = NewEnhanceQueue(s.metaQueue, s.localAI, func(job EnhanceJob, sizeBytes int64, elapsedSec float64) {
 		if s.catalog != nil && sizeBytes > 0 {
 			s.catalog.EnqueueFileStatUpdate(job.FilePath, sizeBytes, job.DT.Unix())
@@ -266,6 +270,9 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 			"previewUrl": s.registerOutputToken(job.FilePath),
 		})
 	})
+	s.enhanceQueue.SetCaptureGate(s.captureGate)
+	s.localAI.SetCaptureGate(s.captureGate, s.enhanceQueue.HasPending)
+	s.aribDialogueQueue = NewARIBDialogueQueue(s.catalog, s.captureGate)
 	go s.catalog.InitialScanIfNeeded(cfg)
 	go s.runAIBackfillLoop()
 	// Restore saved active_state_<N>.json files up to instance 16
@@ -1638,6 +1645,9 @@ func main() {
 	_ = httpSrv.Close()
 	if srv.enhanceQueue != nil {
 		srv.enhanceQueue.Stop(8 * time.Second)
+	}
+	if srv.aribDialogueQueue != nil {
+		srv.aribDialogueQueue.Stop(3 * time.Second)
 	}
 	if srv.metaQueue != nil {
 		srv.metaQueue.Stop(5 * time.Second)

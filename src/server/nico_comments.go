@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -747,6 +748,206 @@ func HasLocalNicoJKLogDir(baseDir string, cfg StudioConfig, jkID string) (hasRoo
 	return hasRoot, false
 }
 
+type cachedNicoChat struct {
+	absSec float64
+	text   string
+	pos    string
+	color  string
+	size   string
+	mail   string
+}
+
+type nicoJKFileCacheEntry struct {
+	size     int64
+	modNano  int64
+	tailBuf  []byte
+	chats    []cachedNicoChat
+	lastUsed time.Time
+}
+
+var (
+	nicoJKCacheMu sync.Mutex
+	nicoJKCache   = make(map[string]*nicoJKFileCacheEntry)
+)
+
+func parseNicoChatsChunk(raw []byte) ([]cachedNicoChat, []byte) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	text := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
+	if !strings.Contains(text, "<chat") {
+		return nil, nil
+	}
+	var tail []byte
+	parsePart := text
+	// Preserve any trailing incomplete <chat element so incremental appends never split a tag.
+	if lastOpen := strings.LastIndex(text, "<chat"); lastOpen >= 0 {
+		if !strings.Contains(text[lastOpen:], "</chat>") {
+			tail = []byte(text[lastOpen:])
+			parsePart = text[:lastOpen]
+		}
+	}
+	matches := reChatElem.FindAllStringSubmatch(parsePart, -1)
+	if len(matches) == 0 {
+		return nil, tail
+	}
+	out := make([]cachedNicoChat, 0, len(matches))
+	for _, m := range matches {
+		attrs := m[1]
+		txt := strings.TrimSpace(html.UnescapeString(m[2]))
+		if txt == "" {
+			continue
+		}
+		dm := reAttrDate.FindStringSubmatch(attrs)
+		if len(dm) < 2 {
+			continue
+		}
+		d, err := strconv.ParseFloat(dm[1], 64)
+		if err != nil || d <= 0 {
+			continue
+		}
+		var us float64
+		if um := reAttrDateUsec.FindStringSubmatch(attrs); len(um) >= 2 {
+			us, _ = strconv.ParseFloat(um[1], 64)
+		}
+		mail := ""
+		if mm := reAttrMail.FindStringSubmatch(attrs); len(mm) >= 2 {
+			mail = html.UnescapeString(mm[1])
+		}
+		pos, col, sz := parseNicoMail(mail)
+		out = append(out, cachedNicoChat{
+			absSec: d + us/1e6,
+			text:   txt,
+			pos:    pos,
+			color:  col,
+			size:   sz,
+			mail:   strings.TrimSpace(mail),
+		})
+	}
+	return out, tail
+}
+
+func readCachedNicoJKWindow(fullPath string, startUnix, endUnix int64) []NicoComment {
+	fi, err := os.Stat(fullPath)
+	if err != nil || fi.IsDir() {
+		return nil
+	}
+	key := strings.ToLower(filepath.Clean(fullPath))
+	sz := fi.Size()
+	modNano := fi.ModTime().UnixNano()
+
+	nicoJKCacheMu.Lock()
+	ent, ok := nicoJKCache[key]
+	var chats []cachedNicoChat
+	if ok && ent.size == sz && ent.modNano == modNano {
+		ent.lastUsed = time.Now()
+		chats = ent.chats
+		nicoJKCacheMu.Unlock()
+	} else if ok && sz > ent.size {
+		prevSize := ent.size
+		prevTail := append([]byte(nil), ent.tailBuf...)
+		prevChats := ent.chats
+		nicoJKCacheMu.Unlock()
+
+		f, oErr := os.Open(fullPath)
+		if oErr != nil {
+			return nil
+		}
+		if _, sErr := f.Seek(prevSize, io.SeekStart); sErr != nil {
+			_ = f.Close()
+			return nil
+		}
+		appended, rErr := io.ReadAll(f)
+		_ = f.Close()
+		if rErr != nil {
+			return nil
+		}
+		var chunk []byte
+		if len(prevTail) > 0 {
+			chunk = make([]byte, len(prevTail)+len(appended))
+			copy(chunk, prevTail)
+			copy(chunk[len(prevTail):], appended)
+		} else {
+			chunk = appended
+		}
+		added, newTail := parseNicoChatsChunk(chunk)
+		merged := make([]cachedNicoChat, len(prevChats)+len(added))
+		copy(merged, prevChats)
+		copy(merged[len(prevChats):], added)
+
+		nicoJKCacheMu.Lock()
+		nicoJKCache[key] = &nicoJKFileCacheEntry{
+			size:     sz,
+			modNano:  modNano,
+			tailBuf:  newTail,
+			chats:    merged,
+			lastUsed: time.Now(),
+		}
+		chats = merged
+		nicoJKCacheMu.Unlock()
+	} else {
+		nicoJKCacheMu.Unlock()
+		raw, rErr := os.ReadFile(fullPath)
+		if rErr != nil {
+			return nil
+		}
+		parsed, newTail := parseNicoChatsChunk(raw)
+		nicoJKCacheMu.Lock()
+		if len(nicoJKCache) >= 16 {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range nicoJKCache {
+				if oldestKey == "" || v.lastUsed.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.lastUsed
+				}
+			}
+			if oldestKey != "" {
+				delete(nicoJKCache, oldestKey)
+			}
+		}
+		nicoJKCache[key] = &nicoJKFileCacheEntry{
+			size:     sz,
+			modNano:  modNano,
+			tailBuf:  newTail,
+			chats:    parsed,
+			lastUsed: time.Now(),
+		}
+		chats = parsed
+		nicoJKCacheMu.Unlock()
+	}
+
+	if len(chats) == 0 {
+		return nil
+	}
+	minT := float64(startUnix) - 5.0
+	maxT := float64(endUnix) + 5.0
+	var out []NicoComment
+	for _, ch := range chats {
+		if startUnix > 0 && endUnix > startUnix {
+			if ch.absSec < minT || ch.absSec > maxT {
+				continue
+			}
+		}
+		rel := ch.absSec - float64(startUnix)
+		if rel < 0 {
+			rel = 0
+		}
+		out = append(out, NicoComment{
+			TimeSec: rel,
+			Text:    ch.text,
+			Pos:     ch.pos,
+			Color:   ch.color,
+			Size:    ch.size,
+			Mail:    ch.mail,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return normalizeNicoComments(out)
+}
+
 // FindLocalNicoJKComments searches local TVTest NicoJK log folders for jk<id> logs overlapping [startUnix, endUnix].
 func FindLocalNicoJKComments(baseDir string, cfg StudioConfig, jkID string, startUnix, endUnix int64) (string, []NicoComment) {
 	if jkID == "" || startUnix <= 0 || endUnix <= startUnix {
@@ -777,11 +978,7 @@ func FindLocalNicoJKComments(baseDir string, cfg StudioConfig, jkID string, star
 				}
 			}
 			full := filepath.Join(chDir, name)
-			raw, rErr := os.ReadFile(full)
-			if rErr != nil {
-				continue
-			}
-			if c := ParseNicoCommentsWindow(raw, startUnix, endUnix); len(c) > 0 {
+			if c := readCachedNicoJKWindow(full, startUnix, endUnix); len(c) > 0 {
 				all = append(all, c...)
 				if matchedFile == "" {
 					matchedFile = full

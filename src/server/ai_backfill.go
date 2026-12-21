@@ -96,7 +96,7 @@ func (s *StudioServer) runAIBackfillLoop() {
 			s.aiBackfillActive.Store(false)
 			continue
 		}
-		if s.localAI.HasPendingJobs() {
+		if s.localAI.HasPendingJobs() || (s.captureGate != nil && s.captureGate.IsBusy()) || (s.enhanceQueue != nil && s.enhanceQueue.HasPending()) {
 			wait = aiBackfillBusyRetry
 			continue
 		}

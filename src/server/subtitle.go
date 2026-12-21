@@ -1013,6 +1013,10 @@ func ShiftASSToWindow(assRaw string, startSec, endSec float64) string {
 	return strings.Join(out, "\n")
 }
 
+func hasValidASSHeader(s string) bool {
+	return strings.Contains(s, "[Script Info]") && strings.Contains(s, "[Events]")
+}
+
 // ExtractARIBSubtitlesASS extracts native ASS with exact ARIB positioning (\pos) and per-speaker colors.
 // Aligns subtitle timestamps to format.start_time (matching video -ss) via -itsoffset -<formatStartTime> -copyts,
 // preserving full-width Japanese glyphs and leaving ARIB clear-screen (CS) events intact for Go end-time resolution.
@@ -1048,18 +1052,29 @@ func ExtractARIBSubtitlesASS(probe MediaProbe) (string, error) {
 	aribCapArgs := []string{"-c:s", "libaribcaption", "-sub_type", "ass", "-ass_single_rect", "0", "-replace_msz_japanese", "0"}
 	if ptsBase := probeSubtitlePTSBase(probe); ptsBase > 0.001 {
 		offArgs := []string{"-itsoffset", fmt.Sprintf("-%.6f", ptsBase), "-copyts"}
-		if s, err := runDec(offArgs, aribCapArgs, []string{"-vn", "-an"}, nil); err == nil && strings.Contains(s, "Dialogue:") && assHasValidOffsetTimings(s) {
-			return s, nil
+		if s, err := runDec(offArgs, aribCapArgs, []string{"-vn", "-an"}, nil); err == nil {
+			if strings.Contains(s, "Dialogue:") {
+				if assHasValidOffsetTimings(s) {
+					return s, nil
+				}
+			} else if hasValidASSHeader(s) {
+				// Cleanly decoded with zero captions in stream; avoid redundant fallback spawns.
+				return s, nil
+			}
 		}
 	}
 	// Fallback: anchor muxer start_time via video stream if available (handles rare 33-bit PTS wraps)
 	if vSpec := ffmpegStreamSpec(probe, "video"); vSpec != "" {
-		if s, err := runDec(nil, aribCapArgs, []string{"-vn", "-an"}, []string{"-map", vSpec, "-t", "0.05", "-c", "copy", "-f", "null", "-"}); err == nil && strings.Contains(s, "Dialogue:") {
-			return s, nil
+		if s, err := runDec(nil, aribCapArgs, []string{"-vn", "-an"}, []string{"-map", vSpec, "-t", "0.05", "-c", "copy", "-f", "null", "-"}); err == nil {
+			if strings.Contains(s, "Dialogue:") || hasValidASSHeader(s) {
+				return s, nil
+			}
 		}
 	}
-	if s, err := runDec(nil, aribCapArgs, []string{"-vn", "-an"}, nil); err == nil && strings.Contains(s, "Dialogue:") {
-		return s, nil
+	if s, err := runDec(nil, aribCapArgs, []string{"-vn", "-an"}, nil); err == nil {
+		if strings.Contains(s, "Dialogue:") || hasValidASSHeader(s) {
+			return s, nil
+		}
 	}
 
 	// Fallback: libaribb24
@@ -1346,6 +1361,23 @@ func ExtractARIBCuesWithColors(rawASS string) []SubtitleCue {
 	return cues
 }
 
+// BuildShiftedARIBASSFromRaw shifts a pre-extracted native ASS document to [startSec, endSec]
+// without spawning FFmpeg again. Returns "" if rawASS confirms zero captions or none overlap.
+func BuildShiftedARIBASSFromRaw(rawASS string, probe MediaProbe, cfg StudioConfig, startSec, endSec float64, dispW, dispH int) string {
+	if rawASS != "" {
+		if strings.Contains(rawASS, "Dialogue:") {
+			if shifted := ShiftASSToWindow(rawASS, startSec, endSec); shifted != "" {
+				return ApplyUserStyleToNativeASS(shifted, cfg)
+			}
+			return ""
+		}
+		if hasValidASSHeader(rawASS) {
+			return ""
+		}
+	}
+	return ""
+}
+
 // BuildShiftedARIBASS returns an ASS subtitle script shifted to [startSec, endSec] (with startSec -> 0:00:00.00).
 // Prioritizes native libaribb24 ASS so per-speaker ARIB text colors (green/yellow/cyan/white) are preserved,
 // applying only the user's font and background opacity settings, and falls back to SRT cues if native ASS is empty.
@@ -1369,19 +1401,20 @@ func BuildShiftedARIBASS(probe MediaProbe, cfg StudioConfig, startSec, endSec fl
 		}
 	}
 	if rawASS == "" && (probe.HasSubtitles || probe.SubtitleStreamIndex != nil || probe.SubtitlePID > 0) {
-		if ex, err := ExtractARIBSubtitlesASS(probe); err == nil && strings.Contains(ex, "Dialogue:") {
-			rawASS = stampASSCacheMarker(ex)
-			if assCachePath != "" {
-				_ = atomicWriteFile(assCachePath, []byte(rawASS), 0644)
+		if ex, err := ExtractARIBSubtitlesASS(probe); err == nil {
+			if strings.Contains(ex, "Dialogue:") {
+				rawASS = stampASSCacheMarker(ex)
+				if assCachePath != "" {
+					_ = atomicWriteFile(assCachePath, []byte(rawASS), 0644)
+				}
+			} else if hasValidASSHeader(ex) {
+				// Cleanly decoded with zero captions in stream; skip slow SRT fallback.
+				return ""
 			}
 		}
 	}
 	if rawASS != "" {
-		if shifted := ShiftASSToWindow(rawASS, startSec, endSec); shifted != "" {
-			return ApplyUserStyleToNativeASS(shifted, cfg)
-		}
-		// Native ASS decoded cleanly and confirmed no subtitle is active in this window (e.g. cleared by CS).
-		return ""
+		return BuildShiftedARIBASSFromRaw(rawASS, probe, cfg, startSec, endSec, dispW, dispH)
 	}
 
 	// Fallback: saved or freshly extracted SRT cues

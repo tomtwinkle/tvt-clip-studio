@@ -143,6 +143,505 @@ var errTargetStreamNotReady = errors.New("requested service/video PID stream dim
 
 // ProbeMediaFast probes TS/media headers with smaller limits first (~120ms vs ~170ms)
 // and falls back to the full ProbeMedia scan if needed.
+func findTSSyncOffset(tsBytes []byte) int {
+	n := len(tsBytes)
+	if n < 188*3 {
+		if n >= 188 && tsBytes[0] == 0x47 {
+			return 0
+		}
+		return -1
+	}
+	limit := min(n-188*2, 188*4)
+	for i := 0; i < limit; i++ {
+		if tsBytes[i] == 0x47 && tsBytes[i+188] == 0x47 && tsBytes[i+376] == 0x47 {
+			return i
+		}
+	}
+	return -1
+}
+
+// tsHasPacketsForPID performs a fast 188-byte stride header scan to check whether
+// any payload-bearing packet for pid exists in tsBytes (no disk I/O or ffprobe).
+func tsHasPacketsForPID(tsBytes []byte, pid int) bool {
+	if pid <= 0 || len(tsBytes) < 188 {
+		return false
+	}
+	syncOff := findTSSyncOffset(tsBytes)
+	if syncOff < 0 {
+		return false
+	}
+	target := pid & 0x1FFF
+	for off := syncOff; off+188 <= len(tsBytes); off += 188 {
+		pkt := tsBytes[off : off+188]
+		if pkt[0] != 0x47 {
+			continue
+		}
+		p := ((int(pkt[1]) & 0x1F) << 8) | int(pkt[2])
+		if p == target && (pkt[3]&0x10) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTSPacketPayload(pkt []byte) ([]byte, bool) {
+	if len(pkt) < 188 || pkt[0] != 0x47 {
+		return nil, false
+	}
+	afc := (pkt[3] >> 4) & 0x03
+	if afc == 0 || afc == 2 {
+		return nil, false
+	}
+	off := 4
+	if afc == 3 {
+		if off >= 188 {
+			return nil, false
+		}
+		afLen := int(pkt[off])
+		off += 1 + afLen
+	}
+	if off >= 188 {
+		return nil, false
+	}
+	return pkt[off:188], true
+}
+
+func parsePESTimestampPTS(pes []byte) (int64, bool) {
+	if len(pes) < 14 || pes[0] != 0 || pes[1] != 0 || pes[2] != 1 {
+		return 0, false
+	}
+	flags := pes[7]
+	if (flags & 0x80) == 0 {
+		return 0, false
+	}
+	pts := (int64(pes[9]&0x0E) << 29) |
+		(int64(pes[10]) << 22) |
+		(int64(pes[11]&0xFE) << 14) |
+		(int64(pes[12]) << 7) |
+		(int64(pes[13]&0xFE) >> 1)
+	return pts, true
+}
+
+func tsPTSDiffSeconds(first, last int64) float64 {
+	const wrap = int64(1) << 33
+	diff := last - first
+	if diff < 0 && -diff > wrap/2 {
+		diff += wrap
+	}
+	if diff < 0 {
+		return 0
+	}
+	return float64(diff) / 90000.0
+}
+
+func parseMPEG2SeqHeader(buf []byte) (w, h, dispW int, fps float64, ok bool) {
+	for i := 0; i+11 < len(buf); i++ {
+		if buf[i] != 0x00 || buf[i+1] != 0x00 || buf[i+2] != 0x01 || buf[i+3] != 0xB3 {
+			continue
+		}
+		b4, b5, b6, b7 := buf[i+4], buf[i+5], buf[i+6], buf[i+7]
+		sw := (int(b4) << 4) | (int(b5) >> 4)
+		sh := ((int(b5) & 0x0F) << 8) | int(b6)
+		if sw < 160 || sh < 120 || sw > 4096 || sh > 2160 {
+			continue
+		}
+		arInfo := (b7 >> 4) & 0x0F
+		frCode := b7 & 0x0F
+		var fr float64
+		switch frCode {
+		case 1:
+			fr = 23.976
+		case 2:
+			fr = 24.0
+		case 3:
+			fr = 25.0
+		case 4:
+			fr = 29.97
+		case 5:
+			fr = 30.0
+		case 6:
+			fr = 50.0
+		case 7:
+			fr = 59.94
+		case 8:
+			fr = 60.0
+		default:
+			continue
+		}
+		dw := sw
+		switch arInfo {
+		case 2: // DAR 4:3
+			dw = int(math.Round(float64(sh) * 4.0 / 3.0))
+		case 3: // DAR 16:9
+			dw = int(math.Round(float64(sh) * 16.0 / 9.0))
+		case 4: // DAR 2.21:1
+			dw = int(math.Round(float64(sh) * 2.21))
+		}
+		if sh == 1080 && dw >= 1900 && dw <= 1940 {
+			dw = 1920
+		} else if dw%2 != 0 {
+			dw++
+		}
+		return sw, sh, dw, fr, true
+	}
+	return 0, 0, 0, 0, false
+}
+
+func isARIBSubtitlePMTDescriptors(desc []byte) bool {
+	for i := 0; i+2 <= len(desc); {
+		tag := desc[i]
+		dlen := int(desc[i+1])
+		i += 2
+		if i+dlen > len(desc) {
+			break
+		}
+		body := desc[i : i+dlen]
+		switch tag {
+		case 0xFD: // data_component_descriptor
+			if len(body) >= 2 && ((int(body[0])<<8)|int(body[1])) == 0x0008 {
+				return true
+			}
+		case 0x52: // stream_identifier_descriptor
+			if len(body) >= 1 && ((body[0] >= 0x30 && body[0] <= 0x37) || body[0] == 0x87) {
+				return true
+			}
+		}
+		i += dlen
+	}
+	return false
+}
+
+// ProbeTSBytesFast extracts MediaProbe metadata directly from in-memory MPEG-2
+// broadcast TS bytes (PAT/PMT, MPEG-2 sequence header, and PES PTS span) to
+// avoid spawning ffprobe on every instant/auto capture. Returns ok=false for
+// non-MPEG2 streams or incomplete headers so callers fall back to ffprobe.
+func ProbeTSBytesFast(tsBytes []byte, path string, serviceID, videoPID, subtitlePID int) (MediaProbe, bool) {
+	syncOff := findTSSyncOffset(tsBytes)
+	if syncOff < 0 {
+		return MediaProbe{}, false
+	}
+	maxScan := min(len(tsBytes), syncOff+1536*1024)
+
+	// Collect PAT sections to map program_number -> PMT PID
+	pmtByProg := make(map[int]int)
+	var patBuf []byte
+	for off := syncOff; off+188 <= maxScan; off += 188 {
+		pkt := tsBytes[off : off+188]
+		if pkt[0] != 0x47 {
+			continue
+		}
+		pid := ((int(pkt[1]) & 0x1F) << 8) | int(pkt[2])
+		if pid != 0x0000 {
+			continue
+		}
+		pusi := (pkt[1] & 0x40) != 0
+		pay, ok := extractTSPacketPayload(pkt)
+		if !ok {
+			continue
+		}
+		if pusi {
+			if len(pay) < 1 {
+				continue
+			}
+			ptr := int(pay[0])
+			if 1+ptr >= len(pay) {
+				continue
+			}
+			patBuf = append(patBuf[:0], pay[1+ptr:]...)
+		} else if len(patBuf) > 0 {
+			patBuf = append(patBuf, pay...)
+		}
+		if len(patBuf) < 8 || patBuf[0] != 0x00 {
+			continue
+		}
+		secLen := ((int(patBuf[1]) & 0x0F) << 8) | int(patBuf[2])
+		if secLen < 9 || len(patBuf) < 3+secLen {
+			continue
+		}
+		end := 3 + secLen - 4
+		for i := 8; i+4 <= end; i += 4 {
+			progNum := (int(patBuf[i]) << 8) | int(patBuf[i+1])
+			pmtPID := ((int(patBuf[i+2]) & 0x1F) << 8) | int(patBuf[i+3])
+			if progNum > 0 && pmtPID > 0 {
+				pmtByProg[progNum] = pmtPID
+			}
+		}
+		if len(pmtByProg) > 0 {
+			break
+		}
+	}
+	if len(pmtByProg) == 0 {
+		return MediaProbe{}, false
+	}
+
+	// Build candidate PMT PIDs (prefer exact serviceID when provided)
+	pmtPIDToProg := make(map[int]int, len(pmtByProg))
+	if serviceID > 0 {
+		if pmtPID, ok := pmtByProg[serviceID]; ok {
+			pmtPIDToProg[pmtPID] = serviceID
+		}
+	}
+	if len(pmtPIDToProg) == 0 {
+		for prog, pmtPID := range pmtByProg {
+			pmtPIDToProg[pmtPID] = prog
+		}
+	}
+
+	type pmtStreams struct {
+		progID     int
+		vidPID     int
+		vidType    byte
+		audPID     int
+		audType    byte
+		subPID     int
+		hasSub     bool
+	}
+	parsePMT := func(sec []byte, progFallback int) (pmtStreams, bool) {
+		if len(sec) < 12 || sec[0] != 0x02 {
+			return pmtStreams{}, false
+		}
+		secLen := ((int(sec[1]) & 0x0F) << 8) | int(sec[2])
+		if secLen < 9 || len(sec) < 3+secLen {
+			return pmtStreams{}, false
+		}
+		progNum := (int(sec[3]) << 8) | int(sec[4])
+		if progNum == 0 {
+			progNum = progFallback
+		}
+		progInfoLen := ((int(sec[10]) & 0x0F) << 8) | int(sec[11])
+		pos := 12 + progInfoLen
+		end := 3 + secLen - 4
+		if pos > end {
+			return pmtStreams{}, false
+		}
+		res := pmtStreams{progID: progNum}
+		for pos+5 <= end {
+			st := sec[pos]
+			ePID := ((int(sec[pos+1]) & 0x1F) << 8) | int(sec[pos+2])
+			esInfoLen := ((int(sec[pos+3]) & 0x0F) << 8) | int(sec[pos+4])
+			dStart := pos + 5
+			dEnd := dStart + esInfoLen
+			if dEnd > end {
+				break
+			}
+			desc := sec[dStart:dEnd]
+			switch st {
+			case 0x02, 0x1B, 0x24: // MPEG-2, H.264, HEVC
+				if res.vidPID == 0 || (videoPID > 0 && ePID == videoPID) {
+					res.vidPID = ePID
+					res.vidType = st
+				}
+			case 0x0F, 0x11, 0x03, 0x04, 0x81: // AAC / MPEG audio / AC-3
+				if res.audPID == 0 {
+					res.audPID = ePID
+					res.audType = st
+				}
+			case 0x06: // Private data (ARIB captions)
+				if !res.hasSub && (isARIBSubtitlePMTDescriptors(desc) || (subtitlePID > 0 && ePID == subtitlePID)) {
+					res.subPID = ePID
+					res.hasSub = true
+				}
+			}
+			pos = dEnd
+		}
+		return res, res.vidPID > 0
+	}
+
+	pmtBufs := make(map[int][]byte, len(pmtPIDToProg))
+	var chosen pmtStreams
+	haveChosen := false
+	for off := syncOff; off+188 <= maxScan; off += 188 {
+		pkt := tsBytes[off : off+188]
+		if pkt[0] != 0x47 {
+			continue
+		}
+		pid := ((int(pkt[1]) & 0x1F) << 8) | int(pkt[2])
+		progFallback, isPMT := pmtPIDToProg[pid]
+		if !isPMT {
+			continue
+		}
+		pusi := (pkt[1] & 0x40) != 0
+		pay, ok := extractTSPacketPayload(pkt)
+		if !ok {
+			continue
+		}
+		if pusi {
+			if len(pay) < 1 {
+				continue
+			}
+			ptr := int(pay[0])
+			if 1+ptr >= len(pay) {
+				continue
+			}
+			pmtBufs[pid] = append(pmtBufs[pid][:0], pay[1+ptr:]...)
+		} else if len(pmtBufs[pid]) > 0 {
+			pmtBufs[pid] = append(pmtBufs[pid], pay...)
+		}
+		ps, ok := parsePMT(pmtBufs[pid], progFallback)
+		if !ok {
+			continue
+		}
+		if serviceID > 0 && ps.progID == serviceID {
+			if videoPID > 0 && ps.vidPID != videoPID {
+				continue
+			}
+			chosen = ps
+			haveChosen = true
+			break
+		}
+		if videoPID > 0 && ps.vidPID == videoPID {
+			chosen = ps
+			haveChosen = true
+			break
+		}
+		if !haveChosen {
+			chosen = ps
+			haveChosen = true
+		}
+	}
+	if !haveChosen || chosen.vidType != 0x02 || chosen.vidPID <= 0 {
+		return MediaProbe{}, false
+	}
+
+	// Scan first 1.5 MiB for MPEG-2 Sequence Header and initial video/audio PTS
+	var vidSeqBuf []byte
+	var srcW, srcH, dispW int
+	var fps float64
+	haveSeq := false
+	var firstVidPTS, firstAudPTS int64
+	haveFirstVidPTS, haveFirstAudPTS := false, false
+	seqScanEnd := min(len(tsBytes), syncOff+1536*1024)
+	ptsHeadEnd := min(len(tsBytes), syncOff+512*1024)
+	for off := syncOff; off+188 <= seqScanEnd; off += 188 {
+		pkt := tsBytes[off : off+188]
+		if pkt[0] != 0x47 {
+			continue
+		}
+		pid := ((int(pkt[1]) & 0x1F) << 8) | int(pkt[2])
+		if pid != chosen.vidPID && pid != chosen.audPID {
+			continue
+		}
+		pusi := (pkt[1] & 0x40) != 0
+		pay, ok := extractTSPacketPayload(pkt)
+		if !ok {
+			continue
+		}
+		if pid == chosen.vidPID {
+			if pusi && !haveFirstVidPTS && off < ptsHeadEnd {
+				if pts, okPTS := parsePESTimestampPTS(pay); okPTS {
+					firstVidPTS = pts
+					haveFirstVidPTS = true
+				}
+			}
+			if !haveSeq {
+				if len(vidSeqBuf) > 128*1024 {
+					vidSeqBuf = append(vidSeqBuf[:0], vidSeqBuf[len(vidSeqBuf)-16:]...)
+				}
+				vidSeqBuf = append(vidSeqBuf, pay...)
+				if sw, sh, dw, fr, okSeq := parseMPEG2SeqHeader(vidSeqBuf); okSeq {
+					srcW, srcH, dispW, fps, haveSeq = sw, sh, dw, fr, true
+				}
+			}
+		} else if pid == chosen.audPID && pusi && !haveFirstAudPTS && off < ptsHeadEnd {
+			if pts, okPTS := parsePESTimestampPTS(pay); okPTS {
+				firstAudPTS = pts
+				haveFirstAudPTS = true
+			}
+		}
+		if haveSeq && haveFirstVidPTS && (chosen.audPID == 0 || haveFirstAudPTS) {
+			break
+		}
+	}
+	if !haveSeq || !haveFirstVidPTS {
+		return MediaProbe{}, false
+	}
+
+	// Scan last 512 KiB for latest video PTS
+	tailStart := syncOff
+	if len(tsBytes)-syncOff > 512*1024 {
+		skipPkts := ((len(tsBytes) - syncOff) - 512*1024) / 188
+		tailStart = syncOff + skipPkts*188
+	}
+	var lastVidPTS int64
+	haveLastVidPTS := false
+	for off := tailStart; off+188 <= len(tsBytes); off += 188 {
+		pkt := tsBytes[off : off+188]
+		if pkt[0] != 0x47 {
+			continue
+		}
+		pid := ((int(pkt[1]) & 0x1F) << 8) | int(pkt[2])
+		if pid != chosen.vidPID || (pkt[1]&0x40) == 0 {
+			continue
+		}
+		pay, ok := extractTSPacketPayload(pkt)
+		if !ok {
+			continue
+		}
+		if pts, okPTS := parsePESTimestampPTS(pay); okPTS {
+			lastVidPTS = pts
+			haveLastVidPTS = true
+		}
+	}
+	if !haveLastVidPTS {
+		return MediaProbe{}, false
+	}
+	dur := tsPTSDiffSeconds(firstVidPTS, lastVidPTS)
+	if dur <= 0.1 || dur > 86400.0 {
+		return MediaProbe{}, false
+	}
+
+	startSec := float64(firstVidPTS) / 90000.0
+	audStartSec := startSec
+	fmtStartSec := startSec
+	if haveFirstAudPTS {
+		audStartSec = float64(firstAudPTS) / 90000.0
+		if audStartSec < fmtStartSec && fmtStartSec-audStartSec < 30.0 {
+			fmtStartSec = audStartSec
+		}
+	}
+	aCodec := ""
+	if chosen.audPID > 0 {
+		switch chosen.audType {
+		case 0x0F, 0x11:
+			aCodec = "aac"
+		case 0x03, 0x04:
+			aCodec = "mp2"
+		case 0x81:
+			aCodec = "ac3"
+		}
+	}
+	subPID := chosen.subPID
+	hasSub := chosen.hasSub
+	if subtitlePID > 0 && (!hasSub || subPID == 0) {
+		subPID = subtitlePID
+		hasSub = true
+	}
+
+	return MediaProbe{
+		Path:            path,
+		FormatName:      "mpegts",
+		Codec:           "mpeg2video",
+		SrcWidth:        srcW,
+		SrcHeight:       srcH,
+		DisplayWidth:    dispW,
+		DisplayHeight:   srcH,
+		FPS:             math.Round(fps*1000) / 1000,
+		Duration:        math.Round(dur*1000) / 1000,
+		FormatStartTime: fmtStartSec,
+		StartTime:       startSec,
+		AudioStartTime:  audStartSec,
+		HasAudio:        chosen.audPID > 0,
+		AudioCodec:      aCodec,
+		IsInterlaced:    true,
+		FieldOrder:      "tt",
+		VideoPID:        chosen.vidPID,
+		AudioPID:        chosen.audPID,
+		SubtitlePID:     subPID,
+		HasSubtitles:    hasSub,
+		ProgramID:       chosen.progID,
+	}, true
+}
+
 func ProbeMediaFast(path string, serviceID, videoPID int) (MediaProbe, error) {
 	if pr, err := probeMediaWithLimits(path, serviceID, videoPID, "1500000", "2000000", true); err == nil {
 		return pr, nil

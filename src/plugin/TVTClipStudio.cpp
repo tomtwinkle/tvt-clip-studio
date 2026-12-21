@@ -152,11 +152,20 @@ bool g_markActive = false;
 ULONGLONG g_markStartTickMs = 0;
 uint64_t g_markStartBytes = 0;
 
-// Background worker queue
+// Background worker queue (studio loads, quick clips, notifications)
 std::mutex g_jobMutex;
 std::condition_variable g_jobCv;
 std::deque<DumpJob> g_jobQueue;
 std::thread g_workerThread;
+
+// Dedicated bounded capture worker pool (instant & auto captures)
+constexpr size_t MAX_CAPTURE_QUEUE = 16;
+constexpr int CAPTURE_WORKER_COUNT = 3;
+std::mutex g_captureMutex;
+std::condition_variable g_captureCv;
+std::deque<DumpJob> g_captureQueue;
+std::vector<std::thread> g_captureThreads;
+std::atomic<ULONGLONG> g_lastServerHealthyMs{0};
 
 std::mutex g_logMutex;
 HANDLE g_slotMutex = nullptr;
@@ -835,6 +844,7 @@ bool EnsureServerRunning() {
     std::lock_guard<std::mutex> lk(g_serverProcMutex);
     bool ownedAlive = (g_serverProcess != nullptr && WaitForSingleObject(g_serverProcess, 0) == WAIT_TIMEOUT);
     if (HttpRequest(L"GET", L"/api/health", "", ownedAlive ? 800 : 500)) {
+        g_lastServerHealthyMs.store(GetTickCount64());
         RegisterClientWithServer();
         return true;
     }
@@ -863,6 +873,7 @@ bool EnsureServerRunning() {
     } mtxGuard{hStartMtx};
 
     if (HttpRequest(L"GET", L"/api/health", "", 500)) {
+        g_lastServerHealthyMs.store(GetTickCount64());
         RegisterClientWithServer();
         return true;
     }
@@ -904,6 +915,7 @@ bool EnsureServerRunning() {
     for (int i = 0; i < 60; ++i) {
         if (g_shuttingDown.load()) return false;
         if (HttpRequest(L"GET", L"/api/health", "", 600)) {
+            g_lastServerHealthyMs.store(GetTickCount64());
             RegisterClientWithServer();
             WriteLog(L"INFO", L"ClipStudio backend is ready (PID=" + std::to_wstring(g_serverPid) + L").");
             return true;
@@ -916,6 +928,7 @@ bool EnsureServerRunning() {
 
 void UnregisterClientFromServer() {
     std::lock_guard<std::mutex> lk(g_serverProcMutex);
+    g_lastServerHealthyMs.store(0);
     std::string body = "{\"pid\":" + std::to_string(GetCurrentProcessId()) + "}";
     HttpRequest(L"POST", L"/api/clients/unregister", body, 1500);
     g_clientRegistered = false;
@@ -1063,6 +1076,176 @@ std::string BuildMetaJson(const DumpMetadata& m, bool isAuto, const std::string&
     return j;
 }
 
+bool EnsureServerReadyFast() {
+    ULONGLONG last = g_lastServerHealthyMs.load();
+    if (last > 0 && (GetTickCount64() - last) < 5000) {
+        return true;
+    }
+    return EnsureServerRunning();
+}
+
+// Per-worker persistent WinHTTP Keep-Alive connection for low-latency consecutive capture_bytes POSTs.
+class PersistentHttpClient {
+public:
+    PersistentHttpClient() = default;
+    ~PersistentHttpClient() { Reset(); }
+    PersistentHttpClient(const PersistentHttpClient&) = delete;
+    PersistentHttpClient& operator=(const PersistentHttpClient&) = delete;
+
+    void Reset() {
+        if (m_hConnect) {
+            WinHttpCloseHandle(m_hConnect);
+            m_hConnect = nullptr;
+        }
+        if (m_hSession) {
+            WinHttpCloseHandle(m_hSession);
+            m_hSession = nullptr;
+        }
+        m_port = 0;
+    }
+
+    bool PostBinary(const wchar_t* path, const std::vector<uint8_t>& body, const std::string& metaJson, DWORD timeoutMs) {
+        if (!EnsureConnected(timeoutMs)) {
+            return false;
+        }
+        HINTERNET hReq = WinHttpOpenRequest(m_hConnect, L"POST", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+        if (!hReq) {
+            Reset();
+            return false;
+        }
+        std::string b64 = Base64Encode(metaJson);
+        std::wstring wB64(b64.begin(), b64.end());
+        std::wstring headers = L"Content-Type: application/octet-stream\r\nX-TVT-Meta: " + wB64 + L"\r\n";
+
+        BOOL sent = WinHttpSendRequest(
+            hReq,
+            headers.c_str(),
+            static_cast<DWORD>(headers.size()),
+            const_cast<uint8_t*>(body.data()),
+            static_cast<DWORD>(body.size()),
+            static_cast<DWORD>(body.size()),
+            0);
+
+        bool ok = false;
+        if (sent && WinHttpReceiveResponse(hReq, nullptr)) {
+            DWORD statusCode = 0;
+            DWORD size = sizeof(statusCode);
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &size, WINHTTP_NO_HEADER_INDEX)) {
+                ok = (statusCode >= 200 && statusCode < 300);
+            }
+            // Drain response body so WinHTTP can return the TCP socket to the keep-alive pool.
+            DWORD avail = 0;
+            char sink[4096];
+            while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+                DWORD toRead = std::min<DWORD>(avail, sizeof(sink));
+                DWORD readBytes = 0;
+                if (!WinHttpReadData(hReq, sink, toRead, &readBytes) || readBytes == 0) {
+                    break;
+                }
+            }
+        }
+        WinHttpCloseHandle(hReq);
+        if (!ok) {
+            Reset();
+        }
+        return ok;
+    }
+
+private:
+    bool EnsureConnected(DWORD timeoutMs) {
+        if (m_hSession && m_hConnect && m_port == g_instancePort) {
+            WinHttpSetTimeouts(m_hSession, 1500, 1500, timeoutMs, timeoutMs);
+            return true;
+        }
+        Reset();
+        m_hSession = WinHttpOpen(L"TVTClipStudio/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!m_hSession) return false;
+        WinHttpSetTimeouts(m_hSession, 1500, 1500, timeoutMs, timeoutMs);
+        m_hConnect = WinHttpConnect(m_hSession, L"127.0.0.1", static_cast<INTERNET_PORT>(g_instancePort), 0);
+        if (!m_hConnect) {
+            WinHttpCloseHandle(m_hSession);
+            m_hSession = nullptr;
+            return false;
+        }
+        m_port = g_instancePort;
+        return true;
+    }
+
+    HINTERNET m_hSession = nullptr;
+    HINTERNET m_hConnect = nullptr;
+    int m_port = 0;
+};
+
+bool PushCaptureJob(DumpJob&& job) {
+    bool isAuto = (job.kind == JobKind::AutoCapture);
+    {
+        std::lock_guard<std::mutex> lk(g_captureMutex);
+        if (g_captureQueue.size() >= MAX_CAPTURE_QUEUE) {
+            bool dropped = false;
+            for (auto it = g_captureQueue.begin(); it != g_captureQueue.end(); ++it) {
+                if (it->kind == JobKind::AutoCapture) {
+                    g_captureQueue.erase(it);
+                    dropped = true;
+                    break;
+                }
+            }
+            if (!dropped) {
+                if (isAuto) {
+                    g_autoInFlight.store(false);
+                } else {
+                    WriteLog(L"WARN", L"Capture queue full; skipping instant capture.");
+                }
+                return false;
+            }
+        }
+        g_captureQueue.push_back(std::move(job));
+    }
+    g_captureCv.notify_one();
+    return true;
+}
+
+void CaptureWorkerMain() {
+    PersistentHttpClient http;
+    while (true) {
+        DumpJob job;
+        {
+            std::unique_lock<std::mutex> lk(g_captureMutex);
+            g_captureCv.wait(lk, [] { return g_shuttingDown.load() || !g_captureQueue.empty(); });
+            if (g_shuttingDown.load() && g_captureQueue.empty()) break;
+            job = std::move(g_captureQueue.front());
+            g_captureQueue.pop_front();
+        }
+        bool isAuto = (job.kind == JobKind::AutoCapture);
+        if (!EnsureServerReadyFast()) {
+            if (isAuto) g_autoInFlight.store(false);
+            continue;
+        }
+        std::vector<uint8_t> flatData = FlattenSlice(job.tsSlice);
+        job.tsSlice = RingSlice{};
+        std::string metaJson = BuildMetaJson(job.meta, isAuto, job.autoMode);
+        DWORD timeoutMs = (!isAuto && g_instantCaptureMulti.load()) ? 25000 : 15000;
+        bool ok = http.PostBinary(L"/api/capture_bytes", flatData, metaJson, timeoutMs);
+        if (!ok && !g_shuttingDown.load()) {
+            g_lastServerHealthyMs.store(0);
+            http.Reset();
+            if (EnsureServerRunning()) {
+                ok = http.PostBinary(L"/api/capture_bytes", flatData, metaJson, timeoutMs);
+            }
+        }
+        if (ok) {
+            g_lastServerHealthyMs.store(GetTickCount64());
+        }
+        if (isAuto) {
+            g_autoInFlight.store(false);
+        } else {
+            WriteLog(ok ? L"INFO" : L"ERROR",
+                     std::wstring(L"Zero-disk capture_bytes") + (ok ? L" OK (" : L" FAILED (") +
+                     std::to_wstring(flatData.size()) + L" bytes)");
+        }
+    }
+}
+
 void WorkerMain() {
     WriteLog(L"INFO", L"Worker thread started.");
     if (g_cfg.autoStartServer && !g_shuttingDown.load()) {
@@ -1187,11 +1370,7 @@ void AutoCaptureMain() {
         job.tsSlice = std::move(slice);
         job.meta = GetCachedMetadata();
         job.autoMode = g_autoSceneOnly.load() ? "scene" : "interval";
-        {
-            std::lock_guard<std::mutex> lk(g_jobMutex);
-            g_jobQueue.push_back(std::move(job));
-        }
-        g_jobCv.notify_one();
+        PushCaptureJob(std::move(job));
     }
     WriteLog(L"INFO", L"AutoCapture thread stopped.");
 }
@@ -1261,6 +1440,10 @@ void EnqueueDump(JobKind kind, int seconds) {
     job.kind = kind;
     job.tsSlice = std::move(slice);
     job.meta = std::move(meta);
+    if (kind == JobKind::InstantCapture || kind == JobKind::AutoCapture) {
+        PushCaptureJob(std::move(job));
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(g_jobMutex);
         g_jobQueue.push_back(std::move(job));
@@ -1436,6 +1619,10 @@ TVTEST_EXPORT(BOOL) TVTInitialize(TVTest::PluginParam* pParam) {
     RefreshCachedMetadata();
     g_shuttingDown.store(false);
     g_workerThread = std::thread(WorkerMain);
+    g_captureThreads.reserve(CAPTURE_WORKER_COUNT);
+    for (int i = 0; i < CAPTURE_WORKER_COUNT; ++i) {
+        g_captureThreads.emplace_back(CaptureWorkerMain);
+    }
     g_autoThread = std::thread(AutoCaptureMain);
 
     std::wstring readyMsg = L"TVTClipStudio: 初期化完了 (Instance #" + std::to_wstring(g_instanceId) +
@@ -1451,10 +1638,17 @@ TVTEST_EXPORT(BOOL) TVTFinalize() {
     g_autoActive.store(false);
     g_shuttingDown.store(true);
     g_autoCv.notify_all();
+    g_captureCv.notify_all();
     g_jobCv.notify_all();
     if (g_autoThread.joinable()) {
         g_autoThread.join();
     }
+    for (auto& t : g_captureThreads) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    g_captureThreads.clear();
     if (g_workerThread.joinable()) {
         g_workerThread.join();
     }

@@ -44,7 +44,22 @@ func (s *StudioServer) enqueueARIBDialogueAsync(tsBytes []byte, outFiles []strin
 	if len(outFiles) == 0 || s.catalog == nil {
 		return
 	}
+	if subPID > 0 && !tsHasPacketsForPID(tsBytes, subPID) {
+		return
+	}
 	copied := append([]string(nil), outFiles...)
+	if s.aribDialogueQueue != nil {
+		s.aribDialogueQueue.Enqueue(ARIBDialogueJob{
+			TSBytes:     tsBytes,
+			OutFiles:    copied,
+			TempDir:     tmpDir,
+			ServiceID:   svcID,
+			VideoPID:    vidPID,
+			SubtitlePID: subPID,
+			DelaySec:    delaySec,
+		})
+		return
+	}
 	go func(raw []byte, targets []string) {
 		if dlg := ExtractARIBDialogueFromTSBytesForService(raw, tmpDir, svcID, vidPID, subPID, delaySec); dlg != "" {
 			for _, fp := range targets {
@@ -54,6 +69,30 @@ func (s *StudioServer) enqueueARIBDialogueAsync(tsBytes []byte, outFiles []strin
 			}
 		}
 	}(tsBytes, copied)
+}
+
+func (s *StudioServer) finalizeCaptureARIBDialogue(res map[string]any, tsBytes []byte, savedPaths []string, tmpDir string, svcID, vidPID, subPID int, delaySec float64) {
+	aribChecked, _ := res["_aribChecked"].(bool)
+	aribDlg, _ := res["_aribDialogue"].(string)
+	delete(res, "_aribChecked")
+	delete(res, "_aribDialogue")
+	if len(savedPaths) == 0 {
+		return
+	}
+	if sk, _ := res["skipped"].(bool); sk {
+		return
+	}
+	if aribDlg != "" && s.catalog != nil {
+		for _, fp := range savedPaths {
+			if fp != "" {
+				s.catalog.EnqueueDialogueUpdate(fp, aribDlg, "arib_auto")
+			}
+		}
+		return
+	}
+	if !aribChecked {
+		s.enqueueARIBDialogueAsync(tsBytes, savedPaths, tmpDir, svcID, vidPID, subPID, delaySec)
+	}
 }
 
 func extractResultPaths(res map[string]any) []string {
@@ -82,6 +121,10 @@ func formatCaptureToast(prefix string, res map[string]any, paths []string) strin
 
 func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/instant_capture", func(w http.ResponseWriter, r *http.Request) {
+		if s.captureGate != nil {
+			doneCap := s.captureGate.BeginForeground()
+			defer doneCap()
+		}
 		body := readJSONBody(r)
 		instID := parseInstanceID(r, body)
 		tsPath := jsonStr(body, "path", "")
@@ -154,9 +197,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		}
 		s.enqueueCatalogFromResult(res, "still", chName, evName, "", "", "", tsPath, nil)
 		savedPaths := extractResultPaths(res)
-		if len(savedPaths) > 0 {
-			s.enqueueARIBDialogueAsync(tsBytes, savedPaths, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
-		}
+		s.finalizeCaptureARIBDialogue(res, tsBytes, savedPaths, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
 		s.enqueueMetadataAndAI(res, instID, false)
 		res["previewUrl"] = s.registerOutputToken(res["path"].(string))
 		s.broadcast(instID, map[string]any{
@@ -214,6 +255,10 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/api/export/still", func(w http.ResponseWriter, r *http.Request) {
+		if s.captureGate != nil {
+			doneCap := s.captureGate.BeginForeground()
+			defer doneCap()
+		}
 		body := readJSONBody(r)
 		instID := parseInstanceID(r, body)
 		st, err := s.resolveSessionState(instID, jsonStr(body, "path", ""))
@@ -590,6 +635,10 @@ func formatVariantSummaryLabel(variants []string) string {
 }
 
 func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request) {
+	if s.captureGate != nil {
+		doneCap := s.captureGate.BeginForeground()
+		defer doneCap()
+	}
 	meta := decodeTVTMetaHeader(r)
 	tsBytes, err := io.ReadAll(io.LimitReader(r.Body, 96*1024*1024))
 	if err != nil || len(tsBytes) < 188*10 {
@@ -671,11 +720,7 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	}
 	s.enqueueCatalogFromResult(res, "still", chName, evName, "", "", "", "", nil)
 	savedPaths := extractResultPaths(res)
-	if len(savedPaths) > 0 {
-		if sk, _ := res["skipped"].(bool); !sk {
-			s.enqueueARIBDialogueAsync(tsBytes, savedPaths, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
-		}
-	}
+	s.finalizeCaptureARIBDialogue(res, tsBytes, savedPaths, cfg.TempDir, svcID, vidPID, subPID, float64(cfg.CaptureDelayMs)/1000.0)
 	s.enqueueMetadataAndAI(res, instID, false)
 	if isAuto {
 		s.mu.Lock()

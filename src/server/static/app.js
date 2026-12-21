@@ -1364,12 +1364,25 @@
     el("resultActions").style.display = "flex";
   }
 
-  async function runExport(btnId, endpoint, payload, label) {
+  let stillResultSeq = 0;
+
+  async function runExport(btnId, endpoint, payload, label, opts = {}) {
     if (!state.loaded) return showToast("先に動画を読み込んでください");
     const btn = el(btnId);
-    const orig = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "処理中...";
+    const allowConcurrent = !!opts.allowConcurrent;
+    let orig = btn.textContent;
+    let mySeq = 0;
+    if (allowConcurrent) {
+      if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+      orig = btn.dataset.origLabel;
+      const nextInFlight = (Number(btn.dataset.inFlight || "0") || 0) + 1;
+      btn.dataset.inFlight = String(nextInFlight);
+      btn.textContent = nextInFlight > 1 ? `保存中 (${nextInFlight})...` : "保存中...";
+      mySeq = ++stillResultSeq;
+    } else {
+      btn.disabled = true;
+      btn.textContent = "処理中...";
+    }
     try {
       const res = await fetch(endpoint, {
         method: "POST",
@@ -1378,14 +1391,23 @@
       });
       const data = await res.json();
       if (!data.ok) throw new Error(data.error || "書き出しに失敗しました");
-      showResult(data);
+      if (!allowConcurrent || mySeq >= (state.lastAppliedStillSeq || 0)) {
+        if (allowConcurrent) state.lastAppliedStillSeq = mySeq;
+        showResult(data);
+      }
       const sub = data.program ? `${data.program}/${data.episode ? data.episode + "/" : ""}` : "";
       showToast(`${label}完了 (${data.elapsedSec}s): ${sub}${data.filename}`);
     } catch (e) {
       showToast("エラー: " + e.message);
     } finally {
-      btn.disabled = false;
-      btn.textContent = orig;
+      if (allowConcurrent) {
+        const rem = Math.max(0, (Number(btn.dataset.inFlight || "1") || 1) - 1);
+        btn.dataset.inFlight = String(rem);
+        btn.textContent = rem > 0 ? `保存中 (${rem})...` : (btn.dataset.origLabel || orig);
+      } else {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
     }
   }
 
@@ -1443,7 +1465,8 @@
         includeSceneInFilename: el("cfgIncludeSceneInFilename") ? el("cfgIncludeSceneInFilename").checked : false,
         skipAutoAI: state.aiAnalyzedKey === `${state.path}|${exactT.toFixed(3)}`,
       },
-      label
+      label,
+      { allowConcurrent: burstCount <= 1 }
     );
   }
 
