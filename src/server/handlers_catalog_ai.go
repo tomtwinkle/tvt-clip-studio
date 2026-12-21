@@ -448,11 +448,12 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 			http.NotFound(w, r)
 			return
 		}
-		if _, err := os.Stat(rec.FilePath); err != nil {
+		dp := resolveExistingOutputPath(rec.FilePath)
+		if dp == "" {
 			http.NotFound(w, r)
 			return
 		}
-		http.ServeFile(w, r, rec.FilePath)
+		http.ServeFile(w, r, dp)
 	})
 
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {

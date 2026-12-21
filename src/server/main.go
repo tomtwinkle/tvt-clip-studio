@@ -255,23 +255,34 @@ func NewStudioServer(portOverride int, standalone bool, catalogDBOverride string
 	s.captureGate = NewCapturePriorityGate(1200 * time.Millisecond)
 	s.metaQueue = NewMetaWriteQueue(s.localAI, 2)
 	s.metaQueue.SetCaptureGate(s.captureGate)
+	s.metaQueue.SetOnFinalized(s.onOutputFinalized)
 	s.enhanceQueue = NewEnhanceQueue(s.metaQueue, s.localAI, func(job EnhanceJob, sizeBytes int64, elapsedSec float64) {
 		if s.catalog != nil && sizeBytes > 0 {
 			s.catalog.EnqueueFileStatUpdate(job.FilePath, sizeBytes, job.DT.Unix())
 		}
+		_, tmpStatErr := os.Stat(withTempPrefix(job.FilePath))
+		inProg := tmpStatErr == nil
+		diskBase := filepath.Base(job.FilePath)
+		if dp := resolveExistingOutputPath(job.FilePath); dp != "" {
+			diskBase = filepath.Base(dp)
+		}
 		s.broadcast(max(1, job.InstanceID), map[string]any{
-			"type":       "still_enhanced",
-			"id":         CanonicalFileID(job.FilePath),
-			"path":       job.FilePath,
-			"filename":   filepath.Base(job.FilePath),
-			"sizeBytes":  sizeBytes,
-			"preset":     job.Preset,
-			"elapsedSec": math.Round(elapsedSec*100) / 100,
-			"previewUrl": s.registerOutputToken(job.FilePath),
+			"type":         "still_enhanced",
+			"id":           CanonicalFileID(job.FilePath),
+			"path":         job.FilePath,
+			"filename":     filepath.Base(job.FilePath),
+			"diskFilename": diskBase,
+			"inProgress":   inProg,
+			"sizeBytes":    sizeBytes,
+			"preset":       job.Preset,
+			"elapsedSec":   math.Round(elapsedSec*100) / 100,
+			"previewUrl":   s.registerOutputToken(job.FilePath),
 		})
 	})
 	s.enhanceQueue.SetCaptureGate(s.captureGate)
+	s.enhanceQueue.SetOnFinalized(s.onOutputFinalized)
 	s.localAI.SetCaptureGate(s.captureGate, s.enhanceQueue.HasPending)
+	s.localAI.SetOnFinalized(s.onOutputFinalized)
 	s.aribDialogueQueue = NewARIBDialogueQueue(s.catalog, s.captureGate)
 	go s.catalog.InitialScanIfNeeded(cfg)
 	go s.runAIBackfillLoop()
@@ -481,7 +492,11 @@ func (s *StudioServer) enqueueCatalogFromResult(res map[string]any, mediaType, c
 			continue
 		}
 		var sz, mtUnix int64
-		if st, err := os.Stat(fp); err == nil {
+		statPath := resolveExistingOutputPath(fp)
+		if statPath == "" {
+			statPath = fp
+		}
+		if st, err := os.Stat(statPath); err == nil {
 			sz = st.Size()
 			mtUnix = st.ModTime().Unix()
 		}
@@ -525,6 +540,27 @@ func (s *StudioServer) maybeEnqueueAI(res map[string]any, instID int, skip bool)
 	s.enqueueMetadataAndAI(res, instID, skip)
 }
 
+func (s *StudioServer) onOutputFinalized(instID int, filePath string, sizeBytes int64) {
+	if strings.TrimSpace(filePath) == "" {
+		return
+	}
+	if s.catalog != nil && sizeBytes > 0 {
+		var mtUnix int64
+		if st, err := os.Stat(filePath); err == nil {
+			mtUnix = st.ModTime().Unix()
+		}
+		s.catalog.EnqueueFileStatUpdate(filePath, sizeBytes, mtUnix)
+	}
+	s.broadcast(max(1, instID), map[string]any{
+		"type":       "file_finalized",
+		"id":         CanonicalFileID(filePath),
+		"path":       filePath,
+		"filename":   filepath.Base(filePath),
+		"sizeBytes":  sizeBytes,
+		"previewUrl": s.registerOutputToken(filePath),
+	})
+}
+
 func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skipAI bool) {
 	if res == nil {
 		return
@@ -535,40 +571,75 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 	delete(res, "_aiJob")
 	enhJob, hasEnh := res["_enhanceJob"].(EnhanceJob)
 	delete(res, "_enhanceJob")
+	stagedPaths, _ := res["_stagedPaths"].([]string)
+	delete(res, "_stagedPaths")
 
+	normKey := func(p string) string {
+		return strings.ToLower(filepath.Clean(stripTempPrefix(strings.TrimSpace(p))))
+	}
+	owned := make(map[string]bool)
+	defer func() {
+		for _, sp := range stagedPaths {
+			if sp != "" && !owned[normKey(sp)] {
+				_, _, _ = finalizeTempOutput(sp)
+			}
+		}
+	}()
+	updateStatus := func() {
+		primary, _ := res["path"].(string)
+		if primary == "" {
+			return
+		}
+		if owned[normKey(primary)] {
+			res["inProgress"] = true
+			res["diskFilename"] = filepath.Base(withTempPrefix(primary))
+		} else {
+			res["inProgress"] = false
+			res["diskFilename"] = filepath.Base(primary)
+		}
+	}
+
+	effInst := max(1, instID)
 	wantAI := !skipAI && hasAI && s.localAI != nil
 	if wantAI {
-		rawAI.InstanceID = max(1, instID)
+		rawAI.InstanceID = effInst
 	}
 	if hasEnh {
-		enhJob.InstanceID = max(1, instID)
+		enhJob.InstanceID = effInst
 		var matchedMeta *MetaWriteJob
 		for i := range metaJobs {
 			if metaJobs[i].FilePath == enhJob.FilePath {
 				mjCopy := metaJobs[i]
+				mjCopy.InstanceID = effInst
 				matchedMeta = &mjCopy
 				break
 			}
 		}
 		if matchedMeta == nil && enhJob.UseEmbed {
 			matchedMeta = &MetaWriteJob{
-				FilePath: enhJob.FilePath,
-				Ext:      enhJob.Ext,
-				Channel:  enhJob.Channel,
-				Event:    enhJob.Event,
-				DT:       enhJob.DT,
-				Width:    enhJob.DispW,
-				Height:   enhJob.DispH,
-				HasCrop:  enhJob.CropBox != nil,
-				Preset:   enhJob.Preset,
+				FilePath:   enhJob.FilePath,
+				Ext:        enhJob.Ext,
+				Channel:    enhJob.Channel,
+				Event:      enhJob.Event,
+				DT:         enhJob.DT,
+				Width:      enhJob.DispW,
+				Height:     enhJob.DispH,
+				HasCrop:    enhJob.CropBox != nil,
+				Preset:     enhJob.Preset,
+				StagedTemp: enhJob.StagedTemp,
+				InstanceID: effInst,
 			}
 		}
 		if wantAI && matchedMeta != nil {
 			aiCopy := rawAI
+			aiCopy.StagedTemp = enhJob.StagedTemp
 			matchedMeta.AIJob = &aiCopy
 		}
 		enhJob.MetaJob = matchedMeta
 		if s.enhanceQueue != nil && s.enhanceQueue.Enqueue(enhJob) {
+			if enhJob.StagedTemp {
+				owned[normKey(enhJob.FilePath)] = true
+			}
 			res["enhanceQueued"] = true
 			res["metadataQueued"] = enhJob.UseEmbed
 			if wantAI && matchedMeta != nil {
@@ -578,11 +649,19 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 				if mj.FilePath == "" || mj.FilePath == enhJob.FilePath {
 					continue
 				}
+				mj.InstanceID = effInst
 				if s.metaQueue != nil && s.metaQueue.Enqueue(mj) {
+					if mj.StagedTemp {
+						owned[normKey(mj.FilePath)] = true
+					}
 					continue
 				}
-				go processMetaWriteJob(mj, nil)
+				if mj.StagedTemp {
+					owned[normKey(mj.FilePath)] = true
+				}
+				go processMetaWriteJob(mj, nil, s.onOutputFinalized)
 			}
+			updateStatus()
 			return
 		}
 		if enhJob.OwnsTS && enhJob.SrcTSPath != "" {
@@ -596,6 +675,7 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 			for i := range metaJobs {
 				if metaJobs[i].FilePath == rawAI.FilePath {
 					aiCopy := rawAI
+					aiCopy.StagedTemp = metaJobs[i].StagedTemp
 					metaJobs[i].AIJob = &aiCopy
 					aiAttached = true
 					break
@@ -603,6 +683,7 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 			}
 			if !aiAttached {
 				aiCopy := rawAI
+				aiCopy.StagedTemp = metaJobs[0].StagedTemp
 				metaJobs[0].AIJob = &aiCopy
 				aiAttached = true
 			}
@@ -610,7 +691,11 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 		if s.metaQueue != nil {
 			queued := false
 			for _, mj := range metaJobs {
+				mj.InstanceID = effInst
 				if s.metaQueue.Enqueue(mj) {
+					if mj.StagedTemp {
+						owned[normKey(mj.FilePath)] = true
+					}
 					queued = true
 				}
 			}
@@ -618,20 +703,30 @@ func (s *StudioServer) enqueueMetadataAndAI(res map[string]any, instID int, skip
 			if queued && aiAttached {
 				res["aiMetadataQueued"] = true
 			}
+			updateStatus()
 			return
 		}
 		for _, mj := range metaJobs {
-			processMetaWriteJob(mj, s.localAI)
+			mj.InstanceID = effInst
+			if mj.StagedTemp {
+				owned[normKey(mj.FilePath)] = true
+			}
+			processMetaWriteJob(mj, s.localAI, s.onOutputFinalized)
 		}
 		res["metadataQueued"] = false
 		if aiAttached {
 			res["aiMetadataQueued"] = true
 		}
+		updateStatus()
 		return
 	}
 	if wantAI && s.localAI.EnqueueEnrich(rawAI) {
+		if rawAI.StagedTemp {
+			owned[normKey(rawAI.FilePath)] = true
+		}
 		res["aiMetadataQueued"] = true
 	}
+	updateStatus()
 }
 
 func (s *StudioServer) triggerShutdown() {

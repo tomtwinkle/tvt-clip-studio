@@ -42,9 +42,112 @@ func TestAtomicWriteFile_LifecycleAndErrors(t *testing.T) {
 		t.Fatalf("ReadDir: %v", err)
 	}
 	for _, ent := range entries {
-		if strings.HasPrefix(ent.Name(), ".tvttmp_") {
+		if isTempFileName(ent.Name()) {
 			t.Errorf("leftover temp file found: %s", ent.Name())
 		}
+	}
+}
+
+func TestTempPrefixHelpers_ResolveAndFinalize(t *testing.T) {
+	dir := t.TempDir()
+	finalP := filepath.Join(dir, "sample.png")
+	tmpP := filepath.Join(dir, "tmp_sample.png")
+
+	if got := withTempPrefix(finalP); got != tmpP {
+		t.Fatalf("withTempPrefix(%q) = %q, want %q", finalP, got, tmpP)
+	}
+	if got := withTempPrefix(tmpP); got != tmpP {
+		t.Fatalf("withTempPrefix idempotent = %q, want %q", got, tmpP)
+	}
+	upperTmp := filepath.Join(dir, "TMP_sample.png")
+	if got := withTempPrefix(upperTmp); got != upperTmp {
+		t.Fatalf("withTempPrefix case-insensitive idempotent = %q, want %q", got, upperTmp)
+	}
+	if got := stripTempPrefix(tmpP); got != finalP {
+		t.Fatalf("stripTempPrefix(%q) = %q, want %q", tmpP, got, finalP)
+	}
+	if got := stripTempPrefix(upperTmp); got != finalP {
+		t.Fatalf("stripTempPrefix upper = %q, want %q", got, finalP)
+	}
+	if got := stripTempPrefix("tmp_"); got != "tmp_" {
+		t.Fatalf("stripTempPrefix bare prefix = %q, want tmp_", got)
+	}
+	if !isTempFileName("tmp_a.png") || !isTempFileName("TMP_b.mp4") || !isTempFileName(".tvttmp_123") || isTempFileName("normal.png") {
+		t.Fatalf("isTempFileName classification mismatch")
+	}
+
+	tmpOut := makeTempOutputPath(tmpP)
+	baseOut := filepath.Base(tmpOut)
+	if !strings.HasPrefix(baseOut, "tmp_") || strings.HasPrefix(baseOut, "tmp_tmp_") || filepath.Ext(baseOut) != ".png" {
+		t.Fatalf("unexpected makeTempOutputPath: %q", tmpOut)
+	}
+
+	// resolveExistingOutputPath & finalizeTempOutput
+	if got := resolveExistingOutputPath(finalP); got != "" {
+		t.Fatalf("expected empty when missing, got %q", got)
+	}
+	if err := os.WriteFile(tmpP, []byte("payload"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveExistingOutputPath(finalP); got != tmpP {
+		t.Fatalf("expected tmp path %q, got %q", tmpP, got)
+	}
+	renamed, sz, err := finalizeTempOutput(finalP)
+	if err != nil || !renamed || sz != 7 {
+		t.Fatalf("finalizeTempOutput failed: renamed=%v sz=%d err=%v", renamed, sz, err)
+	}
+	if _, err := os.Stat(tmpP); !os.IsNotExist(err) {
+		t.Errorf("tmp path must be gone after finalize")
+	}
+	if got := resolveExistingOutputPath(finalP); got != finalP {
+		t.Fatalf("expected final path %q, got %q", finalP, got)
+	}
+	// Idempotent when already finalized
+	renamed2, sz2, err2 := finalizeTempOutput(finalP)
+	if err2 != nil || renamed2 || sz2 != 7 {
+		t.Fatalf("second finalizeTempOutput: renamed=%v sz=%d err=%v", renamed2, sz2, err2)
+	}
+	// Deleted file is not resurrected
+	gone := filepath.Join(dir, "gone.png")
+	renamed3, sz3, err3 := finalizeTempOutput(gone)
+	if err3 != nil || renamed3 || sz3 != 0 {
+		t.Fatalf("deleted finalizeTempOutput: renamed=%v sz=%d err=%v", renamed3, sz3, err3)
+	}
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Errorf("deleted file must not be resurrected")
+	}
+
+	// lockFilePath maps tmp_<name> and <name> to the same lock
+	unlock1 := lockFilePath(finalP)
+	acquired := make(chan struct{}, 1)
+	go func() {
+		unlock2 := lockFilePath(tmpP)
+		acquired <- struct{}{}
+		unlock2()
+	}()
+	select {
+	case <-acquired:
+		unlock1()
+		t.Fatalf("expected lockFilePath on tmp_ path to block while final path lock is held")
+	default:
+	}
+	unlock1()
+	<-acquired
+
+	// BuildOutputPath avoids collision when only tmp_<name>.png exists
+	cfg := defaultConfig(dir)
+	cfg.FolderStructure = "custom"
+	cfg.CustomSubdirTemplate = ""
+	cfg.CustomFilenameTemplate = "fixed_staged"
+	if err := os.WriteFile(filepath.Join(dir, "tmp_fixed_staged.png"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	nextPath, err := BuildOutputPath(dir, "png", "サンプルCH", "番組", "", nil, "custom", &cfg, "")
+	if err != nil {
+		t.Fatalf("BuildOutputPath: %v", err)
+	}
+	if filepath.Base(nextPath) == "fixed_staged.png" {
+		t.Fatalf("BuildOutputPath collided with staged tmp_ file: %q", nextPath)
 	}
 }
 

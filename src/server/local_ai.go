@@ -51,6 +51,7 @@ type AIEnrichJob struct {
 	TimeSec        *float64
 	IsLive         bool
 	InstanceID     int
+	StagedTemp     bool
 }
 
 type tailBuffer struct {
@@ -98,6 +99,7 @@ type LocalAIManager struct {
 	wg         sync.WaitGroup
 	stopped    bool
 	onComplete       func(AIEnrichJob, LocalAIAnalysis)
+	onFinalized      func(instID int, filePath string, sizeBytes int64)
 	gate             *CapturePriorityGate
 	enhancePendingFn func() bool
 	// inflight / recentDone track save-time enrichment jobs (keyed by CanonicalFileID)
@@ -136,6 +138,15 @@ func (m *LocalAIManager) SetCaptureGate(g *CapturePriorityGate, enhancePendingFn
 	m.mu.Unlock()
 }
 
+func (m *LocalAIManager) SetOnFinalized(fn func(instID int, filePath string, sizeBytes int64)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onFinalized = fn
+	m.mu.Unlock()
+}
+
 func (m *LocalAIManager) UpdateConfig(cfg StudioConfig) {
 	m.mu.Lock()
 	prevMode := m.cfg.LocalAIMode
@@ -159,6 +170,17 @@ func (m *LocalAIManager) Stop() {
 	m.stopProcessLocked()
 	m.mu.Unlock()
 	m.wg.Wait()
+	for {
+		select {
+		case job := <-m.queue:
+			if job.StagedTemp {
+				_, _, _ = finalizeTempOutput(job.FilePath)
+			}
+			m.finishJob(job.FilePath)
+		default:
+			return
+		}
+	}
 }
 
 func (m *LocalAIManager) stopProcessLocked() {
@@ -228,7 +250,7 @@ func (m *LocalAIManager) EnqueueEnrich(job AIEnrichJob) bool {
 	stopped := m.stopped
 	cfg := m.cfg
 	m.mu.Unlock()
-	if stopped || !cfg.EmbedSearchMetadata || !cfg.AutoLocalAIMetadata || cfg.LocalAIMode == "off" {
+	if stopped || !cfg.EmbedSearchMetadata || !cfg.AutoLocalAIMetadata || cfg.LocalAIMode == "off" || !m.backendAvailable(cfg) {
 		return false
 	}
 	if strings.TrimSpace(job.FilePath) == "" {
@@ -1001,12 +1023,24 @@ func identifyCharactersWithVLM(ep, modelName, dataURI, program, sceneCaption, oc
 }
 
 func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
-	defer m.finishJob(job.FilePath)
-	if _, err := os.Stat(job.FilePath); err != nil {
+	m.mu.Lock()
+	onFin := m.onFinalized
+	m.mu.Unlock()
+	finalized := false
+	defer func() {
+		if job.StagedTemp && !finalized {
+			if renamed, sz, fErr := finalizeTempOutput(job.FilePath); fErr == nil && renamed && onFin != nil {
+				onFin(max(1, job.InstanceID), job.FilePath, sz)
+			}
+		}
+		m.finishJob(job.FilePath)
+	}()
+	diskPath := resolveStagedOrFinalPath(job.FilePath, job.StagedTemp)
+	if diskPath == "" {
 		return
 	}
 	var img image.Image
-	raw, err := os.ReadFile(job.FilePath)
+	raw, err := os.ReadFile(diskPath)
 	if err != nil {
 		return
 	}
@@ -1016,7 +1050,7 @@ func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
 	}
 	if img, _, err = image.Decode(bytes.NewReader(raw)); err != nil {
 		// WebP or unsupported Go stdlib image: decode via FFmpeg PNG pipe
-		pngBytes, pErr := runFFmpegPipe("-i", job.FilePath, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-")
+		pngBytes, pErr := runFFmpegPipe("-i", diskPath, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-")
 		if pErr != nil {
 			return
 		}
@@ -1066,10 +1100,14 @@ func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
 
 	// Re-read current bytes so we embed cleanly & atomically under per-file lock while preserving DT mtime
 	unlock := lockFilePath(job.FilePath)
-	defer unlock()
-
-	curRaw, err := os.ReadFile(job.FilePath)
+	diskPath = resolveStagedOrFinalPath(job.FilePath, job.StagedTemp)
+	if diskPath == "" {
+		unlock()
+		return
+	}
+	curRaw, err := os.ReadFile(diskPath)
 	if err != nil {
+		unlock()
 		return
 	}
 	var outBytes []byte
@@ -1081,13 +1119,25 @@ func (m *LocalAIManager) enrichFile(job AIEnrichJob) {
 	case "webp":
 		outBytes = EmbedWebPMetadata(curRaw, metaVal)
 	default:
+		unlock()
 		return
 	}
 
-	if err := atomicWriteFile(job.FilePath, outBytes, 0644); err != nil {
+	if err := atomicWriteFile(diskPath, outBytes, 0644); err != nil {
+		unlock()
 		return
 	}
-	_ = os.Chtimes(job.FilePath, metaVal.DT, metaVal.DT)
+	_ = os.Chtimes(diskPath, metaVal.DT, metaVal.DT)
+	unlock()
+
+	if job.StagedTemp {
+		if renamed, sz, fErr := finalizeTempOutput(job.FilePath); fErr == nil {
+			finalized = true
+			if renamed && onFin != nil {
+				onFin(max(1, job.InstanceID), job.FilePath, sz)
+			}
+		}
+	}
 	logMsg("[local-ai] Enriched %s (cut=%s, tags=%d, %.2fs)", filepath.Base(job.FilePath), cutType, len(aiRes.Tags), aiRes.ElapsedSec)
 	aiRes.MetadataText = metaVal.Description
 

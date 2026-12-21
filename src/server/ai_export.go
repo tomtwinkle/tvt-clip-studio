@@ -1538,18 +1538,23 @@ func captureFromTSBytesInternal(
 	if !deferMeta || needSceneBeforeWrite {
 		syncMeta = metaVal
 	}
-	if err := writeStillOutputFile(outPath, ext, finalWorkPNG, rawPNG, encArgs, syncMeta); err != nil {
+	stagePrimary := asyncEnhance || (deferMeta && useEmbed)
+	diskPath := outPath
+	if stagePrimary {
+		diskPath = withTempPrefix(outPath)
+	}
+	if err := writeStillOutputFile(diskPath, ext, finalWorkPNG, rawPNG, encArgs, syncMeta); err != nil {
 		return nil, err
 	}
 	if syncMeta == nil && useEmbed {
-		_ = os.Chtimes(outPath, dtCap, dtCap)
+		_ = os.Chtimes(diskPath, dtCap, dtCap)
 	}
 
 	clipOK := false
 	if copyClipboard && !isAuto && decImg != nil {
 		clipOK = CopyImageToClipboard(decImg)
 	}
-	stOut, _ := os.Stat(outPath)
+	stOut, _ := os.Stat(diskPath)
 	var sz int64
 	if stOut != nil {
 		sz = stOut.Size()
@@ -1564,6 +1569,10 @@ func captureFromTSBytesInternal(
 		capTimeStr = syncMeta.DT.Format("2006-01-02 15:04:05")
 	}
 	queuedMeta := useEmbed && syncMeta == nil
+	var stagedPaths []string
+	if stagePrimary {
+		stagedPaths = append(stagedPaths, outPath)
+	}
 	res := map[string]any{
 		"ok":               true,
 		"skipped":          false,
@@ -1588,6 +1597,9 @@ func captureFromTSBytesInternal(
 		"elapsedSec":       math.Round(time.Since(t0).Seconds()*1000) / 1000,
 		"kind":             "image",
 	}
+	if len(stagedPaths) > 0 {
+		res["_stagedPaths"] = stagedPaths
+	}
 	if useEmbed {
 		aiJob := AIEnrichJob{
 			FilePath:       outPath,
@@ -1600,6 +1612,7 @@ func captureFromTSBytesInternal(
 			CutType:        sceneInfo.CutType,
 			BaseVisualTags: append([]string{}, sceneInfo.VisualTags...),
 			IsLive:         true,
+			StagedTemp:     stagePrimary,
 		}
 		if queuedMeta {
 			res["_metaJobs"] = []MetaWriteJob{{
@@ -1614,6 +1627,7 @@ func captureFromTSBytesInternal(
 				BurnSubtitles: burnSubtitles,
 				IsLive:        true,
 				Preset:        preset,
+				StagedTemp:    stagePrimary,
 			}}
 		}
 		res["_aiJob"] = aiJob
@@ -1694,6 +1708,7 @@ func captureFromTSBytesInternal(
 			FilePath:       outPath,
 			DT:            dtCap,
 			UseEmbed:      useEmbed,
+			StagedTemp:    stagePrimary,
 		}
 	}
 	return res, nil
@@ -1875,12 +1890,17 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 			vSyncMeta = &m
 		}
 		vPath := buildVariantStillPath(req.outPath, "_"+vName)
-		if wErr := writeStillOutputFile(vPath, req.ext, vFinalPNG, vPNG, req.encArgs, vSyncMeta); wErr != nil {
+		stageVar := req.queuedMeta
+		vDiskPath := vPath
+		if stageVar {
+			vDiskPath = withTempPrefix(vPath)
+		}
+		if wErr := writeStillOutputFile(vDiskPath, req.ext, vFinalPNG, vPNG, req.encArgs, vSyncMeta); wErr != nil {
 			logMsg("[multi-cap] write failed for %s (%s): %v", vName, vPath, wErr)
 			continue
 		}
 		if vSyncMeta == nil && req.useEmbed {
-			_ = os.Chtimes(vPath, req.dtCap, req.dtCap)
+			_ = os.Chtimes(vDiskPath, req.dtCap, req.dtCap)
 		}
 		savedPaths = append(savedPaths, vPath)
 		savedVariants = append(savedVariants, vName)
@@ -1898,7 +1918,10 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 				BurnSubtitles: vBurnSub,
 				IsLive:        true,
 				Preset:        req.preset,
+				StagedTemp:    stageVar,
 			})
+			existingStaged, _ := req.res["_stagedPaths"].([]string)
+			req.res["_stagedPaths"] = append(existingStaged, vPath)
 		}
 	}
 	req.res["paths"] = savedPaths
@@ -2212,11 +2235,16 @@ func exportStillInternal(
 		if !deferMeta || needSceneBeforeWrite {
 			syncMeta = metaVal
 		}
-		if err := writeStillOutputFile(outPath, ext, srcPNG, rawPNG, encArgs, syncMeta); err != nil {
+		stagePrimary := asyncEnhance || (deferMeta && useEmbed)
+		diskPath := outPath
+		if stagePrimary {
+			diskPath = withTempPrefix(outPath)
+		}
+		if err := writeStillOutputFile(diskPath, ext, srcPNG, rawPNG, encArgs, syncMeta); err != nil {
 			return nil, err
 		}
 		if syncMeta == nil && useEmbed {
-			_ = os.Chtimes(outPath, dt, dt)
+			_ = os.Chtimes(diskPath, dt, dt)
 		}
 		primaryPath = outPath
 		savedPaths = []string{outPath}
@@ -2225,7 +2253,7 @@ func exportStillInternal(
 		if copyClipboard && decImg != nil {
 			clipOK = CopyImageToClipboard(decImg)
 		}
-		stOut, _ := os.Stat(outPath)
+		stOut, _ := os.Stat(diskPath)
 		var sz int64
 		if stOut != nil {
 			sz = stOut.Size()
@@ -2263,6 +2291,9 @@ func exportStillInternal(
 			"elapsedSec":       math.Round(time.Since(t0).Seconds()*1000) / 1000,
 			"kind":             "image",
 		}
+		if stagePrimary {
+			res["_stagedPaths"] = []string{outPath}
+		}
 		if useEmbed {
 			tVal := t
 			aiJob := AIEnrichJob{
@@ -2278,6 +2309,7 @@ func exportStillInternal(
 				BaseVisualTags: append([]string{}, sceneInfo.VisualTags...),
 				UserTags:       append([]string{}, userTags...),
 				TimeSec:        &tVal,
+				StagedTemp:     stagePrimary,
 			}
 			if queuedMeta {
 				res["_metaJobs"] = []MetaWriteJob{{
@@ -2294,6 +2326,7 @@ func exportStillInternal(
 					SceneNote:     sceneNote,
 					UserTags:      append([]string{}, userTags...),
 					TimeSec:       &tVal,
+					StagedTemp:    stagePrimary,
 				}}
 			}
 			res["_aiJob"] = aiJob
@@ -2325,6 +2358,7 @@ func exportStillInternal(
 				FilePath:      outPath,
 				DT:            dt,
 				UseEmbed:      useEmbed,
+				StagedTemp:    stagePrimary,
 			}
 		}
 		return res, nil
@@ -2394,6 +2428,13 @@ func exportStillInternal(
 		if err != nil {
 			return nil, err
 		}
+		tmpOut := makeTempOutputPath(outPath)
+		cleanSingleTmp := true
+		defer func() {
+			if cleanSingleTmp {
+				_ = os.Remove(tmpOut)
+			}
+		}()
 		args := []string{
 			"-analyzeduration", "8000000", "-probesize", "10000000",
 			"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
@@ -2401,9 +2442,10 @@ func exportStillInternal(
 		args = append(args, filterArgs...)
 		args = append(args, "-frames:v", "1", "-an", "-sn")
 		args = append(args, encArgs...)
-		args = append(args, outPath)
+		args = append(args, tmpOut)
 		err = runFFmpeg(args...)
-		if stOut, sErr := os.Stat(outPath); err != nil || sErr != nil || stOut.Size() == 0 {
+		if stOut, sErr := os.Stat(tmpOut); err != nil || sErr != nil || stOut.Size() == 0 {
+			_ = os.Remove(tmpOut)
 			fbSS := math.Max(0, preSS-1.5)
 			if fbSS == preSS && t > 0 {
 				fbSS = 0
@@ -2415,11 +2457,15 @@ func exportStillInternal(
 			fbArgs = append(fbArgs, filterArgs...)
 			fbArgs = append(fbArgs, "-frames:v", "1", "-an", "-sn")
 			fbArgs = append(fbArgs, encArgs...)
-			fbArgs = append(fbArgs, outPath)
+			fbArgs = append(fbArgs, tmpOut)
 			if err2 := runFFmpeg(fbArgs...); err2 != nil {
 				return nil, err2
 			}
 		}
+		if err := renameWithRetry(tmpOut, withTempPrefix(outPath)); err != nil {
+			return nil, err
+		}
+		cleanSingleTmp = false
 		savedPaths = []string{outPath}
 		primaryPath = outPath
 	} else {
@@ -2428,7 +2474,7 @@ func exportStillInternal(
 			return nil, err
 		}
 		stem := strings.TrimSuffix(filepath.Base(basePath), filepath.Ext(basePath))
-		pattern := filepath.Join(filepath.Dir(basePath), stem+"_%02d."+ext)
+		pattern := filepath.Join(filepath.Dir(basePath), tempFilePrefix+stem+"_%02d."+ext)
 		args := []string{
 			"-analyzeduration", "8000000", "-probesize", "10000000",
 			"-ss", fmt.Sprintf("%.3f", preSS), "-i", probe.Path, "-ss", fmt.Sprintf("%.3f", relSS),
@@ -2440,12 +2486,15 @@ func exportStillInternal(
 		if err := runFFmpeg(args...); err != nil {
 			return nil, err
 		}
-		matches, _ := filepath.Glob(filepath.Join(filepath.Dir(basePath), stem+"_*."+ext))
-		sort.Strings(matches)
-		if len(matches) == 0 {
+		tmpMatches, _ := filepath.Glob(filepath.Join(filepath.Dir(basePath), tempFilePrefix+stem+"_*."+ext))
+		sort.Strings(tmpMatches)
+		if len(tmpMatches) == 0 {
 			return nil, errors.New("burst export produced no files")
 		}
-		savedPaths = matches
+		savedPaths = make([]string, 0, len(tmpMatches))
+		for _, m := range tmpMatches {
+			savedPaths = append(savedPaths, stripTempPrefix(m))
+		}
 		primaryPath = savedPaths[len(savedPaths)/2]
 	}
 
@@ -2461,9 +2510,11 @@ func exportStillInternal(
 	if useEmbed && deferMeta {
 		queuedMeta = true
 		if ext == "png" {
-			if rawP, rErr := os.ReadFile(primaryPath); rErr == nil {
-				if pw, ph, ok := pngDimensions(rawP); ok {
-					outW, outH = pw, ph
+			if primaryDisk := resolveExistingOutputPath(primaryPath); primaryDisk != "" {
+				if rawP, rErr := os.ReadFile(primaryDisk); rErr == nil {
+					if pw, ph, ok := pngDimensions(rawP); ok {
+						outW, outH = pw, ph
+					}
 				}
 			}
 		}
@@ -2471,7 +2522,10 @@ func exportStillInternal(
 		allSceneTags = append([]string{}, scBase.VisualTags...)
 		tVal := t
 		for _, sp := range savedPaths {
-			_ = os.Chtimes(sp, dtBase, dtBase)
+			spDisk := resolveStagedOrFinalPath(sp, true)
+			if spDisk != "" {
+				_ = os.Chtimes(spDisk, dtBase, dtBase)
+			}
 			queuedMetaJobs = append(queuedMetaJobs, MetaWriteJob{
 				FilePath:      sp,
 				Ext:           ext,
@@ -2486,12 +2540,18 @@ func exportStillInternal(
 				SceneNote:     sceneNote,
 				UserTags:      append([]string{}, userTags...),
 				TimeSec:       &tVal,
+				StagedTemp:    true,
 			})
 		}
 	} else if useEmbed {
 		for idx, sp := range savedPaths {
-			raw, rErr := os.ReadFile(sp)
+			spDisk := resolveStagedOrFinalPath(sp, true)
+			if spDisk == "" {
+				continue
+			}
+			raw, rErr := os.ReadFile(spDisk)
 			if rErr != nil {
+				_, _, _ = finalizeTempOutput(sp)
 				continue
 			}
 			var decImg image.Image
@@ -2519,21 +2579,30 @@ func exportStillInternal(
 				embedded = EmbedWebPMetadata(raw, m)
 			}
 			if len(embedded) > 0 {
-				if atomicWriteFile(sp, embedded, 0644) == nil {
-					_ = os.Chtimes(sp, m.DT, m.DT)
+				if atomicWriteFile(spDisk, embedded, 0644) == nil {
+					_ = os.Chtimes(spDisk, m.DT, m.DT)
 				}
 			} else {
-				_ = EmbedMetadataOnFile(sp, ext, m)
+				_ = EmbedMetadataOnFile(spDisk, ext, m)
+			}
+			_, _, _ = finalizeTempOutput(sp)
+		}
+	} else {
+		if primaryDisk := resolveStagedOrFinalPath(primaryPath, true); primaryDisk != "" {
+			if rawP, rErr := os.ReadFile(primaryDisk); rErr == nil {
+				if im, _, dErr := image.Decode(bytes.NewReader(rawP)); dErr == nil {
+					outW, outH = im.Bounds().Dx(), im.Bounds().Dy()
+				}
 			}
 		}
-	} else if rawP, rErr := os.ReadFile(primaryPath); rErr == nil {
-		if im, _, dErr := image.Decode(bytes.NewReader(rawP)); dErr == nil {
-			outW, outH = im.Bounds().Dx(), im.Bounds().Dy()
+		for _, sp := range savedPaths {
+			_, _, _ = finalizeTempOutput(sp)
 		}
 	}
+	primaryDisk := resolveExistingOutputPath(primaryPath)
 	clipOK := false
-	if copyClipboard {
-		clipOK = CopyImageFileToClipboard(primaryPath)
+	if copyClipboard && primaryDisk != "" {
+		clipOK = CopyImageFileToClipboard(primaryDisk)
 	}
 	progDir, epDir := ParseProgramAndEpisode(event, channel)
 	res := map[string]any{
@@ -2546,7 +2615,7 @@ func exportStillInternal(
 		"filename":         filepath.Base(primaryPath),
 		"width":            outW,
 		"height":           outH,
-		"sizeBytes":        fileSizeOrZero(primaryPath),
+		"sizeBytes":        fileSizeOrZero(primaryDisk),
 		"clipboardCopied":  clipOK,
 		"metadataEmbedded": useEmbed,
 		"metadataQueued":   queuedMeta,
@@ -2557,6 +2626,9 @@ func exportStillInternal(
 		"sceneCut":         "通常カット",
 		"elapsedSec":       math.Round(time.Since(t0).Seconds()*1000) / 1000,
 		"kind":             "image",
+	}
+	if queuedMeta {
+		res["_stagedPaths"] = append([]string(nil), savedPaths...)
 	}
 	if len(queuedMetaJobs) > 0 {
 		res["_metaJobs"] = queuedMetaJobs
@@ -2577,6 +2649,7 @@ func exportStillInternal(
 			BaseVisualTags: append([]string{}, scInfo.VisualTags...),
 			UserTags:       append([]string{}, userTags...),
 			TimeSec:        &tVal,
+			StagedTemp:     queuedMeta,
 		}
 	}
 	return res, nil
@@ -3167,7 +3240,11 @@ func exportGIFInternal(
 		if err != nil {
 			return nil, err
 		}
-		compMeta, err = compressFramesToGifski(gifskiExe, frames, adjFPS, quality, targetW, outPath, boomerang, compressLevel, effMaxSizeMB)
+		writeTarget := outPath
+		if cfg.EmbedSearchMetadata {
+			writeTarget = withTempPrefix(outPath)
+		}
+		compMeta, err = compressFramesToGifski(gifskiExe, frames, adjFPS, quality, targetW, writeTarget, boomerang, compressLevel, effMaxSizeMB)
 		if err != nil {
 			return nil, err
 		}
@@ -3191,7 +3268,11 @@ func exportGIFInternal(
 		if err != nil {
 			return nil, err
 		}
-		compMeta, err = compressFramesToFFmpegPalette(tmpDir, frames, adjFPS, targetW, outPath, boomerang, compressLevel, effMaxSizeMB)
+		writeTarget := outPath
+		if cfg.EmbedSearchMetadata {
+			writeTarget = withTempPrefix(outPath)
+		}
+		compMeta, err = compressFramesToFFmpegPalette(tmpDir, frames, adjFPS, targetW, writeTarget, boomerang, compressLevel, effMaxSizeMB)
 		if err != nil {
 			return nil, err
 		}
@@ -3199,6 +3280,10 @@ func exportGIFInternal(
 		outPath, err = BuildOutputPath(outDir, "webp", channel, event, fmt.Sprintf("anim_%s%s%dfps", segPrefix, limTag, fps), nil, folderStructure, &cfg, "")
 		if err != nil {
 			return nil, err
+		}
+		writeTarget := outPath
+		if cfg.EmbedSearchMetadata {
+			writeTarget = withTempPrefix(outPath)
 		}
 		if err := checkFreeDiskSpace(filepath.Dir(outPath), minOutputFreeBytes); err != nil {
 			return nil, err
@@ -3265,7 +3350,7 @@ func exportGIFInternal(
 		if finalSz == 0 {
 			return nil, fmt.Errorf("webp animation produced empty file: %s", filepath.Base(outPath))
 		}
-		if err := renameWithRetry(tmpOut, outPath); err != nil {
+		if err := renameWithRetry(tmpOut, writeTarget); err != nil {
 			return nil, err
 		}
 		cleanWebpTmp = false
@@ -3274,6 +3359,10 @@ func exportGIFInternal(
 		outPath, err = BuildOutputPath(outDir, "png", channel, event, fmt.Sprintf("apng_%s%s%dfps", segPrefix, limTag, fps), nil, folderStructure, &cfg, "")
 		if err != nil {
 			return nil, err
+		}
+		writeTarget := outPath
+		if cfg.EmbedSearchMetadata {
+			writeTarget = withTempPrefix(outPath)
 		}
 		if err := checkFreeDiskSpace(filepath.Dir(outPath), minOutputFreeBytes); err != nil {
 			return nil, err
@@ -3309,7 +3398,7 @@ func exportGIFInternal(
 		if apngSz == 0 {
 			return nil, fmt.Errorf("apng produced empty file: %s", filepath.Base(outPath))
 		}
-		if err := renameWithRetry(tmpOut, outPath); err != nil {
+		if err := renameWithRetry(tmpOut, writeTarget); err != nil {
 			return nil, err
 		}
 		cleanApngTmp = false
@@ -3340,7 +3429,9 @@ func exportGIFInternal(
 	metaAnim := BuildStillMetadata(channel, event, dtAnim, finalW, finalH, nil, "", animTags, nil, false, fmt.Sprintf("%.2fs-%.2fs (%d区間)", start, end, len(normSegs)))
 	var animMetaJobs []MetaWriteJob
 	animMetaQueued := false
-	if cfg.EmbedSearchMetadata && (outExt == "gif" || outExt == "webp" || outExt == "png") {
+	needMeta := cfg.EmbedSearchMetadata && (outExt == "gif" || outExt == "webp" || outExt == "png")
+	if needMeta {
+		writeTarget := withTempPrefix(outPath)
 		if deferMeta {
 			mCopy := metaAnim
 			animMetaJobs = []MetaWriteJob{{
@@ -3348,15 +3439,19 @@ func exportGIFInternal(
 				Ext:           outExt,
 				Prebuilt:      &mCopy,
 				GIFIncludeXMP: !xCompatible,
+				StagedTemp:    true,
 			}}
 			animMetaQueued = true
-		} else if outExt == "gif" {
-			_ = EmbedGIFMetadataWithOptions(outPath, metaAnim, !xCompatible)
 		} else {
-			_ = EmbedMetadataOnFile(outPath, outExt, metaAnim)
+			if outExt == "gif" {
+				_ = EmbedGIFMetadataWithOptions(writeTarget, metaAnim, !xCompatible)
+			} else {
+				_ = EmbedMetadataOnFile(writeTarget, outExt, metaAnim)
+			}
+			_, _, _ = finalizeTempOutput(outPath)
 		}
 	}
-	finalSz := fileSizeOrZero(outPath)
+	finalSz := fileSizeOrZero(resolveExistingOutputPath(outPath))
 	origSz := compMeta.originalSizeBytes
 	if origSz == 0 {
 		origSz = finalSz
@@ -3393,20 +3488,26 @@ func exportGIFInternal(
 	}
 	if len(animMetaJobs) > 0 {
 		res["_metaJobs"] = animMetaJobs
+		res["_stagedPaths"] = []string{outPath}
 	}
 	return res, nil
 }
 
 func CompressExistingGIF(baseDir, srcPath string, cfg StudioConfig, maxSizeMB float64, compressLevel string, xCompatible bool) (map[string]any, error) {
 	t0 := time.Now()
-	st, err := os.Stat(srcPath)
+	srcDisk := resolveExistingOutputPath(srcPath)
+	if srcDisk == "" {
+		_, err := os.Stat(srcPath)
+		return nil, err
+	}
+	st, err := os.Stat(srcDisk)
 	if err != nil {
 		return nil, err
 	}
 	origSize := st.Size()
 
 	srcW, srcH, srcFPS := 720, 406, 20
-	if p, pErr := ProbeMedia(srcPath, 0, 0); pErr == nil {
+	if p, pErr := ProbeMedia(srcDisk, 0, 0); pErr == nil {
 		if p.DisplayWidth > 0 {
 			srcW = p.DisplayWidth
 		}
@@ -3422,12 +3523,15 @@ func CompressExistingGIF(baseDir, srcPath string, cfg StudioConfig, maxSizeMB fl
 	if maxSizeMB > 0 {
 		tagMB = fmt.Sprintf("max%dmb", int(math.Round(maxSizeMB)))
 	}
-	stem := strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
-	dir := filepath.Dir(srcPath)
+	cleanSrc := stripTempPrefix(srcPath)
+	stem := strings.TrimSuffix(filepath.Base(cleanSrc), filepath.Ext(cleanSrc))
+	dir := filepath.Dir(cleanSrc)
 	outPath := filepath.Join(dir, fmt.Sprintf("%s_%s.gif", stem, tagMB))
 	idx := 2
 	for {
-		if _, err := os.Stat(outPath); os.IsNotExist(err) {
+		_, errFinal := os.Stat(outPath)
+		_, errTmp := os.Stat(withTempPrefix(outPath))
+		if os.IsNotExist(errFinal) && os.IsNotExist(errTmp) {
 			break
 		}
 		outPath = filepath.Join(dir, fmt.Sprintf("%s_%s_%d.gif", stem, tagMB, idx))
@@ -3441,7 +3545,7 @@ func CompressExistingGIF(baseDir, srcPath string, cfg StudioConfig, maxSizeMB fl
 	}
 	defer os.RemoveAll(tmpDir)
 
-	if err := runFFmpeg("-i", srcPath, "-vsync", "0", filepath.Join(tmpDir, "f_%05d.png")); err != nil {
+	if err := runFFmpeg("-i", srcDisk, "-vsync", "0", filepath.Join(tmpDir, "f_%05d.png")); err != nil {
 		return nil, err
 	}
 	frames, _ := filepath.Glob(filepath.Join(tmpDir, "f_*.png"))
@@ -3452,17 +3556,22 @@ func CompressExistingGIF(baseDir, srcPath string, cfg StudioConfig, maxSizeMB fl
 
 	adjFrames, adjFPS, adjW, adjH, outFrames, effMaxMB := enforceXGIFLimits(frames, srcFPS, srcW, srcH, false, maxSizeMB, xCompatible)
 	gifskiExe := filepath.Join(baseDir, "Tools", "gifski.exe")
+	writeTarget := outPath
+	if cfg.EmbedSearchMetadata {
+		writeTarget = withTempPrefix(outPath)
+	}
 	var meta gifCompMeta
 	if _, err := os.Stat(gifskiExe); err == nil {
-		meta, err = compressFramesToGifski(gifskiExe, adjFrames, adjFPS, 88, adjW, outPath, false, compressLevel, effMaxMB)
+		meta, err = compressFramesToGifski(gifskiExe, adjFrames, adjFPS, 88, adjW, writeTarget, false, compressLevel, effMaxMB)
 	} else {
-		meta, err = compressFramesToFFmpegPalette(tmpDir, adjFrames, adjFPS, adjW, outPath, false, compressLevel, effMaxMB)
+		meta, err = compressFramesToFFmpegPalette(tmpDir, adjFrames, adjFPS, adjW, writeTarget, false, compressLevel, effMaxMB)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if cfg.EmbedSearchMetadata {
-		_ = CopyGIFMetadataWithOptions(srcPath, outPath, !xCompatible)
+		_ = CopyGIFMetadataWithOptions(srcDisk, writeTarget, !xCompatible)
+		_, _, _ = finalizeTempOutput(outPath)
 	}
 	finalW := meta.finalWidth
 	finalH := int(math.Round(float64(finalW)*float64(adjH)/float64(max(1, adjW))/2.0)) * 2
@@ -3473,7 +3582,7 @@ func CompressExistingGIF(baseDir, srcPath string, cfg StudioConfig, maxSizeMB fl
 		"filename":          filepath.Base(outPath),
 		"width":             finalW,
 		"height":            finalH,
-		"sizeBytes":         fileSizeOrZero(outPath),
+		"sizeBytes":         fileSizeOrZero(resolveExistingOutputPath(outPath)),
 		"originalSizeBytes": origSize,
 		"compressed":        true,
 		"fitsLimit":         meta.fitsLimit,

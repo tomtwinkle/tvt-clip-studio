@@ -252,16 +252,21 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 			http.NotFound(w, r)
 			return
 		}
-		if _, err := os.Stat(p); err != nil {
+		dp := resolveExistingOutputPath(p)
+		if dp == "" {
 			http.NotFound(w, r)
 			return
 		}
-		http.ServeFile(w, r, p)
+		http.ServeFile(w, r, dp)
 	})
 
 	mux.HandleFunc("/api/open_folder", func(w http.ResponseWriter, r *http.Request) {
 		body := readJSONBody(r)
-		if OpenExplorerSelect(jsonStr(body, "path", "")) {
+		target := jsonStr(body, "path", "")
+		if dp := resolveExistingOutputPath(target); dp != "" {
+			target = dp
+		}
+		if OpenExplorerSelect(target) {
 			writeJSON(w, 200, map[string]any{"ok": true})
 		} else {
 			writeJSON(w, 404, map[string]any{"ok": false})
@@ -280,12 +285,12 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/copy_file_clipboard", func(w http.ResponseWriter, r *http.Request) {
 		body := readJSONBody(r)
-		p := jsonStr(body, "path", "")
-		if _, err := os.Stat(p); err != nil {
+		dp := resolveExistingOutputPath(jsonStr(body, "path", ""))
+		if dp == "" {
 			writeJSON(w, 404, map[string]any{"ok": false})
 			return
 		}
-		ok, mode := CopyFileOrImageToClipboard(p)
+		ok, mode := CopyFileOrImageToClipboard(dp)
 		writeJSON(w, 200, map[string]any{"ok": ok, "mode": mode})
 	})
 

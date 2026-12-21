@@ -1262,7 +1262,9 @@ func BuildOutputPath(
 	for {
 		key := strings.ToLower(cand)
 		if _, reserved := reservedOutputPaths[key]; !reserved {
-			if _, err := os.Stat(cand); os.IsNotExist(err) {
+			_, errFinal := os.Stat(cand)
+			_, errTmp := os.Stat(withTempPrefix(cand))
+			if os.IsNotExist(errFinal) && os.IsNotExist(errTmp) {
 				reservedOutputPaths[key] = now
 				return cand, nil
 			}

@@ -853,6 +853,12 @@ func EmbedGIFMetadata(gifPath string, m StillMetadata) error {
 }
 
 func EmbedGIFMetadataWithOptions(gifPath string, m StillMetadata, includeXMP bool) error {
+	unlock := lockFilePath(gifPath)
+	defer unlock()
+	return embedGIFMetadataWithOptionsUnlocked(gifPath, m, includeXMP)
+}
+
+func embedGIFMetadataWithOptionsUnlocked(gifPath string, m StillMetadata, includeXMP bool) error {
 	raw, err := os.ReadFile(gifPath)
 	if err != nil {
 		return err
@@ -893,12 +899,7 @@ func EmbedGIFMetadataWithOptions(gifPath string, m StillMetadata, includeXMP boo
 	}
 	out.WriteByte(0x3B)
 
-	tmp := strings.TrimSuffix(gifPath, ".gif") + ".meta.gif"
-	if err := os.WriteFile(tmp, out.Bytes(), 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, gifPath); err != nil {
-		_ = os.Remove(tmp)
+	if err := atomicWriteFile(gifPath, out.Bytes(), 0644); err != nil {
 		return err
 	}
 	_ = os.Chtimes(gifPath, m.DT, m.DT)
@@ -1035,12 +1036,7 @@ func CopyGIFMetadataWithOptions(srcPath, dstPath string, includeXMP bool) error 
 	}
 	out.WriteByte(0x3B)
 
-	tmp := strings.TrimSuffix(dstPath, ".gif") + ".meta.gif"
-	if err := os.WriteFile(tmp, out.Bytes(), 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dstPath); err != nil {
-		_ = os.Remove(tmp)
+	if err := atomicWriteFile(dstPath, out.Bytes(), 0644); err != nil {
 		return err
 	}
 	_ = os.Chtimes(dstPath, srcSt.ModTime(), srcSt.ModTime())
@@ -1052,7 +1048,7 @@ func EmbedMetadataOnFile(filePath, ext string, m StillMetadata) error {
 	defer unlock()
 
 	if strings.EqualFold(strings.TrimPrefix(ext, "."), "gif") {
-		return EmbedGIFMetadata(filePath, m)
+		return embedGIFMetadataWithOptionsUnlocked(filePath, m, true)
 	}
 	raw, err := os.ReadFile(filePath)
 	if err != nil {

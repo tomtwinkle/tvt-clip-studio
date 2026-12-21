@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -518,5 +519,223 @@ func TestEnhanceQueue_ForwardsUpscaleMethodAndEnabled(t *testing.T) {
 
 	if gotMethod != "realesrgan_x4plus_anime" || !gotEnabled || gotW != 32 || gotH != 32 {
 		t.Fatalf("unexpected upscaleWithMethod args: method=%q enabled=%v size=%dx%d", gotMethod, gotEnabled, gotW, gotH)
+	}
+}
+
+func TestStagedTempLifecycle_MetaEnhanceAndLocalAI(t *testing.T) {
+	dir := t.TempDir()
+	imSmall := makeTestPatternImage(16, 16)
+	var pbuf bytes.Buffer
+	if err := png.Encode(&pbuf, imSmall); err != nil {
+		t.Fatal(err)
+	}
+	dt := time.Date(2026, 12, 5, 19, 30, 0, 0, time.Local)
+
+	// (a) MetaWriteQueue with StagedTemp: true and no AI job finalizes tmp_m.png -> m.png
+	mFinal := filepath.Join(dir, "m.png")
+	mTmp := withTempPrefix(mFinal)
+	_ = os.WriteFile(mTmp, pbuf.Bytes(), 0644)
+	var mFinalized int
+	mq := NewMetaWriteQueue(nil, 1)
+	mq.SetOnFinalized(func(_ int, fp string, sz int64) {
+		if fp == mFinal && sz > 0 {
+			mFinalized++
+		}
+	})
+	if !mq.Enqueue(MetaWriteJob{
+		FilePath:   mFinal,
+		Ext:        "png",
+		Channel:    "サンプルCH",
+		Event:      "サンプル作品M #01",
+		DT:         dt,
+		Preset:     "pure",
+		StagedTemp: true,
+	}) {
+		t.Fatal("enqueue meta staged failed")
+	}
+	mq.Stop(5 * time.Second)
+	if mFinalized != 1 {
+		t.Errorf("(a) expected mFinalized=1, got %d", mFinalized)
+	}
+	if _, err := os.Stat(mTmp); !os.IsNotExist(err) {
+		t.Errorf("(a) tmp_m.png must be removed after finalize")
+	}
+	if raw, err := os.ReadFile(mFinal); err != nil || !bytes.Contains(raw, []byte("第01話")) {
+		t.Errorf("(a) m.png missing metadata after finalize: err=%v", err)
+	}
+
+	// (b) EnhanceQueue with StagedTemp: true upgrades and finalizes tmp_e.png -> e.png
+	eFinal := filepath.Join(dir, "e.png")
+	eTmp := withTempPrefix(eFinal)
+	_ = os.WriteFile(eTmp, pbuf.Bytes(), 0644)
+	var eFinalized int
+	eq := NewEnhanceQueue(nil, nil, nil)
+	eq.SetOnFinalized(func(_ int, fp string, sz int64) {
+		if fp == eFinal && sz > 0 {
+			eFinalized++
+		}
+	})
+	eq.extractFn = func(_ MediaProbe, _, _ float64, _ string, outPNG string) error {
+		return os.WriteFile(outPNG, pbuf.Bytes(), 0644)
+	}
+	eq.upscaleFn = func(_, _, _ string, _, _ int) (*image.NRGBA, bool) {
+		return toNRGBA(makeTestPatternImage(32, 32)), true
+	}
+	if !eq.Enqueue(EnhanceJob{
+		TempDir:    dir,
+		Probe:      MediaProbe{SrcWidth: 16, SrcHeight: 16, DisplayWidth: 32, DisplayHeight: 32},
+		Preset:     "anime_ai",
+		Ext:        "png",
+		DispW:      32,
+		DispH:      32,
+		Channel:    "サンプルCH",
+		Event:      "サンプル作品E #02",
+		FilePath:   eFinal,
+		DT:         dt,
+		UseEmbed:   true,
+		StagedTemp: true,
+	}) {
+		t.Fatal("enqueue enhance staged failed")
+	}
+	eq.Stop(5 * time.Second)
+	if eFinalized != 1 {
+		t.Errorf("(b) expected eFinalized=1, got %d", eFinalized)
+	}
+	if _, err := os.Stat(eTmp); !os.IsNotExist(err) {
+		t.Errorf("(b) tmp_e.png must be removed after finalize")
+	}
+	if f, err := os.Open(eFinal); err == nil {
+		im, _, _ := image.Decode(f)
+		_ = f.Close()
+		if im == nil || im.Bounds().Dx() != 32 {
+			t.Errorf("(b) e.png not upgraded to 32x32: %v", im)
+		}
+	} else {
+		t.Errorf("(b) e.png missing: %v", err)
+	}
+
+	// (c) EnhanceQueue fallback with StagedTemp: true hands off to MetaWriteQueue and finalizes tmp_f.png -> f.png
+	fFinal := filepath.Join(dir, "f.png")
+	fTmp := withTempPrefix(fFinal)
+	_ = os.WriteFile(fTmp, pbuf.Bytes(), 0644)
+	var fFinalized int
+	mqFB := NewMetaWriteQueue(nil, 1)
+	mqFB.SetOnFinalized(func(_ int, fp string, sz int64) {
+		if fp == fFinal && sz > 0 {
+			fFinalized++
+		}
+	})
+	eqFB := NewEnhanceQueue(mqFB, nil, nil)
+	eqFB.extractFn = func(_ MediaProbe, _, _ float64, _ string, outPNG string) error {
+		return os.WriteFile(outPNG, pbuf.Bytes(), 0644)
+	}
+	eqFB.upscaleFn = func(_, _, _ string, _, _ int) (*image.NRGBA, bool) {
+		return nil, false
+	}
+	if !eqFB.Enqueue(EnhanceJob{
+		TempDir:    dir,
+		Probe:      MediaProbe{SrcWidth: 16, SrcHeight: 16},
+		Preset:     "anime_ai",
+		Ext:        "png",
+		DispW:      16,
+		DispH:      16,
+		FilePath:   fFinal,
+		DT:         dt,
+		UseEmbed:   true,
+		StagedTemp: true,
+		MetaJob: &MetaWriteJob{
+			FilePath:   fFinal,
+			Ext:        "png",
+			Channel:    "サンプルCH",
+			Event:      "サンプル作品F #03",
+			DT:         dt,
+			Preset:     "anime_ai",
+			StagedTemp: true,
+		},
+	}) {
+		t.Fatal("enqueue enhance fallback failed")
+	}
+	eqFB.Stop(5 * time.Second)
+	mqFB.Stop(5 * time.Second)
+	if fFinalized != 1 {
+		t.Errorf("(c) expected fFinalized=1, got %d", fFinalized)
+	}
+	if _, err := os.Stat(fTmp); !os.IsNotExist(err) {
+		t.Errorf("(c) tmp_f.png must be removed after fallback finalize")
+	}
+	if raw, err := os.ReadFile(fFinal); err != nil || !bytes.Contains(raw, []byte("第03話")) {
+		t.Errorf("(c) f.png missing metadata after fallback: err=%v", err)
+	}
+
+	// (d) LocalAIManager with StagedTemp: true where inference fails still finalizes tmp_ai_err.png -> ai_err.png
+	aiCfg := defaultConfig(dir)
+	aiCfg.EmbedSearchMetadata = true
+	aiCfg.AutoLocalAIMetadata = true
+	aiCfg.LocalAIMode = "openai_api"
+	aiCfg.LocalAIEndpoint = "http://127.0.0.1:9/v1"
+	aiErrFinal := filepath.Join(dir, "ai_err.png")
+	aiErrTmp := withTempPrefix(aiErrFinal)
+	_ = os.WriteFile(aiErrTmp, pbuf.Bytes(), 0644)
+	var aiErrFinalized atomic.Int32
+	doneAI := make(chan struct{}, 1)
+	aiMgr := NewLocalAIManager(dir, aiCfg, nil)
+	aiMgr.SetOnFinalized(func(_ int, fp string, sz int64) {
+		if fp == aiErrFinal && sz > 0 {
+			aiErrFinalized.Add(1)
+			select {
+			case doneAI <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if !aiMgr.EnqueueEnrich(AIEnrichJob{FilePath: aiErrFinal, Ext: "png", StagedTemp: true}) {
+		t.Fatal("(d) enqueue AI error job failed")
+	}
+	select {
+	case <-doneAI:
+	case <-time.After(10 * time.Second):
+		t.Errorf("(d) timed out waiting for enrichFile error finalize")
+	}
+	aiMgr.Stop()
+	if aiErrFinalized.Load() != 1 {
+		t.Errorf("(d) expected aiErrFinalized=1, got %d", aiErrFinalized.Load())
+	}
+	if _, err := os.Stat(aiErrTmp); !os.IsNotExist(err) {
+		t.Errorf("(d) tmp_ai_err.png must be finalized on error")
+	}
+	if _, err := os.Stat(aiErrFinal); err != nil {
+		t.Errorf("(d) ai_err.png missing: %v", err)
+	}
+
+	// (e) LocalAIManager.Stop() drain finalizes queued StagedTemp: true jobs
+	drainFinal := filepath.Join(dir, "drain.png")
+	drainTmp := withTempPrefix(drainFinal)
+	_ = os.WriteFile(drainTmp, pbuf.Bytes(), 0644)
+	aiDrain := newTestLocalAIManager(aiCfg)
+	if !aiDrain.EnqueueEnrich(AIEnrichJob{FilePath: drainFinal, Ext: "png", StagedTemp: true}) {
+		t.Fatal("(e) enqueue drain job failed")
+	}
+	aiDrain.Stop()
+	if _, err := os.Stat(drainTmp); !os.IsNotExist(err) {
+		t.Errorf("(e) tmp_drain.png must be finalized on Stop drain")
+	}
+	if _, err := os.Stat(drainFinal); err != nil {
+		t.Errorf("(e) drain.png missing: %v", err)
+	}
+
+	// (f) Deleted tmp_ file guard: neither MetaWriteQueue nor EnhanceQueue resurrects tmp_gone.png
+	goneFinal := filepath.Join(dir, "gone.png")
+	goneTmp := withTempPrefix(goneFinal)
+	mqGone := NewMetaWriteQueue(nil, 1)
+	eqGone := NewEnhanceQueue(mqGone, nil, nil)
+	mqGone.Enqueue(MetaWriteJob{FilePath: goneFinal, Ext: "png", StagedTemp: true})
+	eqGone.Enqueue(EnhanceJob{FilePath: goneFinal, Ext: "png", StagedTemp: true})
+	eqGone.Stop(5 * time.Second)
+	mqGone.Stop(5 * time.Second)
+	if _, err := os.Stat(goneFinal); !os.IsNotExist(err) {
+		t.Errorf("(f) deleted gone.png must not be resurrected")
+	}
+	if _, err := os.Stat(goneTmp); !os.IsNotExist(err) {
+		t.Errorf("(f) deleted tmp_gone.png must not be resurrected")
 	}
 }

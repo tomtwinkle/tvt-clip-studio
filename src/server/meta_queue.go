@@ -33,19 +33,22 @@ type MetaWriteJob struct {
 	GIFIncludeXMP bool
 	AIJob         *AIEnrichJob
 	AfterWrite    func(filePath string)
+	StagedTemp    bool
+	InstanceID    int
 }
 
 // MetaWriteQueue runs ordered background metadata writes before forwarding any
 // chained AI enrichment jobs so base metadata never overwrites AI tags.
 type MetaWriteQueue struct {
-	ch      chan MetaWriteJob
-	localAI *LocalAIManager
-	gate    *CapturePriorityGate
-	drainCh chan struct{}
-	wg      sync.WaitGroup
-	once    sync.Once
-	mu      sync.Mutex
-	closed  bool
+	ch          chan MetaWriteJob
+	localAI     *LocalAIManager
+	gate        *CapturePriorityGate
+	onFinalized func(instID int, filePath string, sizeBytes int64)
+	drainCh     chan struct{}
+	wg          sync.WaitGroup
+	once        sync.Once
+	mu          sync.Mutex
+	closed      bool
 }
 
 func NewMetaWriteQueue(localAI *LocalAIManager, workers int) *MetaWriteQueue {
@@ -70,6 +73,15 @@ func (q *MetaWriteQueue) SetCaptureGate(g *CapturePriorityGate) {
 	}
 	q.mu.Lock()
 	q.gate = g
+	q.mu.Unlock()
+}
+
+func (q *MetaWriteQueue) SetOnFinalized(fn func(instID int, filePath string, sizeBytes int64)) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.onFinalized = fn
 	q.mu.Unlock()
 }
 
@@ -114,6 +126,22 @@ func (q *MetaWriteQueue) Stop(timeout time.Duration) {
 	select {
 	case <-done:
 	case <-time.After(timeout):
+		q.mu.Lock()
+		for {
+			select {
+			case job, ok := <-q.ch:
+				if !ok {
+					q.mu.Unlock()
+					return
+				}
+				if job.StagedTemp {
+					_, _, _ = finalizeTempOutput(job.FilePath)
+				}
+			default:
+				q.mu.Unlock()
+				return
+			}
+		}
 	}
 }
 
@@ -122,14 +150,19 @@ func (q *MetaWriteQueue) worker() {
 	for job := range q.ch {
 		q.mu.Lock()
 		gate := q.gate
+		onFin := q.onFinalized
 		q.mu.Unlock()
 		gate.WaitUntilQuiet(q.drainCh)
-		processMetaWriteJob(job, q.localAI)
+		processMetaWriteJob(job, q.localAI, onFin)
 	}
 }
 
-func processMetaWriteJob(job MetaWriteJob, localAI *LocalAIManager) {
+func processMetaWriteJob(job MetaWriteJob, localAI *LocalAIManager, onFinalized func(instID int, filePath string, sizeBytes int64)) {
 	if strings.TrimSpace(job.FilePath) == "" {
+		return
+	}
+	diskPath := resolveStagedOrFinalPath(job.FilePath, job.StagedTemp)
+	if diskPath == "" {
 		return
 	}
 	ext := strings.ToLower(strings.TrimPrefix(job.Ext, "."))
@@ -139,13 +172,18 @@ func processMetaWriteJob(job MetaWriteJob, localAI *LocalAIManager) {
 
 	if job.Prebuilt != nil {
 		if ext == "gif" {
-			_ = EmbedGIFMetadataWithOptions(job.FilePath, *job.Prebuilt, job.GIFIncludeXMP)
+			_ = EmbedGIFMetadataWithOptions(diskPath, *job.Prebuilt, job.GIFIncludeXMP)
 		} else {
-			_ = EmbedMetadataOnFile(job.FilePath, ext, *job.Prebuilt)
+			_ = EmbedMetadataOnFile(diskPath, ext, *job.Prebuilt)
 		}
 	} else {
-		raw, err := os.ReadFile(job.FilePath)
+		raw, err := os.ReadFile(diskPath)
 		if err != nil {
+			if job.StagedTemp {
+				if renamed, sz, fErr := finalizeTempOutput(job.FilePath); fErr == nil && renamed && onFinalized != nil {
+					onFinalized(max(1, job.InstanceID), job.FilePath, sz)
+				}
+			}
 			return
 		}
 		var decImg image.Image
@@ -158,7 +196,7 @@ func processMetaWriteJob(job MetaWriteJob, localAI *LocalAIManager) {
 		}
 		sc := AnalyzeStillScene(decImg, job.HasCrop, job.Preset, job.BurnSubtitles, job.Event, "通常カット")
 		m := BuildStillMetadata(job.Channel, job.Event, job.DT, w, h, &sc, job.SceneNote, job.UserTags, job.TimeSec, job.IsLive, job.RangeText)
-		if err := EmbedMetadataOnFile(job.FilePath, ext, m); err != nil {
+		if err := EmbedMetadataOnFile(diskPath, ext, m); err != nil {
 			logMsg("[meta-queue] Embed failed for %s: %v", filepath.Base(job.FilePath), err)
 		}
 		if job.AIJob != nil {
@@ -174,11 +212,22 @@ func processMetaWriteJob(job MetaWriteJob, localAI *LocalAIManager) {
 		}
 	}
 
+	aiQueued := false
+	if job.AIJob != nil && localAI != nil {
+		aiCopy := *job.AIJob
+		aiCopy.StagedTemp = job.StagedTemp
+		if aiCopy.InstanceID <= 0 {
+			aiCopy.InstanceID = max(1, job.InstanceID)
+		}
+		aiQueued = localAI.EnqueueEnrich(aiCopy)
+	}
+	if job.StagedTemp && !aiQueued {
+		if renamed, sz, fErr := finalizeTempOutput(job.FilePath); fErr == nil && renamed && onFinalized != nil {
+			onFinalized(max(1, job.InstanceID), job.FilePath, sz)
+		}
+	}
 	if job.AfterWrite != nil {
 		job.AfterWrite(job.FilePath)
-	}
-	if job.AIJob != nil && localAI != nil {
-		localAI.EnqueueEnrich(*job.AIJob)
 	}
 }
 
@@ -212,18 +261,20 @@ type EnhanceJob struct {
 	UseEmbed      bool
 	MetaJob       *MetaWriteJob
 	InstanceID    int
+	StagedTemp    bool
 }
 
 // EnhanceQueue serializes Vulkan ESRGAN upscaling on a single worker goroutine
 // to avoid GPU/VRAM contention and chains metadata + AI jobs upon completion.
 type EnhanceQueue struct {
-	ch         chan EnhanceJob
-	metaQueue  *MetaWriteQueue
-	localAI    *LocalAIManager
-	gate       *CapturePriorityGate
-	drainCh    chan struct{}
-	pending    atomic.Int32
-	onEnhanced func(job EnhanceJob, sizeBytes int64, elapsedSec float64)
+	ch          chan EnhanceJob
+	metaQueue   *MetaWriteQueue
+	localAI     *LocalAIManager
+	gate        *CapturePriorityGate
+	onFinalized func(instID int, filePath string, sizeBytes int64)
+	drainCh     chan struct{}
+	pending     atomic.Int32
+	onEnhanced  func(job EnhanceJob, sizeBytes int64, elapsedSec float64)
 	extractFn           func(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string) error
 	upscaleFn           func(baseDir, inPNG, preset string, dispW, dispH int) (*image.NRGBA, bool)
 	upscaleWithMethodFn func(baseDir, inPNG, preset, upscaleMethod string, upscaleEnabled bool, dispW, dispH int) (*image.NRGBA, bool)
@@ -258,6 +309,15 @@ func (q *EnhanceQueue) SetCaptureGate(g *CapturePriorityGate) {
 	}
 	q.mu.Lock()
 	q.gate = g
+	q.mu.Unlock()
+}
+
+func (q *EnhanceQueue) SetOnFinalized(fn func(instID int, filePath string, sizeBytes int64)) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.onFinalized = fn
 	q.mu.Unlock()
 }
 
@@ -301,6 +361,9 @@ func (q *EnhanceQueue) Stop(timeout time.Duration) {
 	cleanup := func() {
 		for job := range q.ch {
 			q.pending.Add(-1)
+			if job.StagedTemp {
+				_, _, _ = finalizeTempOutput(job.FilePath)
+			}
 			if job.OwnsTS && job.SrcTSPath != "" {
 				_ = os.Remove(job.SrcTSPath)
 			}
@@ -326,6 +389,9 @@ func (q *EnhanceQueue) Stop(timeout time.Duration) {
 				if !ok {
 					q.mu.Unlock()
 					return
+				}
+				if job.StagedTemp {
+					_, _, _ = finalizeTempOutput(job.FilePath)
 				}
 				if job.OwnsTS && job.SrcTSPath != "" {
 					_ = os.Remove(job.SrcTSPath)
@@ -356,17 +422,30 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 	if job.OwnsTS && job.SrcTSPath != "" {
 		defer os.Remove(job.SrcTSPath)
 	}
+	q.mu.Lock()
+	onFin := q.onFinalized
+	q.mu.Unlock()
 	fallbackMeta := func() {
-		if job.MetaJob == nil {
+		if job.MetaJob != nil {
+			mj := *job.MetaJob
+			mj.StagedTemp = job.StagedTemp
+			if mj.InstanceID <= 0 {
+				mj.InstanceID = max(1, job.InstanceID)
+			}
+			if q.metaQueue != nil && q.metaQueue.Enqueue(mj) {
+				return
+			}
+			processMetaWriteJob(mj, q.localAI, onFin)
 			return
 		}
-		if q.metaQueue != nil && q.metaQueue.Enqueue(*job.MetaJob) {
-			return
+		if job.StagedTemp {
+			if renamed, sz, fErr := finalizeTempOutput(job.FilePath); fErr == nil && renamed && onFin != nil {
+				onFin(max(1, job.InstanceID), job.FilePath, sz)
+			}
 		}
-		processMetaWriteJob(*job.MetaJob, q.localAI)
 	}
 
-	if _, err := os.Stat(job.FilePath); os.IsNotExist(err) {
+	if resolveStagedOrFinalPath(job.FilePath, job.StagedTemp) == "" {
 		return
 	}
 	tmpDir, err := os.MkdirTemp(job.TempDir, "tvtesr_")
@@ -473,15 +552,16 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 	}
 
 	unlock := lockFilePath(job.FilePath)
-	if _, sErr := os.Stat(job.FilePath); os.IsNotExist(sErr) {
+	diskPath := resolveStagedOrFinalPath(job.FilePath, job.StagedTemp)
+	if diskPath == "" {
 		unlock()
 		return
 	}
-	wErr := writeStillOutputFile(job.FilePath, ext, finalSrcPNG, rawPNG, job.EncArgs, metaVal)
+	wErr := writeStillOutputFile(diskPath, ext, finalSrcPNG, rawPNG, job.EncArgs, metaVal)
 	if wErr == nil && metaVal == nil && !job.DT.IsZero() {
-		_ = os.Chtimes(job.FilePath, job.DT, job.DT)
+		_ = os.Chtimes(diskPath, job.DT, job.DT)
 	}
-	sz := fileSizeOrZero(job.FilePath)
+	sz := fileSizeOrZero(diskPath)
 	unlock()
 	if wErr != nil {
 		logMsg("[esrgan-async] Write failed for %s: %v", filepath.Base(job.FilePath), wErr)
@@ -489,26 +569,41 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 		return
 	}
 
+	aiQueued := false
+	if job.MetaJob != nil && job.MetaJob.AIJob != nil && q.localAI != nil {
+		aiCopy := *job.MetaJob.AIJob
+		if aiCopy.Width <= 0 || aiCopy.Height <= 0 {
+			aiCopy.Width, aiCopy.Height = outW, outH
+		}
+		if aiCopy.CutType == "" || aiCopy.CutType == "通常カット" {
+			aiCopy.CutType = sc.CutType
+		}
+		if len(aiCopy.BaseVisualTags) == 0 && len(sc.VisualTags) > 0 {
+			aiCopy.BaseVisualTags = append([]string{}, sc.VisualTags...)
+		}
+		aiCopy.StagedTemp = job.StagedTemp
+		if aiCopy.InstanceID <= 0 {
+			aiCopy.InstanceID = max(1, job.InstanceID)
+		}
+		aiQueued = q.localAI.EnqueueEnrich(aiCopy)
+	}
+	if job.StagedTemp && !aiQueued {
+		if renamed, fsz, fErr := finalizeTempOutput(job.FilePath); fErr == nil {
+			if fsz > 0 {
+				sz = fsz
+			}
+			if renamed && onFin != nil {
+				onFin(max(1, job.InstanceID), job.FilePath, sz)
+			}
+		}
+	}
+
 	elapsed := time.Since(t0).Seconds()
 	logMsg("[esrgan-async] Upgraded %s (%s, %.2fs)", filepath.Base(job.FilePath), job.Preset, elapsed)
 	if q.onEnhanced != nil {
 		q.onEnhanced(job, sz, elapsed)
 	}
-	if job.MetaJob != nil {
-		if job.MetaJob.AfterWrite != nil {
-			job.MetaJob.AfterWrite(job.FilePath)
-		}
-		if job.MetaJob.AIJob != nil && q.localAI != nil {
-			if job.MetaJob.AIJob.Width <= 0 || job.MetaJob.AIJob.Height <= 0 {
-				job.MetaJob.AIJob.Width, job.MetaJob.AIJob.Height = outW, outH
-			}
-			if job.MetaJob.AIJob.CutType == "" || job.MetaJob.AIJob.CutType == "通常カット" {
-				job.MetaJob.AIJob.CutType = sc.CutType
-			}
-			if len(job.MetaJob.AIJob.BaseVisualTags) == 0 && len(sc.VisualTags) > 0 {
-				job.MetaJob.AIJob.BaseVisualTags = append([]string{}, sc.VisualTags...)
-			}
-			q.localAI.EnqueueEnrich(*job.MetaJob.AIJob)
-		}
+	if job.MetaJob != nil && job.MetaJob.AfterWrite != nil {
+		job.MetaJob.AfterWrite(job.FilePath)
 	}
 }

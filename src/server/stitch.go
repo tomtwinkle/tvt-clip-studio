@@ -1277,6 +1277,29 @@ func ExportStitch(
 	sceneTagsList []string,
 	embedMetadataPtr, includeScenePtr *bool,
 ) (map[string]any, error) {
+	return exportStitchInternal(
+		baseDir, probe, cfg, channel, event, startSec, endSec, sampleFPS,
+		deintMode, preset, fmtName, crop, burnSubtitles, suppressLogos, autoCrop, copyClipboard,
+		outDirOverride, folderStructure, capturedAt, sceneNote, sceneTagsRaw,
+		sceneTagsList, embedMetadataPtr, includeScenePtr, false,
+	)
+}
+
+func exportStitchInternal(
+	baseDir string,
+	probe MediaProbe,
+	cfg StudioConfig,
+	channel, event string,
+	startSec, endSec float64,
+	sampleFPS float64,
+	deintMode, preset, fmtName string,
+	crop map[string]any,
+	burnSubtitles, suppressLogos, autoCrop, copyClipboard bool,
+	outDirOverride, folderStructure, capturedAt, sceneNote, sceneTagsRaw string,
+	sceneTagsList []string,
+	embedMetadataPtr, includeScenePtr *bool,
+	deferAI bool,
+) (map[string]any, error) {
 	t0 := time.Now()
 	if preset == "" {
 		preset = cfg.CapturePreset
@@ -1755,7 +1778,12 @@ func ExportStitch(
 		return nil, err
 	}
 
-	if err := writeStillOutputFile(outPath, ext, workPNG, rawPNG, encArgs, metaVal); err != nil {
+	stageFinal := deferAI && metaVal != nil
+	diskPath := outPath
+	if stageFinal {
+		diskPath = withTempPrefix(outPath)
+	}
+	if err := writeStillOutputFile(diskPath, ext, workPNG, rawPNG, encArgs, metaVal); err != nil {
 		return nil, err
 	}
 
@@ -1766,7 +1794,7 @@ func ExportStitch(
 		copied = CopyImageToClipboard(nrgba)
 	}
 
-	stOut, _ := os.Stat(outPath)
+	stOut, _ := os.Stat(diskPath)
 	var sz int64
 	if stOut != nil {
 		sz = stOut.Size()
@@ -1805,6 +1833,9 @@ func ExportStitch(
 		"sceneCut":         "パノラマ結合",
 		"elapsedSec":       math.Round(time.Since(t0).Seconds()*1000) / 1000,
 	}
+	if stageFinal {
+		res["_stagedPaths"] = []string{outPath}
+	}
 	if metaVal != nil {
 		tVal := startSec
 		res["_aiJob"] = AIEnrichJob{
@@ -1821,6 +1852,7 @@ func ExportStitch(
 			BaseVisualTags: append([]string{}, sceneInfo.VisualTags...),
 			UserTags:       append([]string{}, userTags...),
 			TimeSec:        &tVal,
+			StagedTemp:     stageFinal,
 		}
 	}
 	return res, nil

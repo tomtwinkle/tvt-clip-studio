@@ -575,7 +575,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		sEnd := jsonFloat(body, "end", 0)
 		sceneNoteVal := jsonStr(body, "sceneNote", "")
 		explicitDlg := jsonStr(body, "dialogue", "")
-		res, err := ExportStitch(
+		res, err := exportStitchInternal(
 			baseDir, st.Probe, cfg, st.ChannelName, st.EventName,
 			sStart, sEnd,
 			jsonFloat(body, "sampleFps", 12), jsonStr(body, "deint", "bwdif30"),
@@ -586,7 +586,7 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 			jsonBool(body, "copyClipboard", false),
 			jsonStr(body, "outputDir", ""), jsonStr(body, "folderStructure", ""),
 			st.CapturedAt, sceneNoteVal, jsonStr(body, "sceneTags", ""),
-			tagsList, embedPtr, incScenePtr,
+			tagsList, embedPtr, incScenePtr, true,
 		)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})

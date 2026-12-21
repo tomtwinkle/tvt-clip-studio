@@ -1328,7 +1328,7 @@
     el("resultStats").textContent = stat;
     const rPath = el("resultPath");
     if (res.path) {
-      const baseName = res.filename || String(res.path).split(/[\\/]/).pop();
+      const baseName = res.diskFilename || res.filename || String(res.path).split(/[\\/]/).pop();
       rPath.textContent = baseName;
       rPath.title = "";
       rPath.style.display = "block";
@@ -4483,17 +4483,45 @@
               }
               rs.textContent = txt;
             }
-            const prevImg = el("resultPreview")?.querySelector("img");
+            const prevImg = el("resultMedia")?.querySelector("img");
             if (prevImg && msg.previewUrl) {
               prevImg.src = `${msg.previewUrl}&_enh=${Date.now()}`;
             }
+            if (!msg.inProgress && msg.filename) {
+              state.lastResult.diskFilename = msg.filename;
+              state.lastResult.inProgress = false;
+              const rp = el("resultPath");
+              if (rp) rp.textContent = msg.filename;
+            }
           }
           showToast(`AI超解像完了 (${msg.elapsedSec || "?"}s): ${msg.filename}`);
+        } else if (msg.type === "file_finalized") {
+          if (state.lastResult && state.lastResult.path === msg.path) {
+            if (msg.sizeBytes) state.lastResult.sizeBytes = msg.sizeBytes;
+            if (msg.filename) {
+              state.lastResult.diskFilename = msg.filename;
+              state.lastResult.inProgress = false;
+              const rp = el("resultPath");
+              if (rp) rp.textContent = msg.filename;
+            }
+            const prevImg = el("resultMedia")?.querySelector("img");
+            if (prevImg && msg.previewUrl) {
+              prevImg.src = `${msg.previewUrl}&_fin=${Date.now()}`;
+            }
+          }
         } else if (msg.type === "ai_metadata_ready") {
           const charLabel = Array.isArray(msg.characters) && msg.characters.length > 0 ? ` [${msg.characters.join("・")}]` : "";
           showToast(`AIメタデータ追記完了${charLabel}: ${msg.filename}${msg.caption ? " — " + String(msg.caption).slice(0, 36) : ""}`);
-          if (state.lastResult && state.lastResult.path === msg.path && el("resultStats") && !el("resultStats").textContent.includes("AIタグ済")) {
-            el("resultStats").textContent += charLabel ? ` · AIタグ済${charLabel}` : " · AIタグ済";
+          if (state.lastResult && state.lastResult.path === msg.path) {
+            if (msg.filename) {
+              state.lastResult.diskFilename = msg.filename;
+              state.lastResult.inProgress = false;
+              const rp = el("resultPath");
+              if (rp) rp.textContent = msg.filename;
+            }
+            if (el("resultStats") && !el("resultStats").textContent.includes("AIタグ済")) {
+              el("resultStats").textContent += charLabel ? ` · AIタグ済${charLabel}` : " · AIタグ済";
+            }
           }
           if (state.activeView === "catalog") {
             loadCatalogFacets(el("catProgram")?.value || "");

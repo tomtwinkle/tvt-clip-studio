@@ -10,7 +10,10 @@ import (
 	"time"
 )
 
-const minOutputFreeBytes uint64 = 64 * 1024 * 1024
+const (
+	minOutputFreeBytes uint64 = 64 * 1024 * 1024
+	tempFilePrefix            = "tmp_"
+)
 
 var tempFileSeq atomic.Uint64
 
@@ -53,6 +56,127 @@ func renameWithRetry(src, dst string) error {
 	return lastErr
 }
 
+// withTempPrefix adds the tmp_ prefix to the basename of finalPath idempotently.
+func withTempPrefix(finalPath string) string {
+	clean := strings.TrimSpace(finalPath)
+	if clean == "" {
+		return ""
+	}
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
+		return clean
+	}
+	if strings.HasPrefix(strings.ToLower(base), tempFilePrefix) {
+		return clean
+	}
+	return filepath.Join(dir, tempFilePrefix+base)
+}
+
+// stripTempPrefix removes a single leading tmp_ prefix (case-insensitive) from
+// the basename of path when characters remain after the prefix.
+func stripTempPrefix(path string) string {
+	clean := strings.TrimSpace(path)
+	if clean == "" {
+		return ""
+	}
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if len(base) > len(tempFilePrefix) && strings.HasPrefix(strings.ToLower(base), tempFilePrefix) {
+		stripped := base[len(tempFilePrefix):]
+		if dir == "." && !strings.ContainsAny(clean, `/\`) {
+			return stripped
+		}
+		return filepath.Join(dir, stripped)
+	}
+	return clean
+}
+
+// isTempFileName reports whether name represents an in-progress temp file.
+func isTempFileName(name string) bool {
+	low := strings.ToLower(filepath.Base(strings.TrimSpace(name)))
+	return strings.HasPrefix(low, tempFilePrefix) || strings.HasPrefix(low, ".tvttmp_")
+}
+
+// resolveExistingOutputPath returns finalPath if it exists on disk, otherwise
+// its tmp_-prefixed sibling if present, or empty string if neither exists.
+func resolveExistingOutputPath(finalPath string) string {
+	clean := stripTempPrefix(strings.TrimSpace(finalPath))
+	if clean == "" {
+		return ""
+	}
+	if _, err := os.Stat(clean); err == nil {
+		return clean
+	}
+	tmpPath := withTempPrefix(clean)
+	if tmpPath != clean {
+		if _, err := os.Stat(tmpPath); err == nil {
+			return tmpPath
+		}
+	}
+	return ""
+}
+
+// resolveStagedOrFinalPath resolves either the tmp_-prefixed file or finalPath
+// based on preferTemp, falling back to the alternate sibling if present.
+func resolveStagedOrFinalPath(finalPath string, preferTemp bool) string {
+	clean := stripTempPrefix(strings.TrimSpace(finalPath))
+	if clean == "" {
+		return ""
+	}
+	tmpPath := withTempPrefix(clean)
+	if preferTemp {
+		if tmpPath != clean {
+			if _, err := os.Stat(tmpPath); err == nil {
+				return tmpPath
+			}
+		}
+		if _, err := os.Stat(clean); err == nil {
+			return clean
+		}
+		return ""
+	}
+	return resolveExistingOutputPath(clean)
+}
+
+// finalizeTempOutput atomically renames tmp_<name> to <name> under the shared
+// per-path mutex. Returns renamed=false without error if tmp_<name> is absent.
+func finalizeTempOutput(finalPath string) (bool, int64, error) {
+	clean := stripTempPrefix(strings.TrimSpace(finalPath))
+	if clean == "" {
+		return false, 0, nil
+	}
+	unlock := lockFilePath(clean)
+	defer unlock()
+	tmpPath := withTempPrefix(clean)
+	if tmpPath == clean {
+		return false, fileSizeOrZero(clean), nil
+	}
+	if _, err := os.Stat(tmpPath); err != nil {
+		return false, fileSizeOrZero(clean), nil
+	}
+	if err := renameWithRetry(tmpPath, clean); err != nil {
+		return false, fileSizeOrZero(tmpPath), err
+	}
+	return true, fileSizeOrZero(clean), nil
+}
+
+func tempStemFromPath(path string) string {
+	clean := stripTempPrefix(strings.TrimSpace(path))
+	base := filepath.Base(clean)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	stem = strings.ReplaceAll(stem, "*", "_")
+	stem = strings.TrimSpace(stem)
+	if stem == "" || stem == "." || stem == ".." {
+		return "out"
+	}
+	if r := []rune(stem); len(r) > 48 {
+		return string(r[:48])
+	}
+	return stem
+}
+
 // atomicWriteFile safely writes data to a temporary file in the same directory
 // and atomically renames it over path after checking available disk space.
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
@@ -67,7 +191,9 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := checkFreeDiskSpace(dir, uint64(len(data))*2); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".tvttmp_*")
+	stem := tempStemFromPath(clean)
+	ext := strings.ReplaceAll(filepath.Ext(clean), "*", "_")
+	f, err := os.CreateTemp(dir, fmt.Sprintf("%s%s_*%s", tempFilePrefix, stem, ext))
 	if err != nil {
 		return err
 	}
@@ -101,19 +227,21 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-// makeTempOutputPath returns a unique temporary file path inside dstPath's
-// directory preserving dstPath's extension so FFmpeg detects container formats.
+// makeTempOutputPath returns a unique tmp_-prefixed temporary file path inside
+// dstPath's directory preserving dstPath's extension so FFmpeg detects formats.
 func makeTempOutputPath(dstPath string) string {
 	dir := filepath.Dir(dstPath)
 	ext := filepath.Ext(dstPath)
+	stem := tempStemFromPath(dstPath)
 	seq := tempFileSeq.Add(1)
-	return filepath.Join(dir, fmt.Sprintf(".tvttmp_%d_%d%s", os.Getpid(), seq, ext))
+	return filepath.Join(dir, fmt.Sprintf("%s%s_%d_%d%s", tempFilePrefix, stem, os.Getpid(), seq, ext))
 }
 
 // lockFilePath acquires a reference-counted per-path mutex and returns an
 // unlock callback, preventing concurrent read-modify-write metadata races.
+// Both tmp_<name> and <name> map to the same lock key.
 func lockFilePath(path string) func() {
-	key := strings.ToLower(filepath.Clean(strings.TrimSpace(path)))
+	key := strings.ToLower(filepath.Clean(stripTempPrefix(strings.TrimSpace(path))))
 	fileLockMapMu.Lock()
 	ent, ok := fileLocks[key]
 	if !ok {

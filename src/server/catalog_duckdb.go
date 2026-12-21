@@ -1505,6 +1505,9 @@ func (m *CatalogManager) runScanInternal(cfg StudioConfig) (int, error) {
 				}
 				return nil
 			}
+			if isTempFileName(d.Name()) {
+				return nil
+			}
 			ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(p), "."))
 			switch ext {
 			case "png", "jpg", "jpeg", "webp", "gif", "mp4", "mkv", "ts":
@@ -1534,7 +1537,7 @@ func (m *CatalogManager) runScanInternal(cfg StudioConfig) (int, error) {
 	var missingIDs []string
 	for lowPath, prev := range existing {
 		if !seenPaths[lowPath] {
-			if _, err := os.Stat(lowPath); os.IsNotExist(err) {
+			if resolveExistingOutputPath(lowPath) == "" {
 				missingIDs = append(missingIDs, prev.id)
 			}
 		}
@@ -2174,23 +2177,27 @@ func EnsureThumbnail(rec *CatalogRecord, tempDir string) (string, error) {
 		return thumbPath, nil
 	}
 
+	srcPath := resolveExistingOutputPath(rec.FilePath)
+	if srcPath == "" {
+		return "", os.ErrNotExist
+	}
+	tmpThumb := filepath.Join(cacheDir, tempFilePrefix+filepath.Base(thumbPath))
 	ext := strings.ToLower(rec.Ext)
 	if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" {
-		if f, err := os.Open(rec.FilePath); err == nil {
+		if f, err := os.Open(srcPath); err == nil {
 			img, _, dErr := image.Decode(f)
 			_ = f.Close()
 			if dErr == nil && img != nil {
 				scaled := resizeThumbNearest(img, 360)
-				tmp := thumbPath + ".tmp"
-				if outF, oErr := os.Create(tmp); oErr == nil {
+				if outF, oErr := os.Create(tmpThumb); oErr == nil {
 					eErr := jpeg.Encode(outF, scaled, &jpeg.Options{Quality: 84})
 					_ = outF.Close()
 					if eErr == nil {
-						if os.Rename(tmp, thumbPath) == nil {
+						if renameWithRetry(tmpThumb, thumbPath) == nil {
 							return thumbPath, nil
 						}
 					}
-					_ = os.Remove(tmp)
+					_ = os.Remove(tmpThumb)
 				}
 			}
 		}
@@ -2208,14 +2215,19 @@ func EnsureThumbnail(rec *CatalogRecord, tempDir string) (string, error) {
 		args = append(args, "-ss", fmt.Sprintf("%.3f", seek))
 	}
 	args = append(args,
-		"-i", rec.FilePath,
+		"-i", srcPath,
 		"-frames:v", "1",
 		"-vf", "scale=360:-2:flags=lanczos",
 		"-q:v", "4",
 		"-an", "-sn",
-		thumbPath,
+		tmpThumb,
 	)
 	if err := runFFmpeg(args...); err != nil {
+		_ = os.Remove(tmpThumb)
+		return "", err
+	}
+	if err := renameWithRetry(tmpThumb, thumbPath); err != nil {
+		_ = os.Remove(tmpThumb)
 		return "", err
 	}
 	return thumbPath, nil
