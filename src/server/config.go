@@ -1318,6 +1318,14 @@ func ResolveOutputPreview(
 	}
 }
 
+func removeEmptyDir(dir string) {
+	if os.Remove(dir) == nil {
+		return
+	}
+	_ = os.Chmod(dir, 0755)
+	_ = os.Remove(dir)
+}
+
 func safeMoveTree(srcDir, dstDir string) int {
 	absSrc, _ := filepath.Abs(srcDir)
 	absDst, _ := filepath.Abs(dstDir)
@@ -1334,7 +1342,7 @@ func safeMoveTree(srcDir, dstDir string) int {
 		sp := filepath.Join(srcDir, ent.Name())
 		if ent.IsDir() {
 			moved += safeMoveTree(sp, filepath.Join(dstDir, ent.Name()))
-			_ = os.Remove(sp)
+			removeEmptyDir(sp)
 		} else {
 			ext := filepath.Ext(ent.Name())
 			stem := strings.TrimSuffix(ent.Name(), ext)
@@ -1352,7 +1360,7 @@ func safeMoveTree(srcDir, dstDir string) int {
 			}
 		}
 	}
-	_ = os.Remove(srcDir)
+	removeEmptyDir(srcDir)
 	return moved
 }
 

@@ -490,6 +490,36 @@ func TestNormalizeAndMergeOutputDirs_EPGVariantsAndTruncation(t *testing.T) {
 	}
 }
 
+func TestSafeMoveTree_RemovesReadOnlyEmptyDir(t *testing.T) {
+	baseDir := t.TempDir()
+	src := filepath.Join(baseDir, "src")
+	dst := filepath.Join(baseDir, "dst")
+	sub := filepath.Join(src, "第01話")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "a.png"), []byte("a"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(sub, 0555)
+	_ = os.Chmod(src, 0555)
+	t.Cleanup(func() {
+		_ = os.Chmod(sub, 0755)
+		_ = os.Chmod(src, 0755)
+	})
+
+	moved := safeMoveTree(src, dst)
+	if moved != 1 {
+		t.Fatalf("safeMoveTree moved=%d, want 1", moved)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "第01話", "a.png")); err != nil {
+		t.Fatalf("moved file missing: %v", err)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Errorf("expected empty read-only src dir removed, stat err=%v", err)
+	}
+}
+
 func TestExtractLeadingEpisodeToken_AndTSFallback(t *testing.T) {
 	longTitle := "テスト長いタイトルの物語が異世界で新しい旅路を目指すシリーズ作品タイトル例"
 	if _, ep := ParseProgramAndEpisode(longTitle, "テストCH"); ep != "" {
