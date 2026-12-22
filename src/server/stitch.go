@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
-	"image/png"
 	"math"
 	"math/cmplx"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -55,40 +56,78 @@ func nextPow2(n int) int {
 	return p
 }
 
-// fft1D computes an in-place radix-2 Cooley-Tukey FFT (or IFFT when invert is true).
-func fft1D(buf []complex128, invert bool) {
-	n := len(buf)
-	if n <= 1 {
-		return
+type fftPlan struct {
+	n      int
+	bitRev []int
+	fwd    [][]complex128
+	inv    [][]complex128
+}
+
+var fftPlanCache sync.Map // map[int]*fftPlan
+
+func getFFTPlan(n int) *fftPlan {
+	if v, ok := fftPlanCache.Load(n); ok {
+		return v.(*fftPlan)
 	}
-	// Bit-reversal permutation
+	bitRev := make([]int, n)
 	for i, j := 1, 0; i < n; i++ {
 		bit := n >> 1
 		for ; j&bit != 0; bit >>= 1 {
 			j ^= bit
 		}
 		j ^= bit
+		bitRev[i] = j
+	}
+	var fwd, inv [][]complex128
+	for size := 2; size <= n; size <<= 1 {
+		half := size >> 1
+		tf := make([]complex128, half)
+		ti := make([]complex128, half)
+		invSize := 2.0 * math.Pi / float64(size)
+		for k := 0; k < half; k++ {
+			ang := invSize * float64(k)
+			s, c := math.Sincos(ang)
+			tf[k] = complex(c, -s)
+			ti[k] = complex(c, s)
+		}
+		fwd = append(fwd, tf)
+		inv = append(inv, ti)
+	}
+	pl := &fftPlan{n: n, bitRev: bitRev, fwd: fwd, inv: inv}
+	actual, _ := fftPlanCache.LoadOrStore(n, pl)
+	return actual.(*fftPlan)
+}
+
+// fft1D computes an in-place radix-2 Cooley-Tukey FFT (or IFFT when invert is true)
+// using cached bit-reversal and twiddle tables.
+func fft1D(buf []complex128, invert bool) {
+	n := len(buf)
+	if n <= 1 {
+		return
+	}
+	pl := getFFTPlan(n)
+	bitRev := pl.bitRev
+	for i := 0; i < n; i++ {
+		j := bitRev[i]
 		if i < j {
 			buf[i], buf[j] = buf[j], buf[i]
 		}
 	}
-	sign := -2.0 * math.Pi
+	twiddles := pl.fwd
 	if invert {
-		sign = 2.0 * math.Pi
+		twiddles = pl.inv
 	}
-	for size := 2; size <= n; size <<= 1 {
+	for stage, size := 0, 2; size <= n; stage, size = stage+1, size<<1 {
 		half := size >> 1
-		ang := sign / float64(size)
-		wStepSin, wStepCos := math.Sincos(ang)
-		wStep := complex(wStepCos, wStepSin)
+		tw := twiddles[stage]
 		for start := 0; start < n; start += size {
-			w := complex(1, 0)
+			base := buf[start : start+size]
+			_ = base[size-1]
 			for k := 0; k < half; k++ {
-				u := buf[start+k]
-				v := buf[start+k+half] * w
-				buf[start+k] = u + v
-				buf[start+k+half] = u - v
-				w *= wStep
+				u := base[k]
+				v := base[k+half] * tw[k]
+				base[k] = u + v
+				base[k+half] = u - v
 			}
 		}
 	}
@@ -101,11 +140,35 @@ func fft1D(buf []complex128, invert bool) {
 }
 
 // fft2D computes an in-place 2D radix-2 FFT on row-major data of shape w x h.
-// colScratch must have length >= h to avoid repeated allocations.
+// Large transforms parallelize row and column passes across GOMAXPROCS workers.
 func fft2D(data []complex128, w, h int, invert bool, colScratch []complex128) {
+	if w*h >= 65536 && runtime.GOMAXPROCS(0) > 1 {
+		parallelRows(h, 1, func(yStart, yEnd int) {
+			for y := yStart; y < yEnd; y++ {
+				rowOff := y * w
+				fft1D(data[rowOff:rowOff+w], invert)
+			}
+		})
+		parallelRows(w, 1, func(xStart, xEnd int) {
+			local := make([]complex128, h)
+			for x := xStart; x < xEnd; x++ {
+				for y := 0; y < h; y++ {
+					local[y] = data[y*w+x]
+				}
+				fft1D(local, invert)
+				for y := 0; y < h; y++ {
+					data[y*w+x] = local[y]
+				}
+			}
+		})
+		return
+	}
 	for y := 0; y < h; y++ {
 		rowOff := y * w
 		fft1D(data[rowOff:rowOff+w], invert)
+	}
+	if len(colScratch) < h {
+		colScratch = make([]complex128, h)
 	}
 	for x := 0; x < w; x++ {
 		for y := 0; y < h; y++ {
@@ -151,15 +214,8 @@ func cornerLogoFactor(x, y, w, h int, minCornerW float64) float64 {
 	return 1.0 - t*(1.0-minCornerW)
 }
 
-func prepareFFTWindowedGray(frame grayFrame, fftW, fftH int, suppressLogos bool, colScratch []complex128) []complex128 {
-	w, h := frame.W, frame.H
-	buf := make([]complex128, fftW*fftH)
-	var sum float64
-	for _, px := range frame.Data {
-		sum += float64(px)
-	}
-	mean := sum / float64(max(1, w*h))
-
+func buildFFTWindowWeights(w, h int, suppressLogos bool) []float64 {
+	weights := make([]float64, w*h)
 	hannX := make([]float64, w)
 	for x := 0; x < w; x++ {
 		if w > 1 {
@@ -173,18 +229,41 @@ func prepareFFTWindowedGray(frame grayFrame, fftW, fftH int, suppressLogos bool,
 		if h > 1 {
 			hy = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(y)/float64(h-1)))
 		}
-		srcOff := y * w
-		dstOff := y * fftW
+		row := y * w
 		for x := 0; x < w; x++ {
 			wt := hannX[x] * hy
 			if suppressLogos {
 				wt *= cornerLogoFactor(x, y, w, h, 0.12)
 			}
-			val := (float64(frame.Data[srcOff+x]) - mean) * wt
-			buf[dstOff+x] = complex(val, 0)
+			weights[row+x] = wt
 		}
 	}
-	fft2D(buf, fftW, fftH, false, colScratch)
+	return weights
+}
+
+func prepareFFTWindowedGrayInto(frame grayFrame, fftW, fftH int, weights []float64, dst, colScratch []complex128) {
+	w, h := frame.W, frame.H
+	clear(dst)
+	var sum int64
+	for _, px := range frame.Data {
+		sum += int64(px)
+	}
+	mean := float64(sum) / float64(max(1, w*h))
+	for y := 0; y < h; y++ {
+		srcOff := y * w
+		dstOff := y * fftW
+		for x := 0; x < w; x++ {
+			val := (float64(frame.Data[srcOff+x]) - mean) * weights[srcOff+x]
+			dst[dstOff+x] = complex(val, 0)
+		}
+	}
+	fft2D(dst, fftW, fftH, false, colScratch)
+}
+
+func prepareFFTWindowedGray(frame grayFrame, fftW, fftH int, suppressLogos bool, colScratch []complex128) []complex128 {
+	weights := buildFFTWindowWeights(frame.W, frame.H, suppressLogos)
+	buf := make([]complex128, fftW*fftH)
+	prepareFFTWindowedGrayInto(frame, fftW, fftH, weights, buf, colScratch)
 	return buf
 }
 
@@ -199,8 +278,8 @@ func interiorPixelMAD(a, b grayFrame) float64 {
 	y1 := h - y0
 	lx := w * 18 / 100
 	ly := h * 13 / 100
-	var diffSum float64
-	var cnt int
+	var diffSum int64
+	var cnt int64
 	for y := y0; y < y1; y++ {
 		row := y * w
 		inCornerY := y < ly || y >= h-ly
@@ -212,14 +291,14 @@ func interiorPixelMAD(a, b grayFrame) float64 {
 			if d < 0 {
 				d = -d
 			}
-			diffSum += float64(d)
+			diffSum += int64(d)
 			cnt++
 		}
 	}
 	if cnt == 0 {
 		return 0
 	}
-	return diffSum / float64(cnt)
+	return float64(diffSum) / float64(cnt)
 }
 
 type shiftEval struct {
@@ -252,10 +331,10 @@ func evaluateShiftMAD(prev, curr grayFrame, dx, dy int, suppressLogos bool) shif
 	midX := (xStart + xEnd) / 2
 	midY := (yStart + yEnd) / 2
 
-	var totalDiff float64
-	var totalCnt int
-	var qDiff [4]float64
-	var qGrad [4]float64
+	var totalDiff int64
+	var totalCnt int64
+	var qDiff [4]int64
+	var qGrad [4]int64
 
 	for y := yStart; y < yEnd; y++ {
 		cy := y + dy
@@ -281,32 +360,32 @@ func evaluateShiftMAD(prev, curr grayFrame, dx, dy int, suppressLogos bool) shif
 			if d < 0 {
 				d = -d
 			}
-			totalDiff += float64(d)
+			totalDiff += int64(d)
 			totalCnt++
 
 			qi := qTop
 			if x >= midX {
 				qi++
 			}
-			qDiff[qi] += float64(d)
+			qDiff[qi] += int64(d)
 			res.quadCount[qi]++
 			if x+1 < xEnd {
 				gx := int(prev.Data[pRow+x+1]) - pv
 				if gx < 0 {
 					gx = -gx
 				}
-				qGrad[qi] += float64(gx)
+				qGrad[qi] += int64(gx)
 			}
 		}
 	}
 	if totalCnt == 0 {
 		return res
 	}
-	res.mad = totalDiff / float64(totalCnt)
+	res.mad = float64(totalDiff) / float64(totalCnt)
 	for q := 0; q < 4; q++ {
 		if res.quadCount[q] > 0 {
-			res.quadMAD[q] = qDiff[q] / float64(res.quadCount[q])
-			res.quadTextured[q] = (qGrad[q] / float64(res.quadCount[q])) >= 1.6
+			res.quadMAD[q] = float64(qDiff[q]) / float64(res.quadCount[q])
+			res.quadTextured[q] = (float64(qGrad[q]) / float64(res.quadCount[q])) >= 1.6
 		} else {
 			res.quadMAD[q] = 255.0
 		}
@@ -352,12 +431,19 @@ func refineShiftSubpixel(prev, curr grayFrame, initDX, initDY int, suppressLogos
 		}
 		var sum float64
 		var cnt int
+		pData := prev.Data
+		cData := curr.Data
 		for y := y0; y < y1; y += 2 {
 			fy := float64(y) + sdy
 			cy := int(math.Round(fy))
+			yOff := int(math.Floor(fy))
+			ty := fy - float64(yOff)
+			ity := 1.0 - ty
+			validY := yOff >= 0 && yOff+1 < h
 			inCornerPrevY := suppressLogos && (y < ly || y >= h-ly)
 			inCornerCurrY := suppressLogos && (cy < ly || cy >= h-ly)
 			pRow := y * w
+			cRow := yOff * w
 			for x := x0; x < x1; x += 2 {
 				fx := float64(x) + sdx
 				cx := int(math.Round(fx))
@@ -367,7 +453,19 @@ func refineShiftSubpixel(prev, curr grayFrame, initDX, initDY int, suppressLogos
 				if inCornerCurrY && (cx < lx || cx >= w-lx) {
 					continue
 				}
-				d := math.Abs(float64(prev.Data[pRow+x]) - sampleBilinearGray(curr, fx, fy))
+				var sample float64
+				xOff := int(math.Floor(fx))
+				if validY && xOff >= 0 && xOff+1 < w {
+					tx := fx - float64(xOff)
+					itx := 1.0 - tx
+					off := cRow + xOff
+					v00 := float64(cData[off])
+					v10 := float64(cData[off+1])
+					v01 := float64(cData[off+w])
+					v11 := float64(cData[off+w+1])
+					sample = (v00*itx+v10*tx)*ity + (v01*itx+v11*tx)*ty
+				}
+				d := math.Abs(float64(pData[pRow+x]) - sample)
 				sum += d
 				cnt++
 			}
@@ -397,6 +495,49 @@ func refineShiftSubpixel(prev, curr grayFrame, initDX, initDY int, suppressLogos
 	return bestDX, bestDY, bestMAD
 }
 
+type peakCand struct {
+	dx, dy int
+	score  float64
+}
+
+func peakHeapPushTop(heap []peakCand, maxK int, cand peakCand) []peakCand {
+	if len(heap) < maxK {
+		heap = append(heap, cand)
+		i := len(heap) - 1
+		for i > 0 {
+			parent := (i - 1) >> 1
+			if heap[parent].score <= heap[i].score {
+				break
+			}
+			heap[parent], heap[i] = heap[i], heap[parent]
+			i = parent
+		}
+		return heap
+	}
+	if cand.score <= heap[0].score {
+		return heap
+	}
+	heap[0] = cand
+	n := len(heap)
+	i := 0
+	for {
+		left := (i << 1) + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && heap[right].score < heap[left].score {
+			smallest = right
+		}
+		if heap[i].score <= heap[smallest].score {
+			break
+		}
+		heap[i], heap[smallest] = heap[smallest], heap[i]
+		i = smallest
+	}
+	return heap
+}
+
 // estimateShiftPhaseCorr estimates the frame-to-frame shift (dx, dy) such that
 // prev[x, y] aligns with curr[x + dx, y + dy].
 // Consequently, curr's world canvas origin shifts by (-dx, -dy) relative to prev.
@@ -409,24 +550,45 @@ func estimateShiftPhaseCorr(
 	hasHint bool,
 	colScratch []complex128,
 ) (dx float64, dy float64, mad float64, rigid bool) {
+	return estimateShiftPhaseCorrWithScratch(
+		prev, curr, prevFFT, currFFT, fftW, fftH,
+		suppressLogos, hintDX, hintDY, hasHint, colScratch, nil, nil,
+	)
+}
+
+func estimateShiftPhaseCorrWithScratch(
+	prev, curr grayFrame,
+	prevFFT, currFFT []complex128,
+	fftW, fftH int,
+	suppressLogos bool,
+	hintDX, hintDY int,
+	hasHint bool,
+	colScratch []complex128,
+	surfBuf []complex128,
+	peakBuf []peakCand,
+) (dx float64, dy float64, mad float64, rigid bool) {
 	w, h := prev.W, prev.H
 	rawZeroMAD := interiorPixelMAD(prev, curr)
 	if rawZeroMAD < 0.75 {
 		return 0, 0, rawZeroMAD, true
 	}
 
-	// Normalized cross-power spectrum: C = F_curr * conj(F_prev) / |...|
-	// Shift property: curr(x) = prev(x - s) => F_curr = F_prev * e^{-i 2pi k s / N}
-	// Peak of IFFT(C) lands at wrapped index (s_x, s_y), where curr(x,y) = prev(x-s_x, y-s_y),
-	// i.e. prev(x,y) == curr(x+s_x, y+s_y). Wait: test directly!
-	// If mountain at x=100 in prev moves to x=90 in curr (camera pans right),
-	// curr(90) = prev(100) => curr(x) = prev(x - (-10)) => s_x = -10 => peak at -10 => prev(100) == curr(100 + (-10)) = curr(90)! Exact!
-	surf := make([]complex128, fftW*fftH)
-	for i := range surf {
+	need := fftW * fftH
+	surf := surfBuf
+	if len(surf) < need {
+		surf = make([]complex128, need)
+	} else {
+		surf = surf[:need]
+	}
+	for i := 0; i < need; i++ {
 		prod := currFFT[i] * cmplx.Conj(prevFFT[i])
-		mag := cmplx.Abs(prod)
+		pr, pi := real(prod), imag(prod)
+		mag := math.Sqrt(pr*pr + pi*pi)
 		if mag > 1e-12 {
-			surf[i] = prod / complex(mag, 0)
+			inv := 1.0 / mag
+			surf[i] = complex(pr*inv, pi*inv)
+		} else {
+			surf[i] = 0
 		}
 	}
 	fft2D(surf, fftW, fftH, true, colScratch)
@@ -434,11 +596,11 @@ func estimateShiftPhaseCorr(
 	maxDX := w * 45 / 100
 	maxDY := h * 45 / 100
 
-	type peakCand struct {
-		dx, dy int
-		score  float64
+	const maxTopPeaks = 256
+	allPeaks := peakBuf[:0]
+	if cap(allPeaks) < maxTopPeaks {
+		allPeaks = make([]peakCand, 0, maxTopPeaks)
 	}
-	var allPeaks []peakCand
 	for py := -maxDY; py <= maxDY; py++ {
 		wy := py
 		if wy < 0 {
@@ -452,12 +614,18 @@ func estimateShiftPhaseCorr(
 			}
 			val := real(surf[rowOff+wx])
 			if val > 0 {
-				allPeaks = append(allPeaks, peakCand{dx: px, dy: py, score: val})
+				allPeaks = peakHeapPushTop(allPeaks, maxTopPeaks, peakCand{dx: px, dy: py, score: val})
 			}
 		}
 	}
 	sort.Slice(allPeaks, func(i, j int) bool {
-		return allPeaks[i].score > allPeaks[j].score
+		if allPeaks[i].score != allPeaks[j].score {
+			return allPeaks[i].score > allPeaks[j].score
+		}
+		if allPeaks[i].dy != allPeaks[j].dy {
+			return allPeaks[i].dy < allPeaks[j].dy
+		}
+		return allPeaks[i].dx < allPeaks[j].dx
 	})
 
 	var candidates [][2]int
@@ -633,9 +801,7 @@ func parsePGMStream(raw []byte) []grayFrame {
 		if !ok {
 			break
 		}
-		buf := make([]uint8, w*h)
-		copy(buf, raw[start:next])
-		frames = append(frames, grayFrame{W: w, H: h, Data: buf})
+		frames = append(frames, grayFrame{W: w, H: h, Data: raw[start:next:next]})
 		pos = next
 	}
 	return frames
@@ -649,9 +815,7 @@ func parsePPMStream(raw []byte) []rgbFrame {
 		if !ok {
 			break
 		}
-		buf := make([]uint8, w*h*3)
-		copy(buf, raw[start:next])
-		frames = append(frames, rgbFrame{W: w, H: h, Data: buf})
+		frames = append(frames, rgbFrame{W: w, H: h, Data: raw[start:next:next]})
 		pos = next
 	}
 	return frames
@@ -787,6 +951,11 @@ func DetectScrollScenes(probe MediaProbe, startSec, endSec float64, suppressLogo
 	fftW := nextPow2(detW)
 	fftH := nextPow2(detH)
 	colScratch := make([]complex128, max(fftW, fftH))
+	fftWeights := buildFFTWindowWeights(detW, detH, suppressLogos)
+	surfScratch := make([]complex128, fftW*fftH)
+	peakScratch := make([]peakCand, 0, 256)
+	prevFFT := make([]complex128, fftW*fftH)
+	currFFT := make([]complex128, fftW*fftH)
 
 	type stepMotion struct {
 		rigid   bool
@@ -799,17 +968,17 @@ func DetectScrollScenes(probe MediaProbe, startSec, endSec float64, suppressLogo
 
 	n := len(frames)
 	steps := make([]stepMotion, n)
-	prevFFT := prepareFFTWindowedGray(frames[0], fftW, fftH, suppressLogos, colScratch)
+	prepareFFTWindowedGrayInto(frames[0], fftW, fftH, fftWeights, prevFFT, colScratch)
 	var hintShiftX, hintShiftY int
 	hasHint := false
 
 	for i := 1; i < n; i++ {
-		currFFT := prepareFFTWindowedGray(frames[i], fftW, fftH, suppressLogos, colScratch)
-		sdx, sdy, mad, rigid := estimateShiftPhaseCorr(
+		prepareFFTWindowedGrayInto(frames[i], fftW, fftH, fftWeights, currFFT, colScratch)
+		sdx, sdy, mad, rigid := estimateShiftPhaseCorrWithScratch(
 			frames[i-1], frames[i], prevFFT, currFFT, fftW, fftH,
-			suppressLogos, hintShiftX, hintShiftY, hasHint, colScratch,
+			suppressLogos, hintShiftX, hintShiftY, hasHint, colScratch, surfScratch, peakScratch,
 		)
-		prevFFT = currFFT
+		prevFFT, currFFT = currFFT, prevFFT
 
 		moveDist := math.Hypot(sdx, sdy)
 		if !rigid {
@@ -1172,8 +1341,8 @@ func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRel
 			if x1-x0 < w*30/100 || y1-y0 < h*30/100 {
 				continue
 			}
-			var sum float64
-			var cnt int
+			var sum int64
+			var cnt int64
 			for y := y0; y < y1; y += 3 {
 				cy := y + dy
 				inCornerPY := suppressLogos && (y < ly || y >= h-ly)
@@ -1202,12 +1371,12 @@ func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRel
 					if db < 0 {
 						db = -db
 					}
-					sum += float64(dr + dg + db)
+					sum += int64(dr + dg + db)
 					cnt++
 				}
 			}
 			if cnt > 0 {
-				m := sum / float64(cnt)
+				m := float64(sum) / float64(cnt)
 				if m < bestMAD {
 					bestMAD = m
 					bestX = rx
@@ -1228,20 +1397,30 @@ func buildBlendWeightMask(w, h int, suppressLogos bool) []float32 {
 	if ramp < 4 {
 		ramp = 4
 	}
+	invRamp := 0.96 / ramp
+	wxTable := make([]float64, w)
+	for x := 0; x < w; x++ {
+		dx := float64(min(x+1, w-x))
+		if dx < ramp {
+			wxTable[x] = 0.04 + dx*invRamp
+		} else {
+			wxTable[x] = 1.0
+		}
+	}
+	wyTable := make([]float64, h)
 	for y := 0; y < h; y++ {
 		dy := float64(min(y+1, h-y))
-		wy := 1.0
 		if dy < ramp {
-			wy = 0.04 + 0.96*(dy/ramp)
+			wyTable[y] = 0.04 + dy*invRamp
+		} else {
+			wyTable[y] = 1.0
 		}
+	}
+	for y := 0; y < h; y++ {
+		wy := wyTable[y]
 		row := y * w
 		for x := 0; x < w; x++ {
-			dx := float64(min(x+1, w-x))
-			wx := 1.0
-			if dx < ramp {
-				wx = 0.04 + 0.96*(dx/ramp)
-			}
-			wt := wx * wy
+			wt := wxTable[x] * wy
 			if suppressLogos {
 				wt *= cornerLogoFactor(x, y, w, h, 0.001)
 			}
@@ -1358,6 +1537,13 @@ func exportStitchInternal(
 	fftW := nextPow2(p1W)
 	fftH := nextPow2(p1H)
 	colScratch := make([]complex128, max(fftW, fftH))
+	fftWeights := buildFFTWindowWeights(p1W, p1H, suppressLogos)
+	surfScratch := make([]complex128, fftW*fftH)
+	peakScratch := make([]peakCand, 0, 256)
+	prevFFT := make([]complex128, fftW*fftH)
+	lastRawFFT := make([]complex128, fftW*fftH)
+	currFFT := make([]complex128, fftW*fftH)
+
 	nP1 := len(p1Frames)
 	worldX := make([]float64, nP1)
 	worldY := make([]float64, nP1)
@@ -1375,24 +1561,25 @@ func exportStitchInternal(
 	compStart := 0
 	compEnd := 0
 	prevIdx := 0
-	prevFFT := prepareFFTWindowedGray(p1Frames[0], fftW, fftH, suppressLogos, colScratch)
-	lastRawFFT := prevFFT
+	prepareFFTWindowedGrayInto(p1Frames[0], fftW, fftH, fftWeights, prevFFT, colScratch)
+	copy(lastRawFFT, prevFFT)
 	failRun := 0
 	var hintDX, hintDY int
 	hasHint := false
 
 	for i := 1; i < nP1; i++ {
-		currFFT := prepareFFTWindowedGray(p1Frames[i], fftW, fftH, suppressLogos, colScratch)
-		sdx, sdy, _, rigid := estimateShiftPhaseCorr(
+		prepareFFTWindowedGrayInto(p1Frames[i], fftW, fftH, fftWeights, currFFT, colScratch)
+		sdx, sdy, _, rigid := estimateShiftPhaseCorrWithScratch(
 			p1Frames[prevIdx], p1Frames[i], prevFFT, currFFT, fftW, fftH,
-			suppressLogos, hintDX, hintDY, hasHint, colScratch,
+			suppressLogos, hintDX, hintDY, hasHint, colScratch, surfScratch, peakScratch,
 		)
 		if rigid {
 			worldX[i] = worldX[prevIdx] - sdx*scaleX
 			worldY[i] = worldY[prevIdx] - sdy*scaleY
 			stepOK[i] = true
 			prevIdx = i
-			prevFFT = currFFT
+			prevFFT, currFFT = currFFT, prevFFT
+			copy(lastRawFFT, prevFFT)
 			compEnd = i
 			failRun = 0
 			if math.Hypot(sdx, sdy) >= 1.0 {
@@ -1400,7 +1587,6 @@ func exportStitchInternal(
 				hintDY = int(math.Round(sdy))
 				hasHint = true
 			}
-			lastRawFFT = currFFT
 			continue
 		}
 
@@ -1409,15 +1595,15 @@ func exportStitchInternal(
 			// Hold previous anchor for 1 frame in case of brief flash/occlusion
 			worldX[i] = worldX[prevIdx]
 			worldY[i] = worldY[prevIdx]
-			lastRawFFT = currFFT
+			lastRawFFT, currFFT = currFFT, lastRawFFT
 			continue
 		}
 
 		// >= 2 consecutive rigid failures => scene cut. Close previous component and anchor a new one.
 		comps = append(comps, rigidComp{start: compStart, end: compEnd})
-		sdx2, sdy2, _, rigid2 := estimateShiftPhaseCorr(
+		sdx2, sdy2, _, rigid2 := estimateShiftPhaseCorrWithScratch(
 			p1Frames[i-1], p1Frames[i], lastRawFFT, currFFT, fftW, fftH,
-			suppressLogos, 0, 0, false, colScratch,
+			suppressLogos, 0, 0, false, colScratch, surfScratch, peakScratch,
 		)
 		hasHint = false
 		if rigid2 {
@@ -1442,8 +1628,8 @@ func exportStitchInternal(
 			stepOK[i] = true
 		}
 		prevIdx = i
-		prevFFT = currFFT
-		lastRawFFT = currFFT
+		prevFFT, currFFT = currFFT, prevFFT
+		copy(lastRawFFT, prevFFT)
 		failRun = 0
 	}
 	comps = append(comps, rigidComp{start: compStart, end: compEnd})
@@ -1531,16 +1717,27 @@ func exportStitchInternal(
 	fw, fh := keyFrames[0].W, keyFrames[0].H
 	posX := make([]int, mCount)
 	posY := make([]int, mCount)
-	prevHalf := rgbToDownsampledGray(keyFrames[0], 2)
-
+	halfFrames := make([]grayFrame, mCount)
+	parallelRows(mCount, 2, func(s, e int) {
+		for j := s; j < e; j++ {
+			halfFrames[j] = rgbToDownsampledGray(keyFrames[j], 2)
+		}
+	})
+	relDX := make([]int, mCount)
+	relDY := make([]int, mCount)
+	if mCount > 1 {
+		parallelRows(mCount-1, 2, func(s, e int) {
+			for k := s; k < e; k++ {
+				j := k + 1
+				predRelX := int(math.Round(worldX[keyIndices[j]] - worldX[keyIndices[j-1]]))
+				predRelY := int(math.Round(worldY[keyIndices[j]] - worldY[keyIndices[j-1]]))
+				relDX[j], relDY[j] = refinePairOffset(keyFrames[j-1], keyFrames[j], halfFrames[j-1], halfFrames[j], predRelX, predRelY, suppressLogos)
+			}
+		})
+	}
 	for j := 1; j < mCount; j++ {
-		currHalf := rgbToDownsampledGray(keyFrames[j], 2)
-		predRelX := int(math.Round(worldX[keyIndices[j]] - worldX[keyIndices[j-1]]))
-		predRelY := int(math.Round(worldY[keyIndices[j]] - worldY[keyIndices[j-1]]))
-		relX, relY := refinePairOffset(keyFrames[j-1], keyFrames[j], prevHalf, currHalf, predRelX, predRelY, suppressLogos)
-		posX[j] = posX[j-1] + relX
-		posY[j] = posY[j-1] + relY
-		prevHalf = currHalf
+		posX[j] = posX[j-1] + relDX[j]
+		posY[j] = posY[j-1] + relDY[j]
 	}
 
 	minX, minY := posX[0], posY[0]
@@ -1570,31 +1767,39 @@ func exportStitchInternal(
 	logMsg("[stitch] start=%.2f end=%.2f nP1=%d comps=%v keyIdx=%v gotPPM=%d posX=%v posY=%v canvas=%dx%d",
 		startSec, endSec, nP1, comps, keyIndices, len(keyFrames), posX, posY, canvasW, canvasH)
 
-	// Feather-blend frames onto float32 canvas
+	// Feather-blend frames onto float32 canvas in disjoint horizontal row stripes (race-free, deterministic order)
 	accR := make([]float32, canvasW*canvasH)
 	accG := make([]float32, canvasW*canvasH)
 	accB := make([]float32, canvasW*canvasH)
 	accW := make([]float32, canvasW*canvasH)
 	blendMask := buildBlendWeightMask(fw, fh, suppressLogos)
 
-	for j := 0; j < mCount; j++ {
-		ox := posX[j] - minX
-		oy := posY[j] - minY
-		fData := keyFrames[j].Data
-		for y := 0; y < fh; y++ {
-			cRow := (oy + y) * canvasW
-			fRow := y * fw
-			for x := 0; x < fw; x++ {
-				wVal := blendMask[fRow+x]
-				fOff := (fRow + x) * 3
-				cIdx := cRow + ox + x
-				accR[cIdx] += float32(fData[fOff]) * wVal
-				accG[cIdx] += float32(fData[fOff+1]) * wVal
-				accB[cIdx] += float32(fData[fOff+2]) * wVal
-				accW[cIdx] += wVal
+	parallelRows(canvasH, 256, func(yStart, yEnd int) {
+		for j := 0; j < mCount; j++ {
+			ox := posX[j] - minX
+			oy := posY[j] - minY
+			ry0 := max(yStart, oy)
+			ry1 := min(yEnd, oy+fh)
+			if ry0 >= ry1 {
+				continue
+			}
+			fData := keyFrames[j].Data
+			for cy := ry0; cy < ry1; cy++ {
+				fy := cy - oy
+				cRow := cy*canvasW + ox
+				fRow := fy * fw
+				for x := 0; x < fw; x++ {
+					wVal := blendMask[fRow+x]
+					fOff := (fRow + x) * 3
+					cIdx := cRow + x
+					accR[cIdx] += float32(fData[fOff]) * wVal
+					accG[cIdx] += float32(fData[fOff+1]) * wVal
+					accB[cIdx] += float32(fData[fOff+2]) * wVal
+					accW[cIdx] += wVal
+				}
 			}
 		}
-	}
+	})
 
 	cropL, cropT, cropR, cropB := 0, 0, canvasW, canvasH
 	if autoCrop {
@@ -1667,79 +1872,86 @@ func exportStitchInternal(
 	outW := cropR - cropL
 	outH := cropB - cropT
 	stitched := image.NewNRGBA(image.Rect(0, 0, outW, outH))
-	for y := 0; y < outH; y++ {
-		srcRow := (cropT + y) * canvasW
-		dstRow := y * stitched.Stride
-		for x := 0; x < outW; x++ {
-			idx := srcRow + cropL + x
-			wVal := accW[idx]
-			dOff := dstRow + x*4
-			if wVal > 0 {
-				r := int(math.Round(float64(accR[idx] / wVal)))
-				g := int(math.Round(float64(accG[idx] / wVal)))
-				b := int(math.Round(float64(accB[idx] / wVal)))
-				stitched.Pix[dOff] = uint8(min(255, max(0, r)))
-				stitched.Pix[dOff+1] = uint8(min(255, max(0, g)))
-				stitched.Pix[dOff+2] = uint8(min(255, max(0, b)))
-				stitched.Pix[dOff+3] = 255
-			} else {
-				stitched.Pix[dOff+3] = 255
+	parallelRows(outH, 256, func(yStart, yEnd int) {
+		for y := yStart; y < yEnd; y++ {
+			srcRow := (cropT + y) * canvasW
+			dstRow := y * stitched.Stride
+			for x := 0; x < outW; x++ {
+				idx := srcRow + cropL + x
+				wVal := accW[idx]
+				dOff := dstRow + x*4
+				if wVal > 0 {
+					invW := float32(1.0) / wVal
+					r := int(accR[idx]*invW + 0.5)
+					g := int(accG[idx]*invW + 0.5)
+					b := int(accB[idx]*invW + 0.5)
+					stitched.Pix[dOff] = uint8(min(255, max(0, r)))
+					stitched.Pix[dOff+1] = uint8(min(255, max(0, g)))
+					stitched.Pix[dOff+2] = uint8(min(255, max(0, b)))
+					stitched.Pix[dOff+3] = 255
+				} else {
+					stitched.Pix[dOff+3] = 255
+				}
 			}
 		}
-	}
+	})
 
-	tmpWorkDir, err := os.MkdirTemp(cfg.TempDir, "tvtstitch_")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(tmpWorkDir)
-
-	workPNG := filepath.Join(tmpWorkDir, "stitched.png")
-	{
-		f, err := os.Create(workPNG)
-		if err != nil {
-			return nil, err
-		}
-		enc := png.Encoder{CompressionLevel: png.BestSpeed}
-		err = enc.Encode(f, stitched)
-		_ = f.Close()
-		if err != nil {
-			return nil, err
-		}
-	}
-
+	ext, encArgs := formatStillExtAndArgs(fmtName)
 	upscaleEnabled := cfg.StitchUpscale
 	upscaleScale := NormalizeUpscaleScale(cfg.UpscaleScale)
 	upscaleMethod := NormalizeUpscaleMethod(cfg.UpscaleMethod)
 	targetW, targetH := calcUpscaleDimsWithMax(outW, outH, upscaleEnabled, upscaleScale, 12000)
 	wantAI := preset == "anime_ai" || preset == "live_ai" || (upscaleEnabled && IsRealESRGANUpscaleMethod(upscaleMethod))
 	useAI := wantAI && max(outW, outH) <= 5000
+	vf := buildStitchPostFilter(preset, upscaleMethod, outW, outH, targetW, targetH)
+
+	rawPNG, err := encodePNGFast(stitched)
+	if err != nil {
+		return nil, err
+	}
+	var decImg image.Image = stitched
+	workPNG := ""
+	needPost := useAI || vf != ""
+	var tmpWorkDir string
+	if needPost || ext != "png" {
+		tmpWorkDir, err = os.MkdirTemp(cfg.TempDir, "tvtstitch_")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(tmpWorkDir)
+		workPNG = filepath.Join(tmpWorkDir, "stitched.png")
+		if err := os.WriteFile(workPNG, rawPNG, 0644); err != nil {
+			return nil, err
+		}
+	}
+	ranExternal := false
 	if useAI {
 		aiPNG := filepath.Join(tmpWorkDir, "stitched_ai.png")
 		if runVulkanESRGANWithMethod(baseDir, workPNG, aiPNG, preset, upscaleMethod, upscaleEnabled, targetW, targetH) {
 			workPNG = aiPNG
+			ranExternal = true
 		} else {
 			useAI = false
 		}
 	}
-	if !useAI {
-		if vf := buildStitchPostFilter(preset, upscaleMethod, outW, outH, targetW, targetH); vf != "" {
-			postPNG := filepath.Join(tmpWorkDir, "stitched_post.png")
-			if err := runFFmpeg("-i", workPNG, "-vf", vf, "-c:v", "png", "-compression_level", "1", postPNG); err == nil {
-				workPNG = postPNG
-			}
+	if !useAI && vf != "" {
+		postPNG := filepath.Join(tmpWorkDir, "stitched_post.png")
+		if err := runFFmpeg("-i", workPNG, "-vf", vf, "-c:v", "png", "-compression_level", "1", postPNG); err == nil {
+			workPNG = postPNG
+			ranExternal = true
 		}
 	}
-
-	rawPNG, err := os.ReadFile(workPNG)
-	if err != nil {
-		return nil, err
+	if ranExternal {
+		rawPNG, err = os.ReadFile(workPNG)
+		if err != nil {
+			return nil, err
+		}
+		decImg, _, err = image.Decode(bytes.NewReader(rawPNG))
+		if err != nil {
+			return nil, err
+		}
+		outW, outH = decImg.Bounds().Dx(), decImg.Bounds().Dy()
 	}
-	decImg, _, err := image.Decode(bytes.NewReader(rawPNG))
-	if err != nil {
-		return nil, err
-	}
-	outW, outH = decImg.Bounds().Dx(), decImg.Bounds().Dy()
 
 	useEmbed := cfg.EmbedSearchMetadata
 	if embedMetadataPtr != nil {
@@ -1772,7 +1984,6 @@ func exportStitchInternal(
 	if outDir == "" {
 		outDir = cfg.StillOutputDir
 	}
-	ext, encArgs := formatStillExtAndArgs(fmtName)
 	outPath, err := BuildOutputPath(outDir, ext, channel, event, fnTag, nil, folderStructure, &cfg, sceneTok)
 	if err != nil {
 		return nil, err

@@ -14,7 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -386,14 +386,212 @@ func broadcastStationLogoROIs(w, h int) []cornerROI {
 	}
 }
 
+func parallelRows(h, minParallelH int, fn func(yStart, yEnd int)) {
+	workers := 1
+	if h >= minParallelH {
+		workers = min(8, runtime.GOMAXPROCS(0))
+	}
+	if workers <= 1 {
+		fn(0, h)
+		return
+	}
+	chunk := (h + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		ys := w * chunk
+		if ys >= h {
+			break
+		}
+		ye := min(h, ys+chunk)
+		wg.Add(1)
+		go func(sY, eY int) {
+			defer wg.Done()
+			fn(sY, eY)
+		}(ys, ye)
+	}
+	wg.Wait()
+}
+
+func sortFloat64Small(a []float64) {
+	for i := 1; i < len(a); i++ {
+		v := a[i]
+		j := i - 1
+		for j >= 0 && a[j] > v {
+			a[j+1] = a[j]
+			j--
+		}
+		a[j+1] = v
+	}
+}
+
+func clampU8Int32(v int32) uint8 {
+	if uint32(v) > 255 {
+		if v < 0 {
+			return 0
+		}
+		return 255
+	}
+	return uint8(v)
+}
+
 func toNRGBA(img image.Image) *image.NRGBA {
-	if n, ok := img.(*image.NRGBA); ok {
-		out := image.NewNRGBA(image.Rect(0, 0, n.Bounds().Dx(), n.Bounds().Dy()))
-		draw.Draw(out, out.Bounds(), n, n.Bounds().Min, draw.Src)
-		return out
+	if img == nil {
+		return nil
 	}
 	b := img.Bounds()
-	out := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	w, h := b.Dx(), b.Dy()
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if w <= 0 || h <= 0 {
+		return out
+	}
+	switch src := img.(type) {
+	case *image.NRGBA:
+		if b.Min.X == src.Rect.Min.X && b.Min.Y == src.Rect.Min.Y && src.Stride == out.Stride && len(src.Pix) >= len(out.Pix) && b.Min.X == 0 && b.Min.Y == 0 {
+			copy(out.Pix, src.Pix[:len(out.Pix)])
+			return out
+		}
+		rowBytes := w * 4
+		for y := 0; y < h; y++ {
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			dOff := y * out.Stride
+			copy(out.Pix[dOff:dOff+rowBytes], src.Pix[sOff:sOff+rowBytes])
+		}
+		return out
+	case *image.RGBA:
+		parallelRows(h, 256, func(yStart, yEnd int) {
+			rowBytes := w * 4
+			for y := yStart; y < yEnd; y++ {
+				sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+				dOff := y * out.Stride
+				sRow := src.Pix[sOff : sOff+rowBytes]
+				dRow := out.Pix[dOff : dOff+rowBytes]
+				_ = sRow[rowBytes-1]
+				_ = dRow[rowBytes-1]
+				for i := 0; i < rowBytes; i += 4 {
+					a := sRow[i+3]
+					if a == 255 {
+						dRow[i] = sRow[i]
+						dRow[i+1] = sRow[i+1]
+						dRow[i+2] = sRow[i+2]
+						dRow[i+3] = 255
+					} else if a == 0 {
+						dRow[i] = 0
+						dRow[i+1] = 0
+						dRow[i+2] = 0
+						dRow[i+3] = 0
+					} else {
+						au := uint32(a)
+						half := au / 2
+						dRow[i] = uint8(min(uint32(255), (uint32(sRow[i])*255+half)/au))
+						dRow[i+1] = uint8(min(uint32(255), (uint32(sRow[i+1])*255+half)/au))
+						dRow[i+2] = uint8(min(uint32(255), (uint32(sRow[i+2])*255+half)/au))
+						dRow[i+3] = a
+					}
+				}
+			}
+		})
+		return out
+	case *image.YCbCr:
+		ratio := src.SubsampleRatio
+		switch ratio {
+		case image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422,
+			image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440,
+			image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+			parallelRows(h, 256, func(yStart, yEnd int) {
+				rowBytes := w * 4
+				for y := yStart; y < yEnd; y++ {
+					ay := b.Min.Y + y
+					yi := src.YOffset(b.Min.X, ay)
+					dOff := y * out.Stride
+					yRow := src.Y[yi : yi+w]
+					dRow := out.Pix[dOff : dOff+rowBytes]
+					_ = yRow[w-1]
+					_ = dRow[rowBytes-1]
+					switch ratio {
+					case image.YCbCrSubsampleRatio444:
+						ci := src.COffset(b.Min.X, ay)
+						cbRow := src.Cb[ci : ci+w]
+						crRow := src.Cr[ci : ci+w]
+						_ = cbRow[w-1]
+						_ = crRow[w-1]
+						for x := 0; x < w; x++ {
+							yy1 := int32(yRow[x]) * 0x10101
+							cb1 := int32(cbRow[x]) - 128
+							cr1 := int32(crRow[x]) - 128
+							dp := x * 4
+							dRow[dp] = clampU8Int32((yy1 + 91881*cr1) >> 16)
+							dRow[dp+1] = clampU8Int32((yy1 - 22554*cb1 - 46802*cr1) >> 16)
+							dRow[dp+2] = clampU8Int32((yy1 + 116130*cb1) >> 16)
+							dRow[dp+3] = 255
+						}
+					case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422:
+						cBase := src.COffset(b.Min.X, ay)
+						minXHalf := b.Min.X / 2
+						// Fast pair path when aligned to even chroma boundary
+						if b.Min.X%2 == 0 {
+							cCols := (w + 1) / 2
+							cbRow := src.Cb[cBase : cBase+cCols]
+							crRow := src.Cr[cBase : cBase+cCols]
+							x := 0
+							for ; x+1 < w; x += 2 {
+								cx := x >> 1
+								cb1 := int32(cbRow[cx]) - 128
+								cr1 := int32(crRow[cx]) - 128
+								rAdd := 91881 * cr1
+								gAdd := -22554*cb1 - 46802*cr1
+								bAdd := 116130 * cb1
+								yy0 := int32(yRow[x]) * 0x10101
+								dp := x * 4
+								dRow[dp] = clampU8Int32((yy0 + rAdd) >> 16)
+								dRow[dp+1] = clampU8Int32((yy0 + gAdd) >> 16)
+								dRow[dp+2] = clampU8Int32((yy0 + bAdd) >> 16)
+								dRow[dp+3] = 255
+								yy1 := int32(yRow[x+1]) * 0x10101
+								dRow[dp+4] = clampU8Int32((yy1 + rAdd) >> 16)
+								dRow[dp+5] = clampU8Int32((yy1 + gAdd) >> 16)
+								dRow[dp+6] = clampU8Int32((yy1 + bAdd) >> 16)
+								dRow[dp+7] = 255
+							}
+							if x < w {
+								cx := x >> 1
+								yy1 := int32(yRow[x]) * 0x10101
+								cb1 := int32(cbRow[cx]) - 128
+								cr1 := int32(crRow[cx]) - 128
+								dp := x * 4
+								dRow[dp] = clampU8Int32((yy1 + 91881*cr1) >> 16)
+								dRow[dp+1] = clampU8Int32((yy1 - 22554*cb1 - 46802*cr1) >> 16)
+								dRow[dp+2] = clampU8Int32((yy1 + 116130*cb1) >> 16)
+								dRow[dp+3] = 255
+							}
+						} else {
+							for x := 0; x < w; x++ {
+								ci := cBase + (b.Min.X+x)/2 - minXHalf
+								yy1 := int32(yRow[x]) * 0x10101
+								cb1 := int32(src.Cb[ci]) - 128
+								cr1 := int32(src.Cr[ci]) - 128
+								dp := x * 4
+								dRow[dp] = clampU8Int32((yy1 + 91881*cr1) >> 16)
+								dRow[dp+1] = clampU8Int32((yy1 - 22554*cb1 - 46802*cr1) >> 16)
+								dRow[dp+2] = clampU8Int32((yy1 + 116130*cb1) >> 16)
+								dRow[dp+3] = 255
+							}
+						}
+					default:
+						for x := 0; x < w; x++ {
+							ci := src.COffset(b.Min.X+x, ay)
+							r, g, bl := color.YCbCrToRGB(yRow[x], src.Cb[ci], src.Cr[ci])
+							dp := x * 4
+							dRow[dp] = r
+							dRow[dp+1] = g
+							dRow[dp+2] = bl
+							dRow[dp+3] = 255
+						}
+					}
+				}
+			})
+			return out
+		}
+	}
 	draw.Draw(out, out.Bounds(), img, b.Min, draw.Src)
 	return out
 }
@@ -427,16 +625,17 @@ func isLikelyOpaqueTelop(frames []*image.NRGBA, rect image.Rectangle) bool {
 			var minY, maxY float64 = 255, 0
 			var sumSat float64
 			for _, f := range frames {
-				c := f.NRGBAAt(x, y)
-				yv := pixelLuma(c)
+				off := f.PixOffset(x, y)
+				r, g, bl := f.Pix[off], f.Pix[off+1], f.Pix[off+2]
+				yv := 0.2126*float64(r) + 0.7152*float64(g) + 0.0722*float64(bl)
 				if yv < minY {
 					minY = yv
 				}
 				if yv > maxY {
 					maxY = yv
 				}
-				cmax := math.Max(float64(c.R), math.Max(float64(c.G), float64(c.B)))
-				cmin := math.Min(float64(c.R), math.Min(float64(c.G), float64(c.B)))
+				cmax := math.Max(float64(r), math.Max(float64(g), float64(bl)))
+				cmin := math.Min(float64(r), math.Min(float64(g), float64(bl)))
 				if cmax > 20 {
 					sumSat += (cmax - cmin) / cmax
 				}
@@ -479,7 +678,7 @@ func isLogoPresentInImage(img *image.NRGBA, rect image.Rectangle, gradX, gradY [
 			for lx := 1; lx < mw-1; lx++ {
 				mgx := float64(gradX[rowOff+lx])
 				mgy := float64(gradY[rowOff+lx])
-				sm := math.Hypot(mgx, mgy)
+				sm := math.Sqrt(mgx*mgx + mgy*mgy)
 				if sm < thresh {
 					continue
 				}
@@ -487,7 +686,7 @@ func isLogoPresentInImage(img *image.NRGBA, rect image.Rectangle, gradX, gradY [
 				x := rect.Min.X + lx
 				gx := imgLumaAt(img, x+1, y) - imgLumaAt(img, x-1, y)
 				gy := imgLumaAt(img, x, y+1) - imgLumaAt(img, x, y-1)
-				fm := math.Hypot(gx, gy)
+				fm := math.Sqrt(gx*gx + gy*gy)
 				if capMag := sm * 2.5; fm > capMag && fm > 0 {
 					scale := capMag / fm
 					gx *= scale
@@ -580,31 +779,36 @@ func detectStaticLogoMasksFromStrips(frames []*image.NRGBA, fullW, fullH int) []
 	maxBW := int(math.Round(float64(fullW) * 0.145))
 	maxBH := int(math.Round(float64(fullH) * 0.095))
 
-	var masks []LogoMask
-	for _, roi := range rois {
+	roiMasks := make([][]LogoMask, len(rois))
+	processROI := func(ri int) {
+		roi := rois[ri]
 		x0 := max(2, roi.x0)
 		y0 := max(2, roi.y0)
 		x1 := min(fullW-2, roi.x1)
 		y1 := min(stripH-2, roi.y1)
 		rw, rh := x1-x0, y1-y0
 		if rw < 20 || rh < 14 {
-			continue
+			return
 		}
 
 		distinct := selectDistinctROIFrames(frames, x0, y0, x1, y1)
 		if len(distinct) < minDistinct {
-			continue
+			return
 		}
 		n := len(distinct)
 
 		roiLumas := make([][]float64, n)
 		for fi, f := range distinct {
 			lum := make([]float64, rw*rh)
+			stride := f.Stride
+			pix := f.Pix
 			for ly := 0; ly < rh; ly++ {
 				y := y0 + ly
 				row := ly * rw
+				pRow := (y-f.Rect.Min.Y)*stride + (x0-f.Rect.Min.X)*4
 				for lx := 0; lx < rw; lx++ {
-					lum[row+lx] = imgLumaAt(f, x0+lx, y)
+					off := pRow + lx*4
+					lum[row+lx] = 0.2126*float64(pix[off]) + 0.7152*float64(pix[off+1]) + 0.0722*float64(pix[off+2])
 				}
 			}
 			roiLumas[fi] = lum
@@ -632,11 +836,11 @@ func detectStaticLogoMasksFromStrips(frames []*image.NRGBA, fullW, fullH int) []
 					sgx[fi] = gx
 					sgy[fi] = gy
 				}
-				sort.Float64s(sgx)
-				sort.Float64s(sgy)
+				sortFloat64Small(sgx)
+				sortFloat64Small(sgy)
 				mgx := sgx[n/2]
 				mgy := sgy[n/2]
-				sm := math.Hypot(mgx, mgy)
+				sm := math.Sqrt(mgx*mgx + mgy*mgy)
 				if sm < 5.0 {
 					continue
 				}
@@ -703,25 +907,25 @@ func detectStaticLogoMasksFromStrips(frames []*image.NRGBA, fullW, fullH int) []
 		}
 
 		if len(core) < 24 || maxX <= minX || maxY <= minY {
-			continue
+			return
 		}
 		if float64(borderTouch) > float64(len(core))*0.15 {
-			continue
+			return
 		}
 		bw := maxX - minX + 1
 		bh := maxY - minY + 1
 		if bw < 10 || bh < 8 || bw > maxBW || bh > maxBH {
-			continue
+			return
 		}
 		density := float64(len(core)) / float64(bw*bh)
 		if density < 0.06 || density > 0.85 {
-			continue
+			return
 		}
 
 		candRect := image.Rect(max(2, minX-3), max(2, minY-3), min(fullW-2, maxX+4), min(stripH-2, maxY+4))
 		mw, mh := candRect.Dx(), candRect.Dy()
 		if mw < 10 || mh < 8 {
-			continue
+			return
 		}
 		alpha := make([]float32, mw*mh)
 		gradX := make([]int8, mw*mh)
@@ -754,10 +958,10 @@ func detectStaticLogoMasksFromStrips(frames []*image.NRGBA, fullW, fullH int) []
 			}
 		}
 		if len(onFrames) < max(3, int(math.Ceil(float64(n)*0.50))) {
-			continue
+			return
 		}
 		if isLikelyOpaqueTelop(onFrames, candRect) {
-			continue
+			return
 		}
 
 		// Verify genuine background diversity outside the candidate box across active frames
@@ -783,16 +987,36 @@ func detectStaticLogoMasksFromStrips(frames []*image.NRGBA, fullW, fullH int) []
 			}
 		}
 		if maxPairDiff < 18.0 {
-			continue
+			return
 		}
 
-		masks = append(masks, LogoMask{
+		roiMasks[ri] = []LogoMask{{
 			Bounds: candRect,
 			Alpha:  alpha,
 			GradX:  gradX,
 			GradY:  gradY,
 			Source: "temporal",
-		})
+		}}
+	}
+
+	if len(rois) > 1 && runtime.GOMAXPROCS(0) > 1 {
+		var wg sync.WaitGroup
+		for ri := range rois {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				processROI(idx)
+			}(ri)
+		}
+		wg.Wait()
+	} else {
+		for ri := range rois {
+			processROI(ri)
+		}
+	}
+	var masks []LogoMask
+	for _, rm := range roiMasks {
+		masks = append(masks, rm...)
 	}
 	return masks
 }
@@ -810,7 +1034,8 @@ func buildStrokeMaskInRegion(img *image.NRGBA, rect image.Rectangle) LogoMask {
 	readClamped := func(x, y int) color.NRGBA {
 		cx := max(b.Min.X, min(b.Max.X-1, x))
 		cy := max(b.Min.Y, min(b.Max.Y-1, y))
-		return img.NRGBAAt(cx, cy)
+		off := img.PixOffset(cx, cy)
+		return color.NRGBA{R: img.Pix[off], G: img.Pix[off+1], B: img.Pix[off+2], A: img.Pix[off+3]}
 	}
 
 	topRow := make([]color.NRGBA, mw)
@@ -839,10 +1064,10 @@ func buildStrokeMaskInRegion(img *image.NRGBA, rect image.Rectangle) LogoMask {
 			estG := 0.5 * ((1-ty)*float64(tc.G) + ty*float64(bc.G) + (1-tx)*float64(lc.G) + tx*float64(rc.G))
 			estB := 0.5 * ((1-ty)*float64(tc.B) + ty*float64(bc.B) + (1-tx)*float64(lc.B) + tx*float64(rc.B))
 
-			c := img.NRGBAAt(r.Min.X+lx, y)
-			dr := float64(c.R) - estR
-			dg := float64(c.G) - estG
-			db := float64(c.B) - estB
+			off := img.PixOffset(r.Min.X+lx, y)
+			dr := float64(img.Pix[off]) - estR
+			dg := float64(img.Pix[off+1]) - estG
+			db := float64(img.Pix[off+2]) - estB
 			dist := math.Sqrt((dr*dr + dg*dg + db*db) / 3.0)
 			if dist >= 14.0 {
 				hits++
@@ -872,21 +1097,26 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 		return
 	}
 	pw, ph := mw+2, mh+2
-	bufR := make([]float64, pw*ph)
-	bufG := make([]float64, pw*ph)
-	bufB := make([]float64, pw*ph)
-	fixed := make([]bool, pw*ph)
+	total := pw * ph
+	bufR := make([]float32, total)
+	bufG := make([]float32, total)
+	bufB := make([]float32, total)
+	fixed := make([]bool, total)
 
 	b := img.Bounds()
+	pix := img.Pix
+	stride := img.Stride
 	for py := 0; py < ph; py++ {
 		y := min(b.Max.Y-1, max(b.Min.Y, r.Min.Y-1+py))
+		yOff := (y - b.Min.Y) * stride
+		row := py * pw
 		for px := 0; px < pw; px++ {
 			x := min(b.Max.X-1, max(b.Min.X, r.Min.X-1+px))
-			c := img.NRGBAAt(x, y)
-			idx := py*pw + px
-			bufR[idx] = float64(c.R)
-			bufG[idx] = float64(c.G)
-			bufB[idx] = float64(c.B)
+			pOff := yOff + (x-b.Min.X)*4
+			idx := row + px
+			bufR[idx] = float32(pix[pOff])
+			bufG[idx] = float32(pix[pOff+1])
+			bufB[idx] = float32(pix[pOff+2])
 			if px == 0 || py == 0 || px == pw-1 || py == ph-1 {
 				fixed[idx] = true
 			} else if mask.Alpha[(py-1)*mw+(px-1)] < 0.2 {
@@ -895,36 +1125,34 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 		}
 	}
 
-	bufLuma := func(idx int) float64 {
+	bufLuma := func(idx int) float32 {
 		return 0.2126*bufR[idx] + 0.7152*bufG[idx] + 0.0722*bufB[idx]
 	}
 	var eh, ev float64
+	freeIdx := make([]int, 0, mw*mh/2)
 	for py := 1; py < ph-1; py++ {
 		row := py * pw
 		for px := 1; px < pw-1; px++ {
 			idx := row + px
-			if fixed[idx] && fixed[idx-1] && fixed[idx+1] && fixed[idx-pw] && fixed[idx+pw] {
-				eh += math.Abs(bufLuma(idx+1) - bufLuma(idx-1))
-				ev += math.Abs(bufLuma(idx+pw) - bufLuma(idx-pw))
+			if !fixed[idx] {
+				freeIdx = append(freeIdx, idx)
+				continue
+			}
+			if fixed[idx-1] && fixed[idx+1] && fixed[idx-pw] && fixed[idx+pw] {
+				eh += math.Abs(float64(bufLuma(idx+1) - bufLuma(idx-1)))
+				ev += math.Abs(float64(bufLuma(idx+pw) - bufLuma(idx-pw)))
 			}
 		}
 	}
 	ratio := (ev + 10.0) / (eh + ev + 20.0)
-	wx := math.Max(0.04, math.Min(0.46, 0.5*ratio))
-	wy := 0.5 - wx
+	wx := float32(math.Max(0.04, math.Min(0.46, 0.5*ratio)))
+	wy := float32(0.5) - wx
 
 	for iter := 0; iter < 48; iter++ {
-		for py := 1; py < ph-1; py++ {
-			row := py * pw
-			for px := 1; px < pw-1; px++ {
-				idx := row + px
-				if fixed[idx] {
-					continue
-				}
-				bufR[idx] = wx*(bufR[idx-1]+bufR[idx+1]) + wy*(bufR[idx-pw]+bufR[idx+pw])
-				bufG[idx] = wx*(bufG[idx-1]+bufG[idx+1]) + wy*(bufG[idx-pw]+bufG[idx+pw])
-				bufB[idx] = wx*(bufB[idx-1]+bufB[idx+1]) + wy*(bufB[idx-pw]+bufB[idx+pw])
-			}
+		for _, idx := range freeIdx {
+			bufR[idx] = wx*(bufR[idx-1]+bufR[idx+1]) + wy*(bufR[idx-pw]+bufR[idx+pw])
+			bufG[idx] = wx*(bufG[idx-1]+bufG[idx+1]) + wy*(bufG[idx-pw]+bufG[idx+pw])
+			bufB[idx] = wx*(bufB[idx-1]+bufB[idx+1]) + wy*(bufB[idx-pw]+bufB[idx+pw])
 		}
 	}
 
@@ -933,8 +1161,11 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 		if y < b.Min.Y || y >= b.Max.Y {
 			continue
 		}
+		yOff := (y - b.Min.Y) * stride
+		aRow := ly * mw
+		bRow := (ly + 1) * pw
 		for lx := 0; lx < mw; lx++ {
-			a := float64(mask.Alpha[ly*mw+lx])
+			a := bufFloat32ToClamped(mask.Alpha[aRow+lx])
 			if a < 0.05 {
 				continue
 			}
@@ -942,14 +1173,24 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 			if x < b.Min.X || x >= b.Max.X {
 				continue
 			}
-			idx := (ly+1)*pw + (lx + 1)
-			orig := img.NRGBAAt(x, y)
-			nr := uint8(math.Round(float64(orig.R)*(1-a) + bufR[idx]*a))
-			ng := uint8(math.Round(float64(orig.G)*(1-a) + bufG[idx]*a))
-			nb := uint8(math.Round(float64(orig.B)*(1-a) + bufB[idx]*a))
-			img.SetNRGBA(x, y, color.NRGBA{R: nr, G: ng, B: nb, A: orig.A})
+			idx := bRow + lx + 1
+			pOff := yOff + (x-b.Min.X)*4
+			invA := float32(1.0) - a
+			pix[pOff] = uint8(float32(pix[pOff])*invA + bufR[idx]*a + 0.5)
+			pix[pOff+1] = uint8(float32(pix[pOff+1])*invA + bufG[idx]*a + 0.5)
+			pix[pOff+2] = uint8(float32(pix[pOff+2])*invA + bufB[idx]*a + 0.5)
 		}
 	}
+}
+
+func bufFloat32ToClamped(a float32) float32 {
+	if a < 0 {
+		return 0
+	}
+	if a > 1 {
+		return 1
+	}
+	return a
 }
 
 // RemoveLogoRegions removes ONLY verified station watermark strokes when active in the frame.

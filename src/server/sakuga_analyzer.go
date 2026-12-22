@@ -86,18 +86,51 @@ func ComputeDHash64(im image.Image) uint64 {
 		return 0
 	}
 	var gray [8][9]uint32
-	for y := 0; y < 8; y++ {
-		sy := b.Min.Y + (y*h)/8 + h/16
-		if sy >= b.Max.Y {
-			sy = b.Max.Y - 1
-		}
-		for x := 0; x < 9; x++ {
-			sx := b.Min.X + (x*w)/9 + w/18
-			if sx >= b.Max.X {
-				sx = b.Max.X - 1
+	switch src := im.(type) {
+	case *image.NRGBA:
+		for y := 0; y < 8; y++ {
+			sy := b.Min.Y + (y*h)/8 + h/16
+			if sy >= b.Max.Y {
+				sy = b.Max.Y - 1
 			}
-			r, g, bl, _ := im.At(sx, sy).RGBA()
-			gray[y][x] = (r*299 + g*587 + bl*114) / 1000
+			for x := 0; x < 9; x++ {
+				sx := b.Min.X + (x*w)/9 + w/18
+				if sx >= b.Max.X {
+					sx = b.Max.X - 1
+				}
+				off := src.PixOffset(sx, sy)
+				gray[y][x] = (uint32(src.Pix[off])*299 + uint32(src.Pix[off+1])*587 + uint32(src.Pix[off+2])*114) / 1000
+			}
+		}
+	case *image.RGBA:
+		for y := 0; y < 8; y++ {
+			sy := b.Min.Y + (y*h)/8 + h/16
+			if sy >= b.Max.Y {
+				sy = b.Max.Y - 1
+			}
+			for x := 0; x < 9; x++ {
+				sx := b.Min.X + (x*w)/9 + w/18
+				if sx >= b.Max.X {
+					sx = b.Max.X - 1
+				}
+				off := src.PixOffset(sx, sy)
+				gray[y][x] = (uint32(src.Pix[off])*299 + uint32(src.Pix[off+1])*587 + uint32(src.Pix[off+2])*114) / 1000
+			}
+		}
+	default:
+		for y := 0; y < 8; y++ {
+			sy := b.Min.Y + (y*h)/8 + h/16
+			if sy >= b.Max.Y {
+				sy = b.Max.Y - 1
+			}
+			for x := 0; x < 9; x++ {
+				sx := b.Min.X + (x*w)/9 + w/18
+				if sx >= b.Max.X {
+					sx = b.Max.X - 1
+				}
+				r, g, bl, _ := im.At(sx, sy).RGBA()
+				gray[y][x] = (r*299 + g*587 + bl*114) / 1000
+			}
 		}
 	}
 	var hash uint64

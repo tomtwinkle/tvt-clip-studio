@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
-	"image/png"
 	"math"
 	"os"
 	"os/exec"
@@ -2020,12 +2019,11 @@ func (fc *FrameCache) GetFramePNG(p MediaProbe, t float64, deint string) ([]byte
 	if err != nil {
 		return nil, actT, err
 	}
-	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := enc.Encode(&buf, img); err != nil {
+	data, err := encodePNGFast(toNRGBA(img))
+	if err != nil {
 		return nil, actT, err
 	}
-	return buf.Bytes(), actT, nil
+	return data, actT, nil
 }
 
 type FilmstripThumb struct {

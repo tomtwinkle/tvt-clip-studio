@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -144,6 +145,65 @@ func imagesVisiblyDiffer(a, b image.Image) bool {
 	w, h := ab.Dx(), ab.Dy()
 	diffCnt := 0
 	step := max(1, min(w, h)/120)
+	var aPix, bPix []byte
+	var aStride, bStride int
+	switch ia := a.(type) {
+	case *image.NRGBA:
+		aPix, aStride = ia.Pix, ia.Stride
+	case *image.RGBA:
+		aPix, aStride = ia.Pix, ia.Stride
+	}
+	switch ib := b.(type) {
+	case *image.NRGBA:
+		bPix, bStride = ib.Pix, ib.Stride
+	case *image.RGBA:
+		bPix, bStride = ib.Pix, ib.Stride
+	}
+	if aPix != nil && bPix != nil {
+		aMinX, aMinY := ab.Min.X, ab.Min.Y
+		bMinX, bMinY := bb.Min.X, bb.Min.Y
+		if na, ok := a.(*image.NRGBA); ok {
+			aMinX -= na.Rect.Min.X
+			aMinY -= na.Rect.Min.Y
+		} else if ra, ok := a.(*image.RGBA); ok {
+			aMinX -= ra.Rect.Min.X
+			aMinY -= ra.Rect.Min.Y
+		}
+		if nb, ok := b.(*image.NRGBA); ok {
+			bMinX -= nb.Rect.Min.X
+			bMinY -= nb.Rect.Min.Y
+		} else if rb, ok := b.(*image.RGBA); ok {
+			bMinX -= rb.Rect.Min.X
+			bMinY -= rb.Rect.Min.Y
+		}
+		for y := 0; y < h; y += step {
+			aRow := (aMinY+y)*aStride + aMinX*4
+			bRow := (bMinY+y)*bStride + bMinX*4
+			for x := 0; x < w; x += step {
+				ao := aRow + x*4
+				bo := bRow + x*4
+				dr := int(aPix[ao]) - int(bPix[bo])
+				dg := int(aPix[ao+1]) - int(bPix[bo+1])
+				db := int(aPix[ao+2]) - int(bPix[bo+2])
+				if dr < 0 {
+					dr = -dr
+				}
+				if dg < 0 {
+					dg = -dg
+				}
+				if db < 0 {
+					db = -db
+				}
+				if dr+dg+db > 24 {
+					diffCnt++
+					if diffCnt >= 15 {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
 	for y := 0; y < h; y += step {
 		for x := 0; x < w; x += step {
 			r1, g1, b1, _ := a.At(ab.Min.X+x, ab.Min.Y+y).RGBA()
@@ -241,6 +301,21 @@ func vulkanExecutable(baseDir string) (string, string) {
 	return "", ""
 }
 
+const maxPooledPNGRawCap = 32 * 1024 * 1024
+
+var (
+	fastPNGZlibPool = sync.Pool{
+		New: func() any {
+			zw, err := zlib.NewWriterLevel(nil, zlib.HuffmanOnly)
+			if err != nil {
+				return nil
+			}
+			return zw
+		},
+	}
+	fastPNGRawPool sync.Pool
+)
+
 func writePNGChunk(buf *bytes.Buffer, typ string, data []byte) {
 	var hdr [8]byte
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(len(data)))
@@ -249,13 +324,12 @@ func writePNGChunk(buf *bytes.Buffer, typ string, data []byte) {
 	if len(data) > 0 {
 		buf.Write(data)
 	}
-	h := crc32.NewIEEE()
-	h.Write(hdr[4:8])
+	crc := crc32.ChecksumIEEE(hdr[4:8])
 	if len(data) > 0 {
-		h.Write(data)
+		crc = crc32.Update(crc, crc32.IEEETable, data)
 	}
 	var cbuf [4]byte
-	binary.BigEndian.PutUint32(cbuf[:], h.Sum32())
+	binary.BigEndian.PutUint32(cbuf[:], crc)
 	buf.Write(cbuf[:])
 }
 
@@ -263,34 +337,73 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 	if w <= 0 || h <= 0 || stride < w*4 || len(pix) < (h-1)*stride+w*4 {
 		return nil, false, nil
 	}
-	for y := 0; y < h; y++ {
-		row := pix[y*stride : y*stride+w*4]
-		for x := 3; x < len(row); x += 4 {
-			if row[x] != 255 {
-				return nil, false, nil
+	rowBytes := 1 + w*3
+	need := rowBytes * h
+
+	var rawPtr *[]byte
+	var raw []byte
+	if p := fastPNGRawPool.Get(); p != nil {
+		rawPtr = p.(*[]byte)
+		if cap(*rawPtr) >= need {
+			raw = (*rawPtr)[:need]
+		}
+	}
+	if raw == nil {
+		buf := make([]byte, need)
+		raw = buf
+		if cap(buf) <= maxPooledPNGRawCap {
+			rawPtr = &buf
+		}
+	}
+	defer func() {
+		if rawPtr != nil && cap(*rawPtr) <= maxPooledPNGRawCap {
+			fastPNGRawPool.Put(rawPtr)
+		}
+	}()
+
+	var nonOpaque atomic.Bool
+	srcRowLen := w * 4
+	parallelRows(h, 256, func(yStart, yEnd int) {
+		for y := yStart; y < yEnd; y++ {
+			if nonOpaque.Load() {
+				return
+			}
+			src := pix[y*stride : y*stride+srcRowLen]
+			dOff := y * rowBytes
+			raw[dOff] = 1 // PNG filter type 1 (Sub)
+			dst := raw[dOff+1 : dOff+rowBytes]
+			_ = src[srcRowLen-1]
+			_ = dst[w*3-1]
+			var pr, pg, pb byte
+			for x, di := 0, 0; x < srcRowLen; x, di = x+4, di+3 {
+				if src[x+3] != 255 {
+					nonOpaque.Store(true)
+					return
+				}
+				r, g, b := src[x], src[x+1], src[x+2]
+				dst[di] = r - pr
+				dst[di+1] = g - pg
+				dst[di+2] = b - pb
+				pr, pg, pb = r, g, b
 			}
 		}
+	})
+	if nonOpaque.Load() {
+		return nil, false, nil
 	}
-	rowBytes := 1 + w*3
-	raw := make([]byte, rowBytes*h)
-	for y := 0; y < h; y++ {
-		src := pix[y*stride : y*stride+w*4]
-		dOff := y * rowBytes
-		raw[dOff] = 1 // PNG filter type 1 (Sub)
-		dst := raw[dOff+1 : dOff+rowBytes]
-		var pr, pg, pb byte
-		for x, di := 0, 0; x < len(src); x, di = x+4, di+3 {
-			r, g, b := src[x], src[x+1], src[x+2]
-			dst[di] = r - pr
-			dst[di+1] = g - pg
-			dst[di+2] = b - pb
-			pr, pg, pb = r, g, b
-		}
-	}
+
 	var idat bytes.Buffer
-	zw, err := zlib.NewWriterLevel(&idat, zlib.HuffmanOnly)
-	if err != nil {
-		return nil, false, err
+	idat.Grow(max(4096, need/2))
+	var zw *zlib.Writer
+	if p := fastPNGZlibPool.Get(); p != nil {
+		zw = p.(*zlib.Writer)
+		zw.Reset(&idat)
+	} else {
+		var err error
+		zw, err = zlib.NewWriterLevel(&idat, zlib.HuffmanOnly)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	if _, err := zw.Write(raw); err != nil {
 		_ = zw.Close()
@@ -299,6 +412,8 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 	if err := zw.Close(); err != nil {
 		return nil, false, err
 	}
+	fastPNGZlibPool.Put(zw)
+
 	var out bytes.Buffer
 	out.Grow(64 + idat.Len())
 	out.Write([]byte{137, 80, 78, 71, 13, 10, 26, 10})
@@ -1001,11 +1116,39 @@ func formatStillExtAndArgs(fmtName string) (string, []string) {
 
 func grayFingerprintFromImage(img image.Image) []float32 {
 	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
 	fp := make([]float32, 64*36)
+	if w <= 0 || h <= 0 {
+		return fp
+	}
+	switch src := img.(type) {
+	case *image.NRGBA:
+		for y := 0; y < 36; y++ {
+			sy := b.Min.Y + (y*h)/36
+			row := y * 64
+			for x := 0; x < 64; x++ {
+				sx := b.Min.X + (x*w)/64
+				off := src.PixOffset(sx, sy)
+				fp[row+x] = float32(0.2126*float64(src.Pix[off]) + 0.7152*float64(src.Pix[off+1]) + 0.0722*float64(src.Pix[off+2]))
+			}
+		}
+		return fp
+	case *image.RGBA:
+		for y := 0; y < 36; y++ {
+			sy := b.Min.Y + (y*h)/36
+			row := y * 64
+			for x := 0; x < 64; x++ {
+				sx := b.Min.X + (x*w)/64
+				off := src.PixOffset(sx, sy)
+				fp[row+x] = float32(0.2126*float64(src.Pix[off]) + 0.7152*float64(src.Pix[off+1]) + 0.0722*float64(src.Pix[off+2]))
+			}
+		}
+		return fp
+	}
 	for y := 0; y < 36; y++ {
-		sy := b.Min.Y + (y*b.Dy())/36
+		sy := b.Min.Y + (y*h)/36
 		for x := 0; x < 64; x++ {
-			sx := b.Min.X + (x*b.Dx())/64
+			sx := b.Min.X + (x*w)/64
 			r32, g32, b32, _ := img.At(sx, sy).RGBA()
 			lum := (0.2126*float64(r32>>8) + 0.7152*float64(g32>>8) + 0.0722*float64(b32>>8))
 			fp[y*64+x] = float32(lum)

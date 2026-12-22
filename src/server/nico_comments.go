@@ -587,6 +587,88 @@ var (
 	reAttrMail     = regexp.MustCompile(`\bmail="([^"]*)"`)
 )
 
+func isChatSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+func extractChatAttr(attrs, name string) (string, bool) {
+	needle := name + `="`
+	nlen := len(needle)
+	cur := 0
+	for cur < len(attrs) {
+		pos := strings.Index(attrs[cur:], needle)
+		if pos < 0 {
+			return "", false
+		}
+		abs := cur + pos
+		if abs == 0 || isChatSpace(attrs[abs-1]) {
+			valStart := abs + nlen
+			end := strings.IndexByte(attrs[valStart:], '"')
+			if end < 0 {
+				return "", false
+			}
+			return attrs[valStart : valStart+end], true
+		}
+		cur = abs + 1
+	}
+	return "", false
+}
+
+func parseASCIIUint64(s string) (int64, bool) {
+	if len(s) == 0 || len(s) > 18 {
+		return 0, false
+	}
+	var v int64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int64(c-'0')
+	}
+	return v, true
+}
+
+func unescapeHTMLFast(s string) string {
+	if strings.IndexByte(s, '&') < 0 {
+		return s
+	}
+	return html.UnescapeString(s)
+}
+
+func forEachChatElement(text string, fn func(attrs, body string)) {
+	cur := 0
+	for cur < len(text) {
+		pos := strings.Index(text[cur:], "<chat")
+		if pos < 0 {
+			return
+		}
+		abs := cur + pos
+		after := abs + 5
+		if after >= len(text) || !isChatSpace(text[after]) {
+			cur = after
+			continue
+		}
+		attrStart := after + 1
+		for attrStart < len(text) && isChatSpace(text[attrStart]) {
+			attrStart++
+		}
+		gtRel := strings.IndexByte(text[attrStart:], '>')
+		if gtRel < 0 {
+			return
+		}
+		gt := attrStart + gtRel
+		endRel := strings.Index(text[gt+1:], "</chat>")
+		if endRel < 0 {
+			return
+		}
+		bodyStart := gt + 1
+		bodyEnd := bodyStart + endRel
+		fn(text[attrStart:gt], text[bodyStart:bodyEnd])
+		cur = bodyEnd + 7
+	}
+}
+
 // ParseNicoCommentsWindow parses NicoJK / KakoLog <chat date="..." date_usec="..." mail="...">text</chat>
 // line-by-line (resilient against unescaped '&' or '<' in real NicoJK logs) within [startUnix, endUnix].
 func ParseNicoCommentsWindow(raw []byte, startUnix, endUnix int64) []NicoComment {
@@ -596,33 +678,28 @@ func ParseNicoCommentsWindow(raw []byte, startUnix, endUnix int64) []NicoComment
 	}
 	minT := float64(startUnix) - 5.0
 	maxT := float64(endUnix) + 5.0
-	matches := reChatElem.FindAllStringSubmatch(trimmed, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-	out := make([]NicoComment, 0, len(matches))
-	for _, m := range matches {
-		attrs := m[1]
-		txt := strings.TrimSpace(html.UnescapeString(m[2]))
+	out := make([]NicoComment, 0, min(512, strings.Count(trimmed, "<chat")))
+	forEachChatElement(trimmed, func(attrs, body string) {
+		txt := strings.TrimSpace(unescapeHTMLFast(body))
 		if txt == "" {
-			continue
+			return
 		}
-		dm := reAttrDate.FindStringSubmatch(attrs)
-		if len(dm) < 2 {
-			continue
+		ds, ok := extractChatAttr(attrs, "date")
+		if !ok {
+			return
 		}
-		d, err := strconv.ParseFloat(dm[1], 64)
-		if err != nil || d <= 0 {
-			continue
+		dInt, ok := parseASCIIUint64(ds)
+		if !ok || dInt <= 0 {
+			return
 		}
-		var us float64
-		if um := reAttrDateUsec.FindStringSubmatch(attrs); len(um) >= 2 {
-			us, _ = strconv.ParseFloat(um[1], 64)
+		var usInt int64
+		if usStr, okU := extractChatAttr(attrs, "date_usec"); okU {
+			usInt, _ = parseASCIIUint64(usStr)
 		}
-		absSec := d + us/1e6
+		absSec := float64(dInt) + float64(usInt)/1e6
 		if startUnix > 0 && endUnix > startUnix {
 			if absSec < minT || absSec > maxT {
-				continue
+				return
 			}
 		}
 		rel := absSec - float64(startUnix)
@@ -630,8 +707,8 @@ func ParseNicoCommentsWindow(raw []byte, startUnix, endUnix int64) []NicoComment
 			rel = 0
 		}
 		mail := ""
-		if mm := reAttrMail.FindStringSubmatch(attrs); len(mm) >= 2 {
-			mail = html.UnescapeString(mm[1])
+		if ms, okM := extractChatAttr(attrs, "mail"); okM {
+			mail = unescapeHTMLFast(ms)
 		}
 		pos, col, sz := parseNicoMail(mail)
 		out = append(out, NicoComment{
@@ -642,6 +719,9 @@ func ParseNicoCommentsWindow(raw []byte, startUnix, endUnix int64) []NicoComment
 			Size:    sz,
 			Mail:    strings.TrimSpace(mail),
 		})
+	})
+	if len(out) == 0 {
+		return nil
 	}
 	return normalizeNicoComments(out)
 }
@@ -787,42 +867,40 @@ func parseNicoChatsChunk(raw []byte) ([]cachedNicoChat, []byte) {
 			parsePart = text[:lastOpen]
 		}
 	}
-	matches := reChatElem.FindAllStringSubmatch(parsePart, -1)
-	if len(matches) == 0 {
-		return nil, tail
-	}
-	out := make([]cachedNicoChat, 0, len(matches))
-	for _, m := range matches {
-		attrs := m[1]
-		txt := strings.TrimSpace(html.UnescapeString(m[2]))
+	out := make([]cachedNicoChat, 0, min(512, strings.Count(parsePart, "<chat")))
+	forEachChatElement(parsePart, func(attrs, body string) {
+		txt := strings.TrimSpace(unescapeHTMLFast(body))
 		if txt == "" {
-			continue
+			return
 		}
-		dm := reAttrDate.FindStringSubmatch(attrs)
-		if len(dm) < 2 {
-			continue
+		ds, ok := extractChatAttr(attrs, "date")
+		if !ok {
+			return
 		}
-		d, err := strconv.ParseFloat(dm[1], 64)
-		if err != nil || d <= 0 {
-			continue
+		dInt, ok := parseASCIIUint64(ds)
+		if !ok || dInt <= 0 {
+			return
 		}
-		var us float64
-		if um := reAttrDateUsec.FindStringSubmatch(attrs); len(um) >= 2 {
-			us, _ = strconv.ParseFloat(um[1], 64)
+		var usInt int64
+		if usStr, okU := extractChatAttr(attrs, "date_usec"); okU {
+			usInt, _ = parseASCIIUint64(usStr)
 		}
 		mail := ""
-		if mm := reAttrMail.FindStringSubmatch(attrs); len(mm) >= 2 {
-			mail = html.UnescapeString(mm[1])
+		if ms, okM := extractChatAttr(attrs, "mail"); okM {
+			mail = unescapeHTMLFast(ms)
 		}
 		pos, col, sz := parseNicoMail(mail)
 		out = append(out, cachedNicoChat{
-			absSec: d + us/1e6,
+			absSec: float64(dInt) + float64(usInt)/1e6,
 			text:   txt,
 			pos:    pos,
 			color:  col,
 			size:   sz,
 			mail:   strings.TrimSpace(mail),
 		})
+	})
+	if len(out) == 0 {
+		return nil, tail
 	}
 	return out, tail
 }

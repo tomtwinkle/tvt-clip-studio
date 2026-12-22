@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"image"
+	"image/color"
 	"math"
 	"os"
 	"sort"
@@ -61,52 +62,120 @@ func AnalyzeStillScene(img image.Image, hasCrop bool, preset string, burnSubtitl
 	var tags []string
 	if img != nil {
 		b := img.Bounds()
+		w, h := b.Dx(), b.Dy()
 		gw, gh := 160, 90
 		n := gw * gh
-		ys := make([]float64, 0, n)
+		var hist [1024]int
 		var sumY, sumSat, sumWarm float64
-		for gy := 0; gy < gh; gy++ {
-			sy := b.Min.Y + (gy*b.Dy())/gh
-			for gx := 0; gx < gw; gx++ {
-				sx := b.Min.X + (gx*b.Dx())/gw
-				r32, g32, b32, _ := img.At(sx, sy).RGBA()
-				rf := float64(r32 >> 8)
-				gf := float64(g32 >> 8)
-				bf := float64(b32 >> 8)
-				y := 0.2126*rf + 0.7152*gf + 0.0722*bf
-				ys = append(ys, y)
-				sumY += y
-				cmax := math.Max(rf, math.Max(gf, bf))
-				cmin := math.Min(rf, math.Min(gf, bf))
-				if cmax > 1.0 {
-					sumSat += (cmax - cmin) / cmax
-				}
-				sumWarm += rf - bf
+		accum := func(rf, gf, bf float64) {
+			y := 0.2126*rf + 0.7152*gf + 0.0722*bf
+			bin := int(y*4.0 + 0.5)
+			if bin < 0 {
+				bin = 0
+			} else if bin > 1023 {
+				bin = 1023
 			}
+			hist[bin]++
+			sumY += y
+			cmax := rf
+			if gf > cmax {
+				cmax = gf
+			}
+			if bf > cmax {
+				cmax = bf
+			}
+			cmin := rf
+			if gf < cmin {
+				cmin = gf
+			}
+			if bf < cmin {
+				cmin = bf
+			}
+			if cmax > 1.0 {
+				sumSat += (cmax - cmin) / cmax
+			}
+			sumWarm += rf - bf
 		}
-		sort.Float64s(ys)
-		meanY := sumY / float64(n)
-		p05 := ys[int(float64(n-1)*0.05)]
-		p95 := ys[int(float64(n-1)*0.95)]
-		if meanY < 52.0 {
-			tags = append(tags, "暗シーン")
-		} else if meanY > 188.0 {
-			tags = append(tags, "明シーン")
-		}
-		if p95-p05 > 170.0 {
-			tags = append(tags, "高コントラスト")
-		}
-		meanSat := sumSat / float64(n)
-		if meanSat < 0.12 {
-			tags = append(tags, "モノクロ調")
-		} else if meanSat > 0.45 {
-			tags = append(tags, "鮮やか")
-		}
-		warmth := sumWarm / float64(n)
-		if warmth > 24.0 {
-			tags = append(tags, "暖色系")
-		} else if warmth < -24.0 {
-			tags = append(tags, "寒色系")
+		if w > 0 && h > 0 {
+			switch src := img.(type) {
+			case *image.NRGBA:
+				for gy := 0; gy < gh; gy++ {
+					sy := b.Min.Y + (gy*h)/gh
+					yOff := (sy - src.Rect.Min.Y) * src.Stride
+					for gx := 0; gx < gw; gx++ {
+						sx := b.Min.X + (gx*w)/gw
+						off := yOff + (sx-src.Rect.Min.X)*4
+						accum(float64(src.Pix[off]), float64(src.Pix[off+1]), float64(src.Pix[off+2]))
+					}
+				}
+			case *image.RGBA:
+				for gy := 0; gy < gh; gy++ {
+					sy := b.Min.Y + (gy*h)/gh
+					yOff := (sy - src.Rect.Min.Y) * src.Stride
+					for gx := 0; gx < gw; gx++ {
+						sx := b.Min.X + (gx*w)/gw
+						off := yOff + (sx-src.Rect.Min.X)*4
+						accum(float64(src.Pix[off]), float64(src.Pix[off+1]), float64(src.Pix[off+2]))
+					}
+				}
+			case *image.YCbCr:
+				for gy := 0; gy < gh; gy++ {
+					sy := b.Min.Y + (gy*h)/gh
+					for gx := 0; gx < gw; gx++ {
+						sx := b.Min.X + (gx*w)/gw
+						yi := src.YOffset(sx, sy)
+						ci := src.COffset(sx, sy)
+						rr, gg, bb := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+						accum(float64(rr), float64(gg), float64(bb))
+					}
+				}
+			default:
+				for gy := 0; gy < gh; gy++ {
+					sy := b.Min.Y + (gy*h)/gh
+					for gx := 0; gx < gw; gx++ {
+						sx := b.Min.X + (gx*w)/gw
+						r32, g32, b32, _ := img.At(sx, sy).RGBA()
+						accum(float64(r32>>8), float64(g32>>8), float64(b32>>8))
+					}
+				}
+			}
+			target05 := int(float64(n-1) * 0.05)
+			target95 := int(float64(n-1) * 0.95)
+			var p05, p95 float64
+			found05 := false
+			cum := 0
+			for bin := 0; bin < 1024; bin++ {
+				cum += hist[bin]
+				if !found05 && cum > target05 {
+					p05 = float64(bin) * 0.25
+					found05 = true
+				}
+				if cum > target95 {
+					p95 = float64(bin) * 0.25
+					break
+				}
+			}
+			meanY := sumY / float64(n)
+			if meanY < 52.0 {
+				tags = append(tags, "暗シーン")
+			} else if meanY > 188.0 {
+				tags = append(tags, "明シーン")
+			}
+			if p95-p05 > 170.0 {
+				tags = append(tags, "高コントラスト")
+			}
+			meanSat := sumSat / float64(n)
+			if meanSat < 0.12 {
+				tags = append(tags, "モノクロ調")
+			} else if meanSat > 0.45 {
+				tags = append(tags, "鮮やか")
+			}
+			warmth := sumWarm / float64(n)
+			if warmth > 24.0 {
+				tags = append(tags, "暖色系")
+			} else if warmth < -24.0 {
+				tags = append(tags, "寒色系")
+			}
 		}
 	}
 	if cutType == "" {
@@ -503,15 +572,18 @@ func BuildXMPBytes(m StillMetadata) []byte {
 }
 
 func makePNGChunk(typ string, data []byte) []byte {
-	var buf bytes.Buffer
-	_ = binary.Write(&buf, binary.BigEndian, uint32(len(data)))
-	buf.WriteString(typ)
-	buf.Write(data)
-	c := crc32.NewIEEE()
-	_, _ = c.Write([]byte(typ))
-	_, _ = c.Write(data)
-	_ = binary.Write(&buf, binary.BigEndian, c.Sum32())
-	return buf.Bytes()
+	out := make([]byte, 12+len(data))
+	binary.BigEndian.PutUint32(out[0:4], uint32(len(data)))
+	copy(out[4:8], typ)
+	if len(data) > 0 {
+		copy(out[8:], data)
+	}
+	crc := crc32.ChecksumIEEE(out[4:8])
+	if len(data) > 0 {
+		crc = crc32.Update(crc, crc32.IEEETable, data)
+	}
+	binary.BigEndian.PutUint32(out[8+len(data):], crc)
+	return out
 }
 
 func makePNGITXt(keyword, text string) []byte {
@@ -550,6 +622,7 @@ func EmbedPNGMetadata(pngBytes []byte, m StillMetadata) []byte {
 
 	// Rebuild cleanly keeping existing chunks (stripping prior eXIf/Title/Description/Comment/Keywords/Author/Creation Time/Software/XML:com.adobe.xmp) and inserting before IDAT
 	var out bytes.Buffer
+	out.Grow(len(pngBytes) + metaChunks.Len())
 	out.Write(sig)
 	pos := 8
 	inserted := false
@@ -570,7 +643,11 @@ func EmbedPNGMetadata(pngBytes []byte, m StillMetadata) []byte {
 		}
 		if ctyp == "iTXt" || ctyp == "tEXt" {
 			payload := pngBytes[pos+8 : pos+8+clen]
-			kw := string(bytes.SplitN(payload, []byte{0}, 2)[0])
+			kwBytes := payload
+			if nul := bytes.IndexByte(payload, 0); nul >= 0 {
+				kwBytes = payload[:nul]
+			}
+			kw := string(kwBytes)
 			if kw == "XML:com.adobe.xmp" || kw == "Title" || kw == "Description" || kw == "Comment" || kw == "Keywords" || kw == "Author" || kw == "Creation Time" || kw == "Software" {
 				pos = end
 				continue

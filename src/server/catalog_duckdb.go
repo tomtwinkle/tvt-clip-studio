@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
@@ -19,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1491,8 +1493,12 @@ func (m *CatalogManager) runScanInternal(cfg StudioConfig) (int, error) {
 		}
 	}
 
+	type scanCandidate struct {
+		path string
+		info os.FileInfo
+	}
 	seenPaths := make(map[string]bool)
-	var ops []catalogOp
+	var candidates []scanCandidate
 	for _, root := range roots {
 		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, wErr error) error {
 			if wErr != nil || d == nil {
@@ -1527,10 +1533,40 @@ func (m *CatalogManager) runScanInternal(cfg StudioConfig) (int, error) {
 			if prev, ok := existing[lowClean]; ok && prev.fileSize == info.Size() && prev.mtimeUnix == info.ModTime().Unix() {
 				return nil
 			}
-			rec := extractRecordFromDiskFile(p, info, roots)
-			ops = append(ops, catalogOp{kind: opUpsert, rec: rec})
+			candidates = append(candidates, scanCandidate{path: p, info: info})
 			return nil
 		})
+	}
+
+	ops := make([]catalogOp, len(candidates))
+	if len(candidates) > 0 {
+		workers := 1
+		if len(candidates) >= 4 {
+			workers = min(8, runtime.GOMAXPROCS(0))
+		}
+		if workers <= 1 {
+			for i, cand := range candidates {
+				ops[i] = catalogOp{kind: opUpsert, rec: extractRecordFromDiskFile(cand.path, cand.info, roots)}
+			}
+		} else {
+			jobs := make(chan int, len(candidates))
+			for i := range candidates {
+				jobs <- i
+			}
+			close(jobs)
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						cand := candidates[idx]
+						ops[idx] = catalogOp{kind: opUpsert, rec: extractRecordFromDiskFile(cand.path, cand.info, roots)}
+					}
+				}()
+			}
+			wg.Wait()
+		}
 	}
 
 	// Remove missing files from catalog
@@ -1543,8 +1579,8 @@ func (m *CatalogManager) runScanInternal(cfg StudioConfig) (int, error) {
 		}
 	}
 
-	for i := 0; i < len(ops); i += 64 {
-		end := min(len(ops), i+64)
+	for i := 0; i < len(ops); i += 128 {
+		end := min(len(ops), i+128)
 		if err := m.applyBatch(ops[i:end]); err != nil {
 			if m.onScanDone != nil {
 				m.onScanDone(len(ops), time.Since(t0).Seconds(), err)
@@ -1692,53 +1728,103 @@ func inferMediaTypeFromPathAndMeta(filePath, ext, desc, tags string) string {
 	return "still"
 }
 
-var (
-	reXMLTitle = regexp.MustCompile(`(?s)<dc:title>\s*<rdf:Alt>\s*<rdf:li[^>]*>(.*?)</rdf:li>`)
-	reXMLDesc  = regexp.MustCompile(`(?s)<dc:description>\s*<rdf:Alt>\s*<rdf:li[^>]*>(.*?)</rdf:li>`)
-	reXMLBagLi = regexp.MustCompile(`(?s)<dc:subject>\s*<rdf:Bag>(.*?)</rdf:Bag>`)
-	reXMLLi    = regexp.MustCompile(`(?s)<rdf:li[^>]*>(.*?)</rdf:li>`)
-	reXMLScene = regexp.MustCompile(`(?s)<Iptc4xmpCore:Scene>(.*?)</Iptc4xmpCore:Scene>`)
-	reXMLDate  = regexp.MustCompile(`(?s)<xmp:CreateDate>(.*?)</xmp:CreateDate>`)
-)
+var xmlUnescaper = strings.NewReplacer("&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", `"`, "&apos;", "'")
 
 func unescapeXML(s string) string {
-	r := strings.NewReplacer("&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", `"`, "&apos;", "'")
-	return strings.TrimSpace(r.Replace(s))
+	if strings.IndexByte(s, '&') < 0 {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(xmlUnescaper.Replace(s))
+}
+
+func extractXMLTagInner(s, openTag, closeTag string) (string, bool) {
+	pos := strings.Index(s, openTag)
+	if pos < 0 {
+		return "", false
+	}
+	rest := s[pos+len(openTag):]
+	end := strings.Index(rest, closeTag)
+	if end < 0 {
+		return "", false
+	}
+	return rest[:end], true
+}
+
+func extractFirstRDFLi(s string) (string, bool) {
+	pos := strings.Index(s, "<rdf:li")
+	if pos < 0 {
+		return "", false
+	}
+	rest := s[pos+len("<rdf:li"):]
+	gt := strings.IndexByte(rest, '>')
+	if gt < 0 {
+		return "", false
+	}
+	body := rest[gt+1:]
+	end := strings.Index(body, "</rdf:li>")
+	if end < 0 {
+		return "", false
+	}
+	return body[:end], true
+}
+
+func extractAllRDFLi(s string) []string {
+	var out []string
+	cur := s
+	for {
+		pos := strings.Index(cur, "<rdf:li")
+		if pos < 0 {
+			break
+		}
+		rest := cur[pos+len("<rdf:li"):]
+		gt := strings.IndexByte(rest, '>')
+		if gt < 0 {
+			break
+		}
+		body := rest[gt+1:]
+		end := strings.Index(body, "</rdf:li>")
+		if end < 0 {
+			break
+		}
+		if val := unescapeXML(body[:end]); val != "" {
+			out = append(out, val)
+		}
+		cur = body[end+len("</rdf:li>"):]
+	}
+	return out
 }
 
 func parseXMPPacketFields(xmp string) (title, desc, sceneCut, isoDate string, subjects []string) {
-	if m := reXMLTitle.FindStringSubmatch(xmp); len(m) == 2 {
-		title = unescapeXML(m[1])
+	if inner, ok := extractXMLTagInner(xmp, "<dc:title>", "</dc:title>"); ok {
+		if alt, ok2 := extractXMLTagInner(inner, "<rdf:Alt>", "</rdf:Alt>"); ok2 {
+			if li, ok3 := extractFirstRDFLi(alt); ok3 {
+				title = unescapeXML(li)
+			}
+		}
 	}
-	if m := reXMLDesc.FindStringSubmatch(xmp); len(m) == 2 {
-		desc = unescapeXML(m[1])
+	if inner, ok := extractXMLTagInner(xmp, "<dc:description>", "</dc:description>"); ok {
+		if alt, ok2 := extractXMLTagInner(inner, "<rdf:Alt>", "</rdf:Alt>"); ok2 {
+			if li, ok3 := extractFirstRDFLi(alt); ok3 {
+				desc = unescapeXML(li)
+			}
+		}
 	}
-	if m := reXMLScene.FindStringSubmatch(xmp); len(m) == 2 {
-		rawSc := m[1]
+	if rawSc, ok := extractXMLTagInner(xmp, "<Iptc4xmpCore:Scene>", "</Iptc4xmpCore:Scene>"); ok {
 		if strings.Contains(rawSc, "<rdf:li") {
-			for _, sm := range reXMLLi.FindAllStringSubmatch(rawSc, -1) {
-				if len(sm) == 2 {
-					if val := unescapeXML(sm[1]); val != "" {
-						sceneCut = val
-						break
-					}
-				}
+			for _, val := range extractAllRDFLi(rawSc) {
+				sceneCut = val
+				break
 			}
 		} else {
 			sceneCut = unescapeXML(rawSc)
 		}
 	}
-	if m := reXMLDate.FindStringSubmatch(xmp); len(m) == 2 {
-		isoDate = unescapeXML(m[1])
+	if rawDate, ok := extractXMLTagInner(xmp, "<xmp:CreateDate>", "</xmp:CreateDate>"); ok {
+		isoDate = unescapeXML(rawDate)
 	}
-	if m := reXMLBagLi.FindStringSubmatch(xmp); len(m) == 2 {
-		for _, sm := range reXMLLi.FindAllStringSubmatch(m[1], -1) {
-			if len(sm) == 2 {
-				val := unescapeXML(sm[1])
-				if val != "" {
-					subjects = append(subjects, val)
-				}
-			}
+	if inner, ok := extractXMLTagInner(xmp, "<dc:subject>", "</dc:subject>"); ok {
+		if bag, ok2 := extractXMLTagInner(inner, "<rdf:Bag>", "</rdf:Bag>"); ok2 {
+			subjects = extractAllRDFLi(bag)
 		}
 	}
 	return
@@ -1842,32 +1928,46 @@ func extractPNGMeta(filePath string, rec *CatalogRecord) {
 		return
 	}
 	defer f.Close()
-	hdr := make([]byte, 8)
-	if _, err := io.ReadFull(f, hdr); err != nil || string(hdr) != "\x89PNG\r\n\x1a\n" {
+	br := bufio.NewReaderSize(f, 32*1024)
+	var hdr [8]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil || string(hdr[:]) != "\x89PNG\r\n\x1a\n" {
 		return
 	}
+	fileOff := int64(8)
 	var xmp, desc, title, kw, author, ctime string
-	bufLen := make([]byte, 8)
+	var bufLen [8]byte
+	var chunkBuf []byte
 	for {
-		if _, err := io.ReadFull(f, bufLen); err != nil {
+		if _, err := io.ReadFull(br, bufLen[:]); err != nil {
 			break
 		}
+		fileOff += 8
 		length := binary.BigEndian.Uint32(bufLen[:4])
 		ctype := string(bufLen[4:8])
 		if ctype == "IDAT" || ctype == "IEND" || length > 4*1024*1024 {
 			if ctype == "IDAT" {
-				// Metadata chunks written by metadata.go live before IDAT; skip pixel data safely
-				if _, sErr := f.Seek(int64(length)+4, io.SeekCurrent); sErr != nil {
+				if xmp != "" || desc != "" || title != "" {
 					break
 				}
+				// Metadata chunks written by metadata.go live before IDAT; seek directly past pixel data
+				fileOff += int64(length) + 4
+				if _, sErr := f.Seek(fileOff, io.SeekStart); sErr != nil {
+					break
+				}
+				br.Reset(f)
 				continue
 			}
 			break
 		}
-		data := make([]byte, length+4)
-		if _, err := io.ReadFull(f, data); err != nil {
+		need := int(length) + 4
+		if cap(chunkBuf) < need {
+			chunkBuf = make([]byte, need)
+		}
+		data := chunkBuf[:need]
+		if _, err := io.ReadFull(br, data); err != nil {
 			break
 		}
+		fileOff += int64(need)
 		chunk := data[:length]
 		switch ctype {
 		case "IHDR":
@@ -2242,11 +2342,78 @@ func resizeThumbNearest(img image.Image, maxW int) image.Image {
 	nw := maxW
 	nh := max(2, (h*nw)/w)
 	dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
+	xOffs := make([]int, nw)
+	for x := 0; x < nw; x++ {
+		xOffs[x] = b.Min.X + (x*w)/nw
+	}
+	switch src := img.(type) {
+	case *image.NRGBA:
+		for y := 0; y < nh; y++ {
+			sy := b.Min.Y + (y*h)/nh
+			sRow := (sy - src.Rect.Min.Y) * src.Stride
+			dRow := y * dst.Stride
+			for x := 0; x < nw; x++ {
+				so := sRow + (xOffs[x]-src.Rect.Min.X)*4
+				do := dRow + x*4
+				dst.Pix[do] = src.Pix[so]
+				dst.Pix[do+1] = src.Pix[so+1]
+				dst.Pix[do+2] = src.Pix[so+2]
+				dst.Pix[do+3] = src.Pix[so+3]
+			}
+		}
+		return dst
+	case *image.RGBA:
+		for y := 0; y < nh; y++ {
+			sy := b.Min.Y + (y*h)/nh
+			sRow := (sy - src.Rect.Min.Y) * src.Stride
+			dRow := y * dst.Stride
+			for x := 0; x < nw; x++ {
+				so := sRow + (xOffs[x]-src.Rect.Min.X)*4
+				do := dRow + x*4
+				a := src.Pix[so+3]
+				if a == 255 {
+					dst.Pix[do] = src.Pix[so]
+					dst.Pix[do+1] = src.Pix[so+1]
+					dst.Pix[do+2] = src.Pix[so+2]
+					dst.Pix[do+3] = 255
+				} else if a == 0 {
+					dst.Pix[do] = 0
+					dst.Pix[do+1] = 0
+					dst.Pix[do+2] = 0
+					dst.Pix[do+3] = 0
+				} else {
+					au := uint32(a)
+					half := au / 2
+					dst.Pix[do] = uint8(min(uint32(255), (uint32(src.Pix[so])*255+half)/au))
+					dst.Pix[do+1] = uint8(min(uint32(255), (uint32(src.Pix[so+1])*255+half)/au))
+					dst.Pix[do+2] = uint8(min(uint32(255), (uint32(src.Pix[so+2])*255+half)/au))
+					dst.Pix[do+3] = a
+				}
+			}
+		}
+		return dst
+	case *image.YCbCr:
+		for y := 0; y < nh; y++ {
+			sy := b.Min.Y + (y*h)/nh
+			dRow := y * dst.Stride
+			for x := 0; x < nw; x++ {
+				sx := xOffs[x]
+				yi := src.YOffset(sx, sy)
+				ci := src.COffset(sx, sy)
+				rr, gg, bb := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+				do := dRow + x*4
+				dst.Pix[do] = rr
+				dst.Pix[do+1] = gg
+				dst.Pix[do+2] = bb
+				dst.Pix[do+3] = 255
+			}
+		}
+		return dst
+	}
 	for y := 0; y < nh; y++ {
 		sy := b.Min.Y + (y*h)/nh
 		for x := 0; x < nw; x++ {
-			sx := b.Min.X + (x*w)/nw
-			dst.Set(x, y, img.At(sx, sy))
+			dst.Set(x, y, img.At(xOffs[x], sy))
 		}
 	}
 	return dst
