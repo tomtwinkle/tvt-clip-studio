@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"image"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -472,19 +473,38 @@ func (q *EnhanceQueue) processEnhanceJob(job EnhanceJob) {
 	if outTargetW <= 0 || outTargetH <= 0 {
 		outTargetW, outTargetH = job.DispW, job.DispH
 	}
-	var workImg *image.NRGBA
-	var ok bool
-	switch {
-	case q.upscaleWithMethodFn != nil:
-		workImg, ok = q.upscaleWithMethodFn(job.BaseDir, basePNG, job.Preset, job.UpscaleMethod, job.UpscaleEnabled, outTargetW, outTargetH)
-	case q.upscaleFn != nil:
-		workImg, ok = q.upscaleFn(job.BaseDir, basePNG, job.Preset, outTargetW, outTargetH)
-	default:
-		workImg, ok = runVulkanESRGANImageWithMethod(job.BaseDir, basePNG, job.Preset, job.UpscaleMethod, job.UpscaleEnabled, outTargetW, outTargetH)
+	runUpscale := func(inPNG string) (*image.NRGBA, bool) {
+		switch {
+		case q.upscaleWithMethodFn != nil:
+			return q.upscaleWithMethodFn(job.BaseDir, inPNG, job.Preset, job.UpscaleMethod, job.UpscaleEnabled, outTargetW, outTargetH)
+		case q.upscaleFn != nil:
+			return q.upscaleFn(job.BaseDir, inPNG, job.Preset, outTargetW, outTargetH)
+		default:
+			return runVulkanESRGANImageWithMethod(job.BaseDir, inPNG, job.Preset, job.UpscaleMethod, job.UpscaleEnabled, outTargetW, outTargetH)
+		}
 	}
+	workImg, ok := runUpscale(basePNG)
 	if !ok || workImg == nil {
 		fallbackMeta()
 		return
+	}
+	if isCorruptConcealedFrame(workImg) {
+		retryT := math.Max(0, job.TargetT-0.15)
+		if job.TargetT < 0.2 && job.Probe.Duration > 0.3 {
+			retryT = math.Min(job.Probe.Duration-0.05, job.TargetT+0.15)
+		}
+		retryPNG := filepath.Join(tmpDir, "retry_base.png")
+		var retryImg *image.NRGBA
+		var retryOK bool
+		if extractFn(job.Probe, retryT, 1.25, chainAI, retryPNG) == nil {
+			retryImg, retryOK = runUpscale(retryPNG)
+		}
+		if !retryOK || retryImg == nil || isCorruptConcealedFrame(retryImg) {
+			logMsg("[esrgan-async] Rejected concealed/corrupt upgraded frame for %s; keeping base capture", filepath.Base(job.FilePath))
+			fallbackMeta()
+			return
+		}
+		workImg = retryImg
 	}
 
 	if job.SuppressLogos {

@@ -1176,11 +1176,17 @@ func parseShowinfoFramePTS(stderrText string, usedPreSS, relSS, targetT float64)
 	return usedPreSS + chosen
 }
 
-func runFFmpegCaptureStderr(args ...string) (string, error) {
-	full := append([]string{"-y", "-hide_banner", "-loglevel", "info"}, args...)
+func runFFmpegCaptureStderrInDir(dir, logLevel string, args ...string) (string, error) {
+	if logLevel == "" {
+		logLevel = "warning"
+	}
+	full := append([]string{"-y", "-hide_banner", "-loglevel", logLevel}, args...)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ffmpeg", full...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	hideCmdWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -1198,14 +1204,217 @@ func runFFmpegCaptureStderr(args ...string) (string, error) {
 	return stderr.String(), nil
 }
 
-type frameExtractAttempt struct {
-	analyzeUs string
-	probeSz   string
-	preSS     float64
-	relSS     float64
+func runFFmpegCaptureStderr(args ...string) (string, error) {
+	return runFFmpegCaptureStderrInDir("", "info", args...)
 }
 
-func extractFrameToPNGCoreInDir(workDir string, probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string, withPTS bool) (float64, error) {
+func ffmpegStderrHasVideoConcealment(stderrText string) bool {
+	if stderrText == "" {
+		return false
+	}
+	for _, line := range strings.Split(stderrText, "\n") {
+		low := strings.ToLower(line)
+		if strings.Contains(low, "concealing ") ||
+			strings.Contains(low, "ac-tex damaged") ||
+			strings.Contains(low, "invalid mb type") ||
+			strings.Contains(low, "end mismatch") ||
+			strings.Contains(low, "slice below image") ||
+			strings.Contains(low, "warning mvs not available") ||
+			strings.Contains(low, "corrupt decoded frame") ||
+			strings.Contains(low, "error while decoding mb") {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCleanRetryOffsets(targetT, dur float64) []float64 {
+	maxT := math.Max(0, dur-0.05)
+	raw := []float64{targetT - 0.12, targetT - 0.28, targetT + 0.12}
+	var out []float64
+	for _, cand := range raw {
+		if cand < 0 {
+			cand = 0
+		}
+		if dur > 0.05 && cand > maxT {
+			cand = maxT
+		}
+		if math.Abs(cand-targetT) < 0.005 {
+			continue
+		}
+		dup := false
+		for _, prev := range out {
+			if math.Abs(cand-prev) < 0.005 {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
+// isCorruptConcealedFrame detects broadcast MPEG-2/H.264 vertical error-concealment streaking
+// (sharp upper rows abruptly transitioning into vertically flat, horizontally textured smearing).
+func isCorruptConcealedFrame(img image.Image) bool {
+	if img == nil {
+		return false
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w < 64 || h < 64 {
+		return false
+	}
+	xMin := b.Min.X + (w*5)/100
+	xMax := b.Min.X + (w*95)/100 - 1
+	if xMax <= xMin {
+		return false
+	}
+	nCols := min(120, max(16, (w*9)/10))
+	var xsBuf [120]int
+	xs := xsBuf[:nCols]
+	for c := 0; c < nCols; c++ {
+		xs[c] = xMin + (c*(xMax-xMin))/(nCols-1)
+	}
+
+	nrgba, isNRGBA := img.(*image.NRGBA)
+	rgba, isRGBA := img.(*image.RGBA)
+	sampleRow := func(y int, dst []int) {
+		ay := b.Min.Y + y
+		switch {
+		case isNRGBA:
+			rowOff := (ay - nrgba.Rect.Min.Y) * nrgba.Stride
+			pix := nrgba.Pix
+			for c, ax := range xs {
+				off := rowOff + (ax-nrgba.Rect.Min.X)*4
+				dst[c*3] = int(pix[off])
+				dst[c*3+1] = int(pix[off+1])
+				dst[c*3+2] = int(pix[off+2])
+			}
+		case isRGBA:
+			rowOff := (ay - rgba.Rect.Min.Y) * rgba.Stride
+			pix := rgba.Pix
+			for c, ax := range xs {
+				off := rowOff + (ax-rgba.Rect.Min.X)*4
+				dst[c*3] = int(pix[off])
+				dst[c*3+1] = int(pix[off+1])
+				dst[c*3+2] = int(pix[off+2])
+			}
+		default:
+			for c, ax := range xs {
+				r, g, bl, _ := img.At(ax, ay).RGBA()
+				dst[c*3] = int(r >> 8)
+				dst[c*3+1] = int(g >> 8)
+				dst[c*3+2] = int(bl >> 8)
+			}
+		}
+	}
+
+	var prevBuf, curBuf [120 * 3]int
+	prev := prevBuf[:nCols*3]
+	cur := curBuf[:nCols*3]
+	rowDiff := make([]float64, h-1)
+	invDen := 1.0 / float64(nCols*3)
+	sampleRow(0, prev)
+	for y := 1; y < h; y++ {
+		sampleRow(y, cur)
+		sum := 0
+		for i := range cur {
+			d := cur[i] - prev[i]
+			if d < 0 {
+				d = -d
+			}
+			sum += d
+		}
+		rowDiff[y-1] = float64(sum) * invDen
+		prev, cur = cur, prev
+	}
+
+	yLimit := (h * 8) / 100
+	y := h - 3
+	for y > yLimit && rowDiff[y] < 1.1 {
+		y--
+	}
+	tailStart := y + 1
+	tailLen := (h - 2) - tailStart
+	if float64(tailLen)/float64(h) < 0.25 || tailLen <= 6 {
+		return false
+	}
+
+	var tailSum float64
+	tailCnt := 0
+	for i := tailStart + 2; i < h-2; i++ {
+		tailSum += rowDiff[i]
+		tailCnt++
+	}
+	if tailCnt == 0 {
+		return false
+	}
+	tailDiff := tailSum / float64(tailCnt)
+	if tailDiff >= 0.75 {
+		return false
+	}
+
+	topFrom := max(2, tailStart-max(48, h/12))
+	var topSum float64
+	topCnt := 0
+	for i := topFrom; i < tailStart; i++ {
+		topSum += rowDiff[i]
+		topCnt++
+	}
+	if topCnt == 0 {
+		return false
+	}
+	topDiff := topSum / float64(topCnt)
+	if topDiff < 1.5 || topDiff < tailDiff*3.5 {
+		return false
+	}
+
+	midY := tailStart + tailLen/2
+	sampleRow(midY, cur)
+	var mean float64
+	for _, v := range cur {
+		mean += float64(v)
+	}
+	mean *= invDen
+	var varSum float64
+	for _, v := range cur {
+		d := float64(v) - mean
+		varSum += d * d
+	}
+	horizStd := math.Sqrt(varSum * invDen)
+	if horizStd < 14.0 {
+		return false
+	}
+
+	topProbeY := tailStart + max(4, tailLen/10)
+	botProbeY := h - 6
+	sampleRow(topProbeY, prev)
+	sampleRow(botProbeY, cur)
+	driftSum := 0
+	for i := range cur {
+		d := prev[i] - cur[i]
+		if d < 0 {
+			d = -d
+		}
+		driftSum += d
+	}
+	vertDrift := float64(driftSum) * invDen
+	return vertDrift < 12.0
+}
+
+type frameExtractAttempt struct {
+	analyzeUs       string
+	probeSz         string
+	preSS           float64
+	relSS           float64
+	discardCorrupt  bool
+	strictErrDetect bool
+}
+
+func extractFrameToPNGCoreInDirTracked(workDir string, probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string, withPTS, allowConcealRetry bool) (float64, bool, error) {
 	vSpec := ffmpegStreamSpec(probe, "video")
 	fastPreMargin := math.Min(preMargin, 0.5)
 	fastPreSS := math.Max(0, targetT-fastPreMargin)
@@ -1220,12 +1429,16 @@ func extractFrameToPNGCoreInDir(workDir string, probe MediaProbe, targetT, preMa
 	if withPTS {
 		vf = filterChain + ",showinfo,format=rgb24"
 	}
+	logLevel := "warning"
+	if withPTS {
+		logLevel = "info"
+	}
 
 	attempts := []frameExtractAttempt{
-		{analyzeUs: "500000", probeSz: "1000000", preSS: fastPreSS, relSS: fastRelSS},
-		{analyzeUs: "2000000", probeSz: "3000000", preSS: preSS, relSS: relSS},
-		{analyzeUs: "8000000", probeSz: "10000000", preSS: preSS, relSS: relSS},
-		{analyzeUs: "8000000", probeSz: "10000000", preSS: fallbackSS, relSS: -1},
+		{analyzeUs: "500000", probeSz: "1000000", preSS: fastPreSS, relSS: fastRelSS, discardCorrupt: true, strictErrDetect: true},
+		{analyzeUs: "2000000", probeSz: "3000000", preSS: preSS, relSS: relSS, discardCorrupt: true, strictErrDetect: true},
+		{analyzeUs: "8000000", probeSz: "10000000", preSS: preSS, relSS: relSS, discardCorrupt: true, strictErrDetect: false},
+		{analyzeUs: "8000000", probeSz: "10000000", preSS: fallbackSS, relSS: -1, discardCorrupt: false, strictErrDetect: false},
 	}
 	if fallbackSS > 0 {
 		fallbackSS2 := math.Max(0, preSS-4.5)
@@ -1233,16 +1446,25 @@ func extractFrameToPNGCoreInDir(workDir string, probe MediaProbe, targetT, preMa
 			fallbackSS2 = 0
 		}
 		attempts = append(attempts, frameExtractAttempt{
-			analyzeUs: "8000000", probeSz: "10000000", preSS: fallbackSS2, relSS: -1,
+			analyzeUs: "8000000", probeSz: "10000000", preSS: fallbackSS2, relSS: -1, discardCorrupt: false, strictErrDetect: false,
 		})
 	}
 
 	var lastFallbackErr error
+	var concealedBackup []byte
+	backupT := targetT
 	for idx, att := range attempts {
-		args := []string{
+		var args []string
+		if att.discardCorrupt {
+			args = append(args, "-fflags", "+discardcorrupt")
+		}
+		if att.strictErrDetect {
+			args = append(args, "-err_detect", "+crccheck+bitstream+buffer+explode")
+		}
+		args = append(args,
 			"-analyzeduration", att.analyzeUs, "-probesize", att.probeSz,
 			"-ss", fmt.Sprintf("%.3f", att.preSS), "-i", probe.Path,
-		}
+		)
 		relOffset := 0.0
 		if att.relSS >= 0 {
 			args = append(args, "-ss", fmt.Sprintf("%.3f", att.relSS))
@@ -1250,31 +1472,82 @@ func extractFrameToPNGCoreInDir(workDir string, probe MediaProbe, targetT, preMa
 		}
 		args = append(args, "-map", vSpec, "-vf", vf, "-frames:v", "1", "-an", "-sn", "-c:v", "png", "-compression_level", "1", outPNG)
 
-		var stderrText string
-		var err error
-		if withPTS {
-			stderrText, err = runFFmpegCaptureStderr(args...)
-		} else if workDir != "" {
-			err = runFFmpegInDir(workDir, args...)
-		} else {
-			err = runFFmpeg(args...)
-		}
+		stderrText, err := runFFmpegCaptureStderrInDir(workDir, logLevel, args...)
 		if idx >= 3 && err != nil {
 			lastFallbackErr = err
 		}
 		if err == nil {
 			if st, sErr := os.Stat(outPNG); sErr == nil && st.Size() > 0 {
+				gotT := targetT
 				if withPTS {
-					return parseShowinfoFramePTS(stderrText, att.preSS, relOffset, targetT), nil
+					gotT = parseShowinfoFramePTS(stderrText, att.preSS, relOffset, targetT)
 				}
-				return targetT, nil
+				if !ffmpegStderrHasVideoConcealment(stderrText) {
+					return gotT, false, nil
+				}
+				if !allowConcealRetry {
+					return gotT, true, nil
+				}
+				if len(concealedBackup) == 0 {
+					if bk, rErr := os.ReadFile(outPNG); rErr == nil {
+						concealedBackup = bk
+						backupT = gotT
+					}
+				}
+				_ = os.Remove(outPNG)
+				logMsg("[extract-guard] Video decoder concealment detected at t=%.3fs; retrying cleaner offset", targetT)
+				retryMargin := math.Max(preMargin, 1.25)
+				for _, rt := range buildCleanRetryOffsets(targetT, probe.Duration) {
+					rT, rConcealed, rErr := extractFrameToPNGCoreInDirTracked(workDir, probe, rt, retryMargin, filterChain, outPNG, withPTS, false)
+					if rErr == nil && !rConcealed {
+						if rst, rsErr := os.Stat(outPNG); rsErr == nil && rst.Size() > 0 {
+							return rT, false, nil
+						}
+					}
+					_ = os.Remove(outPNG)
+				}
+				if len(concealedBackup) > 0 && os.WriteFile(outPNG, concealedBackup, 0644) == nil {
+					return backupT, true, nil
+				}
 			}
 		}
 	}
-	if lastFallbackErr != nil {
-		return targetT, lastFallbackErr
+	if len(concealedBackup) > 0 && os.WriteFile(outPNG, concealedBackup, 0644) == nil {
+		return backupT, true, nil
 	}
-	return targetT, fmt.Errorf("ffmpeg produced no frame for %s at %.3fs", filepath.Base(probe.Path), targetT)
+	if lastFallbackErr != nil {
+		return targetT, false, lastFallbackErr
+	}
+	return targetT, false, fmt.Errorf("ffmpeg produced no frame for %s at %.3fs", filepath.Base(probe.Path), targetT)
+}
+
+func extractFrameToPNGCoreInDir(workDir string, probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string, withPTS bool) (float64, error) {
+	gotT, _, err := extractFrameToPNGCoreInDirTracked(workDir, probe, targetT, preMargin, filterChain, outPNG, withPTS, true)
+	return gotT, err
+}
+
+func retryCleanStillFrame(workDir string, probe MediaProbe, targetT float64, filterChain string, withPTS bool) (*image.NRGBA, []byte, float64, bool) {
+	retryPNG := filepath.Join(workDir, "retry_clean.png")
+	defer os.Remove(retryPNG)
+	for _, rt := range buildCleanRetryOffsets(targetT, probe.Duration) {
+		rT, _, rErr := extractFrameToPNGCoreInDirTracked(workDir, probe, rt, 1.25, filterChain, retryPNG, withPTS, false)
+		if rErr != nil {
+			continue
+		}
+		rb, rdErr := os.ReadFile(retryPNG)
+		if rdErr != nil || len(rb) == 0 {
+			continue
+		}
+		im, _, dErr := image.Decode(bytes.NewReader(rb))
+		if dErr != nil {
+			continue
+		}
+		cand := toNRGBA(im)
+		if !isCorruptConcealedFrame(cand) {
+			return cand, rb, rT, true
+		}
+	}
+	return nil, nil, targetT, false
 }
 
 func extractFrameToPNGCore(probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string, withPTS bool) (float64, error) {
@@ -1643,6 +1916,7 @@ func captureFromTSBytesInternal(
 	var rawPNG []byte
 	modified := false
 	actualSubT := targetT
+	extractedT := targetT
 	if burnSubtitles && sSpec != "" {
 		chainCPU := buildStillFilterChainWithMethod(preset, deintMode, targetW, targetH, false, cpuScaleMethod)
 		var exErr error
@@ -1651,6 +1925,7 @@ func captureFromTSBytesInternal(
 			preWg.Wait()
 			return nil, exErr
 		}
+		extractedT = actualSubT
 		rb, rErr := os.ReadFile(basePNG)
 		if rErr != nil {
 			preWg.Wait()
@@ -1663,18 +1938,48 @@ func captureFromTSBytesInternal(
 		}
 		workImg = toNRGBA(im)
 		rawPNG = rb
+		if isCorruptConcealedFrame(workImg) {
+			if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, targetT, chainCPU, true); ok {
+				logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", actualSubT, cT)
+				workImg, rawPNG, actualSubT, extractedT = cImg, cPNG, cT, cT
+			}
+		}
 	} else {
 		syncAI := useAI && !asyncEnhance && !needAutoFP
 		if syncAI {
 			// Decode at native src resolution for ESRGAN, then resize cleanly to targetW x targetH
 			chainAI := buildStillFilterChain(preset, deintMode, probe.SrcWidth, probe.SrcHeight, true)
-			if err := extractFrameToPNG(probe, targetT, 0.75, chainAI, basePNG); err != nil {
+			gotT, exErr := extractFrameToPNGCoreInDir(tmpWorkDir, probe, targetT, 0.75, chainAI, basePNG, false)
+			if exErr != nil {
 				preWg.Wait()
-				return nil, err
+				return nil, exErr
 			}
+			extractedT = gotT
 			if aiImg, ok := runVulkanESRGANImageWithMethod(baseDir, basePNG, preset, upscaleMethod, upscaleEnabled, targetW, targetH); ok && aiImg != nil {
-				workImg = aiImg
-				modified = true
+				if isCorruptConcealedFrame(aiImg) {
+					retryPNG := filepath.Join(tmpWorkDir, "retry_ai.png")
+					replaced := false
+					for _, rt := range buildCleanRetryOffsets(targetT, probe.Duration) {
+						rT, _, rErr := extractFrameToPNGCoreInDirTracked(tmpWorkDir, probe, rt, 1.25, chainAI, retryPNG, false, false)
+						if rErr != nil {
+							continue
+						}
+						if rAI, rOK := runVulkanESRGANImageWithMethod(baseDir, retryPNG, preset, upscaleMethod, upscaleEnabled, targetW, targetH); rOK && rAI != nil && !isCorruptConcealedFrame(rAI) {
+							logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", extractedT, rT)
+							workImg, modified, extractedT, actualSubT = rAI, true, rT, rT
+							replaced = true
+							break
+						}
+					}
+					_ = os.Remove(retryPNG)
+					if !replaced {
+						syncAI = false
+						useAI = false
+					}
+				} else {
+					workImg = aiImg
+					modified = true
+				}
 			} else {
 				syncAI = false
 				useAI = false
@@ -1693,11 +1998,15 @@ func captureFromTSBytesInternal(
 					preWg.Wait()
 					return nil, exErr
 				}
+				extractedT = actualSubT
 			} else {
-				if err := extractFrameToPNG(probe, targetT, 0.75, chainCPU, basePNG); err != nil {
+				gotT, exErr := extractFrameToPNGCoreInDir(tmpWorkDir, probe, targetT, 0.75, chainCPU, basePNG, false)
+				if exErr != nil {
 					preWg.Wait()
-					return nil, err
+					return nil, exErr
 				}
+				extractedT = gotT
+				actualSubT = gotT
 			}
 			rb, rErr := os.ReadFile(basePNG)
 			if rErr != nil {
@@ -1719,6 +2028,12 @@ func captureFromTSBytesInternal(
 					return nil, dErr
 				}
 				workImg = toNRGBA(im)
+				if isCorruptConcealedFrame(workImg) {
+					if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, targetT, chainCPU, wantExtraSub && sSpec != ""); ok {
+						logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", extractedT, cT)
+						workImg, rawPNG, extractedT, actualSubT, modified = cImg, cPNG, cT, cT, false
+					}
+				}
 			}
 		}
 	}
@@ -2033,7 +2348,7 @@ func captureFromTSBytesInternal(
 
 	if asyncEnhance {
 		keepTmpTS = true
-		enhT := targetT
+		enhT := extractedT
 		if wantExtraSub {
 			enhT = actualSubT
 		}
@@ -2443,7 +2758,30 @@ func exportStillInternal(
 				return nil, err
 			}
 			if aiImg, ok := runVulkanESRGANImageWithMethod(baseDir, basePNG, preset, upscaleMethod, upscaleEnabled, targetW, targetH); ok && aiImg != nil {
-				workImg = aiImg
+				if isCorruptConcealedFrame(aiImg) {
+					retryPNG := filepath.Join(tmpWorkDir, "retry_ai.png")
+					replaced := false
+					for _, rt := range buildCleanRetryOffsets(t, probe.Duration) {
+						rT, _, rErr := extractFrameToPNGCoreInDirTracked(tmpWorkDir, probe, rt, 1.25, chainAI, retryPNG, burnSubtitles, false)
+						if rErr != nil {
+							continue
+						}
+						if rAI, rOK := runVulkanESRGANImageWithMethod(baseDir, retryPNG, preset, upscaleMethod, upscaleEnabled, targetW, targetH); rOK && rAI != nil && !isCorruptConcealedFrame(rAI) {
+							logMsg("[export-guard] Replaced concealed still frame (t=%.3fs -> %.3fs)", actualSubT, rT)
+							workImg, actualSubT = rAI, rT
+							replaced = true
+							break
+						}
+					}
+					_ = os.Remove(retryPNG)
+					if !replaced {
+						syncAI = false
+						useAI = false
+						actualSubT = t
+					}
+				} else {
+					workImg = aiImg
+				}
 			} else {
 				syncAI = false
 				useAI = false
@@ -2514,6 +2852,28 @@ func exportStillInternal(
 					return nil, dErr
 				}
 				workImg = toNRGBA(im)
+				if isCorruptConcealedFrame(workImg) {
+					retryChain := chainCPU
+					if burnedAndCroppedSinglePass {
+						var spFilters []string
+						if aribASS != "" {
+							spFilters = append(spFilters, "ass=sp_arib.ass")
+						}
+						if nicoASS != "" {
+							spFilters = append(spFilters, "ass=sp_nico.ass")
+						}
+						if len(spFilters) > 0 {
+							retryChain = chainCPU + "," + strings.Join(spFilters, ",")
+							if scaledCrop != nil {
+								retryChain += fmt.Sprintf(",crop=%d:%d:%d:%d", scaledCrop.W, scaledCrop.H, scaledCrop.X, scaledCrop.Y)
+							}
+						}
+					}
+					if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, t, retryChain, burnSubtitles && !burnedAndCroppedSinglePass); ok {
+						logMsg("[export-guard] Replaced concealed still frame (t=%.3fs -> %.3fs)", actualSubT, cT)
+						workImg, rawPNG, actualSubT = cImg, cPNG, cT
+					}
+				}
 			}
 		}
 
