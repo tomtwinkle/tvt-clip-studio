@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/zlib"
 	"context"
 	"crypto/sha1"
@@ -9,11 +10,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/adler32"
 	"hash/crc32"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -301,7 +304,10 @@ func vulkanExecutable(baseDir string) (string, string) {
 	return "", ""
 }
 
-const maxPooledPNGRawCap = 32 * 1024 * 1024
+const (
+	maxPooledPNGRawCap    = 32 * 1024 * 1024
+	maxPooledPNGStripeCap = 4 * 1024 * 1024
+)
 
 var (
 	fastPNGZlibPool = sync.Pool{
@@ -313,8 +319,51 @@ var (
 			return zw
 		},
 	}
-	fastPNGRawPool sync.Pool
+	fastPNGFlatePool = sync.Pool{
+		New: func() any {
+			fw, err := flate.NewWriter(io.Discard, flate.HuffmanOnly)
+			if err != nil {
+				return nil
+			}
+			return fw
+		},
+	}
+	fastPNGStripeBufPool sync.Pool
+	fastPNGRawPool       sync.Pool
 )
+
+// adler32Combine merges Adler-32 checksums of contiguous byte slices A and B given len(B) (RFC 1950).
+func adler32Combine(adler1, adler2 uint32, len2 int) uint32 {
+	const mod uint64 = 65521
+	if len2 <= 0 {
+		return adler1
+	}
+	rem := uint64(len2) % mod
+	s1A := uint64(adler1 & 0xffff)
+	s2A := uint64((adler1 >> 16) & 0xffff)
+	s1B := uint64(adler2 & 0xffff)
+	s2B := uint64((adler2 >> 16) & 0xffff)
+	s1 := (s1A + s1B + mod - 1) % mod
+	s2 := (s2A + s2B + rem*((s1A+mod-1)%mod)) % mod
+	return uint32((s2 << 16) | s1)
+}
+
+func appendPNGChunk(dst []byte, typ string, data []byte) []byte {
+	var hdr [8]byte
+	binary.BigEndian.PutUint32(hdr[0:4], uint32(len(data)))
+	copy(hdr[4:8], typ)
+	dst = append(dst, hdr[:]...)
+	if len(data) > 0 {
+		dst = append(dst, data...)
+	}
+	crc := crc32.ChecksumIEEE(hdr[4:8])
+	if len(data) > 0 {
+		crc = crc32.Update(crc, crc32.IEEETable, data)
+	}
+	var cbuf [4]byte
+	binary.BigEndian.PutUint32(cbuf[:], crc)
+	return append(dst, cbuf[:]...)
+}
 
 func writePNGChunk(buf *bytes.Buffer, typ string, data []byte) {
 	var hdr [8]byte
@@ -331,6 +380,63 @@ func writePNGChunk(buf *bytes.Buffer, typ string, data []byte) {
 	var cbuf [4]byte
 	binary.BigEndian.PutUint32(cbuf[:], crc)
 	buf.Write(cbuf[:])
+}
+
+func subFilterRGB24Rows(pix []byte, stride, w, yStart, yEnd, rowBytes int, raw []byte, nonOpaque *atomic.Bool) bool {
+	srcRowLen := w * 4
+	for y := yStart; y < yEnd; y++ {
+		if nonOpaque.Load() {
+			return false
+		}
+		src := pix[y*stride : y*stride+srcRowLen]
+		dOff := y * rowBytes
+		raw[dOff] = 1 // PNG filter type 1 (Sub)
+		dst := raw[dOff+1 : dOff+rowBytes]
+		_ = src[srcRowLen-1]
+		_ = dst[w*3-1]
+		alphaMask := uint32(0xFF000000)
+		var pr, pg, pb byte
+		x, di := 0, 0
+		for ; x+16 <= srcRowLen; x, di = x+16, di+12 {
+			s := src[x : x+16]
+			d := dst[di : di+12]
+			_ = s[15]
+			_ = d[11]
+			p0 := binary.LittleEndian.Uint32(s[0:4])
+			p1 := binary.LittleEndian.Uint32(s[4:8])
+			p2 := binary.LittleEndian.Uint32(s[8:12])
+			p3 := binary.LittleEndian.Uint32(s[12:16])
+			alphaMask &= p0 & p1 & p2 & p3
+
+			r0, g0, b0 := byte(p0), byte(p0>>8), byte(p0>>16)
+			r1, g1, b1 := byte(p1), byte(p1>>8), byte(p1>>16)
+			r2, g2, b2 := byte(p2), byte(p2>>8), byte(p2>>16)
+			r3, g3, b3 := byte(p3), byte(p3>>8), byte(p3>>16)
+
+			dr0, dg0, db0 := r0-pr, g0-pg, b0-pb
+			dr1, dg1, db1 := r1-r0, g1-g0, b1-b0
+			dr2, dg2, db2 := r2-r1, g2-g1, b2-b1
+			dr3, dg3, db3 := r3-r2, g3-g2, b3-b2
+			pr, pg, pb = r3, g3, b3
+
+			binary.LittleEndian.PutUint32(d[0:4], uint32(dr0)|uint32(dg0)<<8|uint32(db0)<<16|uint32(dr1)<<24)
+			binary.LittleEndian.PutUint32(d[4:8], uint32(dg1)|uint32(db1)<<8|uint32(dr2)<<16|uint32(dg2)<<24)
+			binary.LittleEndian.PutUint32(d[8:12], uint32(db2)|uint32(dr3)<<8|uint32(dg3)<<16|uint32(db3)<<24)
+		}
+		for ; x < srcRowLen; x, di = x+4, di+3 {
+			alphaMask &= uint32(src[x+3]) << 24
+			r, g, b := src[x], src[x+1], src[x+2]
+			dst[di] = r - pr
+			dst[di+1] = g - pg
+			dst[di+2] = b - pb
+			pr, pg, pb = r, g, b
+		}
+		if alphaMask != 0xFF000000 {
+			nonOpaque.Store(true)
+			return false
+		}
+	}
+	return true
 }
 
 func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
@@ -362,31 +468,135 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 	}()
 
 	var nonOpaque atomic.Bool
-	srcRowLen := w * 4
-	parallelRows(h, 256, func(yStart, yEnd int) {
-		for y := yStart; y < yEnd; y++ {
-			if nonOpaque.Load() {
-				return
-			}
-			src := pix[y*stride : y*stride+srcRowLen]
-			dOff := y * rowBytes
-			raw[dOff] = 1 // PNG filter type 1 (Sub)
-			dst := raw[dOff+1 : dOff+rowBytes]
-			_ = src[srcRowLen-1]
-			_ = dst[w*3-1]
-			var pr, pg, pb byte
-			for x, di := 0, 0; x < srcRowLen; x, di = x+4, di+3 {
-				if src[x+3] != 255 {
-					nonOpaque.Store(true)
-					return
-				}
-				r, g, b := src[x], src[x+1], src[x+2]
-				dst[di] = r - pr
-				dst[di+1] = g - pg
-				dst[di+2] = b - pb
-				pr, pg, pb = r, g, b
-			}
+	if need >= 256*1024 && h >= 128 && runtime.GOMAXPROCS(0) > 1 {
+		workers := min(8, runtime.GOMAXPROCS(0))
+		if maxByRows := h / 16; maxByRows < workers {
+			workers = maxByRows
 		}
+		if workers >= 2 {
+			var stripeBufs [8]*bytes.Buffer
+			var adlers [8]uint32
+			var stripeLens [8]int
+			var stripeErrs [8]error
+			defer func() {
+				for wi := 0; wi < workers; wi++ {
+					if sb := stripeBufs[wi]; sb != nil && sb.Cap() <= maxPooledPNGStripeCap {
+						sb.Reset()
+						fastPNGStripeBufPool.Put(sb)
+					}
+				}
+			}()
+
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for wi := 0; wi < workers; wi++ {
+				yStart := (wi * h) / workers
+				yEnd := ((wi + 1) * h) / workers
+				go func(idx, ys, ye int) {
+					defer wg.Done()
+					if !subFilterRGB24Rows(pix, stride, w, ys, ye, rowBytes, raw, &nonOpaque) {
+						return
+					}
+					if nonOpaque.Load() {
+						return
+					}
+					stripeRaw := raw[ys*rowBytes : ye*rowBytes]
+					adlers[idx] = adler32.Checksum(stripeRaw)
+					stripeLens[idx] = len(stripeRaw)
+
+					var sb *bytes.Buffer
+					if p := fastPNGStripeBufPool.Get(); p != nil {
+						sb = p.(*bytes.Buffer)
+						sb.Reset()
+					} else {
+						sb = &bytes.Buffer{}
+					}
+					if wantCap := max(4096, len(stripeRaw)/2); sb.Cap() < wantCap {
+						sb.Grow(wantCap)
+					}
+					stripeBufs[idx] = sb
+
+					var fw *flate.Writer
+					if p := fastPNGFlatePool.Get(); p != nil {
+						fw = p.(*flate.Writer)
+						fw.Reset(sb)
+					} else {
+						var err error
+						fw, err = flate.NewWriter(sb, flate.HuffmanOnly)
+						if err != nil {
+							stripeErrs[idx] = err
+							return
+						}
+					}
+					if _, err := fw.Write(stripeRaw); err != nil {
+						stripeErrs[idx] = err
+						fw.Reset(io.Discard)
+						return
+					}
+					if idx < workers-1 {
+						if err := fw.Flush(); err != nil {
+							stripeErrs[idx] = err
+							fw.Reset(io.Discard)
+							return
+						}
+					} else {
+						if err := fw.Close(); err != nil {
+							stripeErrs[idx] = err
+							fw.Reset(io.Discard)
+							return
+						}
+					}
+					fw.Reset(io.Discard)
+					fastPNGFlatePool.Put(fw)
+				}(wi, yStart, yEnd)
+			}
+			wg.Wait()
+
+			if nonOpaque.Load() {
+				return nil, false, nil
+			}
+			for wi := 0; wi < workers; wi++ {
+				if stripeErrs[wi] != nil {
+					return nil, false, stripeErrs[wi]
+				}
+			}
+
+			adler := adlers[0]
+			payloadSum := stripeBufs[0].Len()
+			for wi := 1; wi < workers; wi++ {
+				adler = adler32Combine(adler, adlers[wi], stripeLens[wi])
+				payloadSum += stripeBufs[wi].Len()
+			}
+			idatLen := 2 + payloadSum + 4
+			out := make([]byte, 0, 8+25+12+idatLen+12)
+			out = append(out, 137, 80, 78, 71, 13, 10, 26, 10)
+			var ihdr [13]byte
+			binary.BigEndian.PutUint32(ihdr[0:4], uint32(w))
+			binary.BigEndian.PutUint32(ihdr[4:8], uint32(h))
+			ihdr[8] = 8 // bit depth
+			ihdr[9] = 2 // truecolor RGB (24-bit)
+			out = appendPNGChunk(out, "IHDR", ihdr[:])
+
+			idatLenOff := len(out)
+			out = append(out, 0, 0, 0, 0, 'I', 'D', 'A', 'T', 0x78, 0x01)
+			idatTypeOff := idatLenOff + 4
+			binary.BigEndian.PutUint32(out[idatLenOff:idatTypeOff], uint32(idatLen))
+			for wi := 0; wi < workers; wi++ {
+				out = append(out, stripeBufs[wi].Bytes()...)
+			}
+			var trailer [8]byte
+			binary.BigEndian.PutUint32(trailer[0:4], adler)
+			out = append(out, trailer[0:4]...)
+			crc := crc32.ChecksumIEEE(out[idatTypeOff:])
+			binary.BigEndian.PutUint32(trailer[4:8], crc)
+			out = append(out, trailer[4:8]...)
+			out = append(out, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82)
+			return out, true, nil
+		}
+	}
+
+	parallelRows(h, 256, func(yStart, yEnd int) {
+		subFilterRGB24Rows(pix, stride, w, yStart, yEnd, rowBytes, raw, &nonOpaque)
 	})
 	if nonOpaque.Load() {
 		return nil, false, nil

@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -69,17 +71,91 @@ var nicoColorMap = map[string]string{
 	"black2":         "#666666",
 }
 
-var (
-	reHexColor   = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
-	reSimpleLine = regexp.MustCompile(`^\[?(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[.,](\d{1,3}))?\]?\s+(.+)$`)
-)
+var reSimpleLine = regexp.MustCompile(`^\[?(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[.,](\d{1,3}))?\]?\s+(.+)$`)
+
+func isASCIIHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isHexColor7(s string) bool {
+	if len(s) != 7 || s[0] != '#' {
+		return false
+	}
+	return isASCIIHexDigit(s[1]) && isASCIIHexDigit(s[2]) && isASCIIHexDigit(s[3]) &&
+		isASCIIHexDigit(s[4]) && isASCIIHexDigit(s[5]) && isASCIIHexDigit(s[6])
+}
 
 func parseNicoMail(mail string) (pos, colorHex, size string) {
 	pos = "naka"
 	colorHex = "#FFFFFF"
 	size = "medium"
-	for _, tok := range strings.Fields(strings.ToLower(mail)) {
+	i := 0
+	n := len(mail)
+	var low [16]byte
+	for i < n {
+		for i < n {
+			b := mail[i]
+			if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f' {
+				i++
+				continue
+			}
+			if b >= utf8.RuneSelf {
+				r, sz := utf8.DecodeRuneInString(mail[i:])
+				if unicode.IsSpace(r) {
+					i += sz
+					continue
+				}
+			}
+			break
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		hasNonASCII := false
+		hasUpper := false
+		for i < n {
+			b := mail[i]
+			if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f' {
+				break
+			}
+			if b >= utf8.RuneSelf {
+				r, sz := utf8.DecodeRuneInString(mail[i:])
+				if unicode.IsSpace(r) {
+					break
+				}
+				hasNonASCII = true
+				i += sz
+				continue
+			}
+			if b >= 'A' && b <= 'Z' {
+				hasUpper = true
+			}
+			i++
+		}
+		if hasNonASCII {
+			continue
+		}
+		tokLen := i - start
+		if tokLen <= 0 || tokLen > len(low) {
+			continue
+		}
+		var tok string
+		if !hasUpper {
+			tok = mail[start:i]
+		} else {
+			for k := 0; k < tokLen; k++ {
+				c := mail[start+k]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				low[k] = c
+			}
+			tok = string(low[:tokLen])
+		}
 		switch tok {
+		case "184":
+			// Common anonymous flag; skip map lookup.
 		case "ue", "top":
 			pos = "ue"
 		case "shita", "bottom":
@@ -92,11 +168,56 @@ func parseNicoMail(mail string) (pos, colorHex, size string) {
 			size = "small"
 		case "medium":
 			size = "medium"
+		case "white":
+			colorHex = "#FFFFFF"
+		case "red":
+			colorHex = "#FF0000"
+		case "pink":
+			colorHex = "#FF8080"
+		case "orange":
+			colorHex = "#FFC000"
+		case "yellow":
+			colorHex = "#FFFF00"
+		case "green":
+			colorHex = "#00FF00"
+		case "cyan":
+			colorHex = "#00FFFF"
+		case "blue":
+			colorHex = "#0000FF"
+		case "purple":
+			colorHex = "#C000FF"
+		case "black":
+			colorHex = "#000000"
 		default:
-			if c, ok := nicoColorMap[tok]; ok {
+			if tokLen == 7 && tok[0] == '#' {
+				if isASCIIHexDigit(tok[1]) && isASCIIHexDigit(tok[2]) && isASCIIHexDigit(tok[3]) &&
+					isASCIIHexDigit(tok[4]) && isASCIIHexDigit(tok[5]) && isASCIIHexDigit(tok[6]) {
+					if !hasUpper {
+						var up [7]byte
+						up[0] = '#'
+						for k := 1; k < 7; k++ {
+							c := tok[k]
+							if c >= 'a' && c <= 'f' {
+								c -= 'a' - 'A'
+							}
+							up[k] = c
+						}
+						colorHex = string(up[:])
+					} else {
+						var up [7]byte
+						up[0] = '#'
+						for k := 1; k < 7; k++ {
+							c := low[k]
+							if c >= 'a' && c <= 'f' {
+								c -= 'a' - 'A'
+							}
+							up[k] = c
+						}
+						colorHex = string(up[:])
+					}
+				}
+			} else if c, ok := nicoColorMap[tok]; ok {
 				colorHex = c
-			} else if reHexColor.MatchString(tok) {
-				colorHex = strings.ToUpper(tok)
 			}
 		}
 	}
@@ -244,7 +365,7 @@ func normalizeNicoComments(in []NicoComment) []NicoComment {
 		if c.Pos != "ue" && c.Pos != "shita" {
 			c.Pos = "naka"
 		}
-		if !reHexColor.MatchString(c.Color) {
+		if !isHexColor7(c.Color) {
 			c.Color = "#FFFFFF"
 		}
 		if c.Size != "big" && c.Size != "small" {
@@ -591,6 +712,64 @@ func isChatSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
+func extractNicoChatAttrs(attrs string) (dateStr, usecStr, mailStr string, hasDate, hasUsec, hasMail bool) {
+	i := 0
+	n := len(attrs)
+	for i < n {
+		for i < n && isChatSpace(attrs[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		keyStart := i
+		for i < n && attrs[i] != '=' && !isChatSpace(attrs[i]) {
+			i++
+		}
+		key := attrs[keyStart:i]
+		if i >= n || attrs[i] != '=' {
+			continue
+		}
+		i++ // skip '='
+		if i >= n {
+			break
+		}
+		var val string
+		if attrs[i] == '"' || attrs[i] == '\'' {
+			q := attrs[i]
+			i++
+			valStart := i
+			end := strings.IndexByte(attrs[valStart:], q)
+			if end < 0 {
+				break
+			}
+			val = attrs[valStart : valStart+end]
+			i = valStart + end + 1
+		} else {
+			valStart := i
+			for i < n && !isChatSpace(attrs[i]) {
+				i++
+			}
+			val = attrs[valStart:i]
+		}
+		switch key {
+		case "date":
+			if !hasDate {
+				dateStr, hasDate = val, true
+			}
+		case "date_usec":
+			if !hasUsec {
+				usecStr, hasUsec = val, true
+			}
+		case "mail":
+			if !hasMail {
+				mailStr, hasMail = val, true
+			}
+		}
+	}
+	return dateStr, usecStr, mailStr, hasDate, hasUsec, hasMail
+}
+
 func extractChatAttr(attrs, name string) (string, bool) {
 	needle := name + `="`
 	nlen := len(needle)
@@ -630,10 +809,51 @@ func parseASCIIUint64(s string) (int64, bool) {
 }
 
 func unescapeHTMLFast(s string) string {
-	if strings.IndexByte(s, '&') < 0 {
+	idx := strings.IndexByte(s, '&')
+	if idx < 0 {
 		return s
 	}
-	return html.UnescapeString(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for {
+		b.WriteString(s[last:idx])
+		rest := s[idx:]
+		switch {
+		case strings.HasPrefix(rest, "&amp;"):
+			b.WriteByte('&')
+			last = idx + 5
+		case strings.HasPrefix(rest, "&lt;"):
+			b.WriteByte('<')
+			last = idx + 4
+		case strings.HasPrefix(rest, "&gt;"):
+			b.WriteByte('>')
+			last = idx + 4
+		case strings.HasPrefix(rest, "&quot;"):
+			b.WriteByte('"')
+			last = idx + 6
+		case strings.HasPrefix(rest, "&apos;"):
+			b.WriteByte('\'')
+			last = idx + 6
+		case strings.HasPrefix(rest, "&#39;"):
+			b.WriteByte('\'')
+			last = idx + 5
+		case strings.HasPrefix(rest, "&#10;"):
+			b.WriteByte('\n')
+			last = idx + 5
+		case strings.HasPrefix(rest, "&#13;"):
+			b.WriteByte('\r')
+			last = idx + 5
+		default:
+			return html.UnescapeString(s)
+		}
+		next := strings.IndexByte(s[last:], '&')
+		if next < 0 {
+			b.WriteString(s[last:])
+			return b.String()
+		}
+		idx = last + next
+	}
 }
 
 func forEachChatElement(text string, fn func(attrs, body string)) {
@@ -867,13 +1087,13 @@ func parseNicoChatsChunk(raw []byte) ([]cachedNicoChat, []byte) {
 			parsePart = text[:lastOpen]
 		}
 	}
-	out := make([]cachedNicoChat, 0, min(512, strings.Count(parsePart, "<chat")))
+	out := make([]cachedNicoChat, 0, strings.Count(parsePart, "<chat"))
 	forEachChatElement(parsePart, func(attrs, body string) {
 		txt := strings.TrimSpace(unescapeHTMLFast(body))
 		if txt == "" {
 			return
 		}
-		ds, ok := extractChatAttr(attrs, "date")
+		ds, usStr, ms, ok, okU, okM := extractNicoChatAttrs(attrs)
 		if !ok {
 			return
 		}
@@ -882,11 +1102,11 @@ func parseNicoChatsChunk(raw []byte) ([]cachedNicoChat, []byte) {
 			return
 		}
 		var usInt int64
-		if usStr, okU := extractChatAttr(attrs, "date_usec"); okU {
+		if okU {
 			usInt, _ = parseASCIIUint64(usStr)
 		}
 		mail := ""
-		if ms, okM := extractChatAttr(attrs, "mail"); okM {
+		if okM {
 			mail = unescapeHTMLFast(ms)
 		}
 		pos, col, sz := parseNicoMail(mail)

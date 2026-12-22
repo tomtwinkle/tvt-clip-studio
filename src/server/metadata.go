@@ -9,7 +9,6 @@ import (
 	"image/color"
 	"math"
 	"os"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -412,37 +411,47 @@ type tiffEntry struct {
 }
 
 func writeIFD(entries []tiffEntry, baseOffset uint32, nextIFD uint32) []byte {
-	sort.Slice(entries, func(i, j int) bool { return entries[i].tag < entries[j].tag })
+	for i := 1; i < len(entries); i++ {
+		v := entries[i]
+		j := i - 1
+		for j >= 0 && entries[j].tag > v.tag {
+			entries[j+1] = entries[j]
+			j--
+		}
+		entries[j+1] = v
+	}
 	headerLen := 2 + len(entries)*12 + 4
-	var out bytes.Buffer
-	var extra bytes.Buffer
-
-	_ = binary.Write(&out, binary.LittleEndian, uint16(len(entries)))
-	for _, e := range entries {
-		_ = binary.Write(&out, binary.LittleEndian, e.tag)
-		_ = binary.Write(&out, binary.LittleEndian, e.typ)
-		_ = binary.Write(&out, binary.LittleEndian, e.count)
-		if len(e.data) <= 4 {
-			var padded [4]byte
-			copy(padded[:], e.data)
-			out.Write(padded[:])
-		} else {
-			off := baseOffset + uint32(headerLen) + uint32(extra.Len())
-			_ = binary.Write(&out, binary.LittleEndian, off)
-			extra.Write(e.data)
-			if len(e.data)%2 != 0 {
-				extra.WriteByte(0)
-			}
+	extraLen := 0
+	for i := range entries {
+		if n := len(entries[i].data); n > 4 {
+			extraLen += n + (n & 1)
 		}
 	}
-	_ = binary.Write(&out, binary.LittleEndian, nextIFD)
-	out.Write(extra.Bytes())
-	return out.Bytes()
+	out := make([]byte, headerLen+extraLen)
+	binary.LittleEndian.PutUint16(out[0:2], uint16(len(entries)))
+	pos := 2
+	extraPos := headerLen
+	for _, e := range entries {
+		binary.LittleEndian.PutUint16(out[pos:pos+2], e.tag)
+		binary.LittleEndian.PutUint16(out[pos+2:pos+4], e.typ)
+		binary.LittleEndian.PutUint32(out[pos+4:pos+8], e.count)
+		if len(e.data) <= 4 {
+			copy(out[pos+8:pos+12], e.data)
+		} else {
+			binary.LittleEndian.PutUint32(out[pos+8:pos+12], baseOffset+uint32(extraPos))
+			copy(out[extraPos:], e.data)
+			extraPos += len(e.data) + (len(e.data) & 1)
+		}
+		pos += 12
+	}
+	binary.LittleEndian.PutUint32(out[pos:pos+4], nextIFD)
+	return out
 }
 
 func BuildExifBytes(m StillMetadata) []byte {
 	ascii := func(tag uint16, s string) tiffEntry {
-		b := append([]byte(s), 0)
+		b := make([]byte, len(s)+1)
+		copy(b, s)
 		return tiffEntry{tag: tag, typ: 2, count: uint32(len(b)), data: b}
 	}
 	xp := func(tag uint16, s string) tiffEntry {
@@ -451,7 +460,10 @@ func BuildExifBytes(m StillMetadata) []byte {
 	}
 
 	// TIFF byte order is Little Endian ('I','I'), so EXIF UserComment UNICODE payload must be UTF-16LE.
-	userComment := append([]byte("UNICODE\x00"), encodeUTF16LE(m.Description)...)
+	ucUTF16 := encodeUTF16LE(m.Description)
+	userComment := make([]byte, 8+len(ucUTF16))
+	copy(userComment, "UNICODE\x00")
+	copy(userComment[8:], ucUTF16)
 	subEntries := []tiffEntry{
 		ascii(0x9003, m.ExifDT),
 		ascii(0x9004, m.ExifDT),
@@ -461,11 +473,12 @@ func BuildExifBytes(m StillMetadata) []byte {
 		{tag: 0x9286, typ: 7, count: uint32(len(userComment)), data: userComment},
 	}
 
+	subPtrData := make([]byte, 4)
 	ifd0Entries := []tiffEntry{
 		ascii(0x010E, m.Description),
 		ascii(0x0131, "TVT Clip Studio"),
 		ascii(0x0132, m.ExifDT),
-		{tag: 0x8769, typ: 4, count: 1, data: make([]byte, 4)}, // placeholder
+		{tag: 0x8769, typ: 4, count: 1, data: subPtrData},
 		xp(0x9C9B, m.Title),
 		xp(0x9C9C, m.Description),
 		xp(0x9C9E, strings.Join(m.Keywords, ";")),
@@ -475,32 +488,48 @@ func BuildExifBytes(m StillMetadata) []byte {
 		ifd0Entries = append(ifd0Entries, ascii(0x013B, m.Channel))
 	}
 
-	// First pass IFD0 starting at TIFF offset 8 to find SubIFD offset
-	ifd0Pass1 := writeIFD(ifd0Entries, 8, 0)
-	subOffset := uint32(8 + len(ifd0Pass1))
+	ifd0Len := 2 + len(ifd0Entries)*12 + 4
 	for i := range ifd0Entries {
-		if ifd0Entries[i].tag == 0x8769 {
-			binary.LittleEndian.PutUint32(ifd0Entries[i].data, subOffset)
+		if n := len(ifd0Entries[i].data); n > 4 {
+			ifd0Len += n + (n & 1)
 		}
 	}
+	subOffset := uint32(8 + ifd0Len)
+	binary.LittleEndian.PutUint32(subPtrData, subOffset)
 	ifd0Bytes := writeIFD(ifd0Entries, 8, 0)
 	subBytes := writeIFD(subEntries, subOffset, 0)
 
-	var tiff bytes.Buffer
-	tiff.Write([]byte{'I', 'I', 0x2A, 0x00})
-	_ = binary.Write(&tiff, binary.LittleEndian, uint32(8))
-	tiff.Write(ifd0Bytes)
-	tiff.Write(subBytes)
-	return tiff.Bytes()
+	tiff := make([]byte, 8+len(ifd0Bytes)+len(subBytes))
+	tiff[0] = 'I'
+	tiff[1] = 'I'
+	tiff[2] = 0x2A
+	tiff[3] = 0x00
+	binary.LittleEndian.PutUint32(tiff[4:8], 8)
+	copy(tiff[8:], ifd0Bytes)
+	copy(tiff[8+len(ifd0Bytes):], subBytes)
+	return tiff
 }
 
 func cleanXMLText(s string) string {
+	needsEscape := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
+		return s
+	}
 	var b strings.Builder
-	for _, r := range s {
-		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
 			continue
 		}
-		switch r {
+		switch c {
 		case '&':
 			b.WriteString("&amp;")
 		case '<':
@@ -512,7 +541,7 @@ func cleanXMLText(s string) string {
 		case '\'':
 			b.WriteString("&apos;")
 		default:
-			b.WriteRune(r)
+			b.WriteByte(c)
 		}
 	}
 	return b.String()
@@ -521,22 +550,31 @@ func cleanXMLText(s string) string {
 func BuildXMPBytes(m StillMetadata) []byte {
 	var subj strings.Builder
 	for _, k := range m.Keywords {
-		subj.WriteString("<rdf:li>" + cleanXMLText(k) + "</rdf:li>")
+		subj.WriteString("<rdf:li>")
+		subj.WriteString(cleanXMLText(k))
+		subj.WriteString("</rdf:li>")
 	}
+	subjStr := subj.String()
 	var scenes strings.Builder
 	for _, s := range m.CutTags {
-		scenes.WriteString("<rdf:li>" + cleanXMLText(s) + "</rdf:li>")
+		scenes.WriteString("<rdf:li>")
+		scenes.WriteString(cleanXMLText(s))
+		scenes.WriteString("</rdf:li>")
 	}
+	scenesStr := scenes.String()
 	creator := m.Channel
 	if creator == "" {
 		creator = "TVT Clip Studio"
 	}
-	srcElem := ""
-	if m.Channel != "" {
-		srcElem = "<photoshop:Source>" + cleanXMLText(m.Channel) + "</photoshop:Source>"
-	}
-	xmlStr := "\xef\xbb\xbf" +
-		`<?xpacket begin="` + "\xef\xbb\xbf" + `" id="W5M0MpCehiHzreSzNTczkc9d"?>` +
+	title := cleanXMLText(m.Title)
+	desc := cleanXMLText(m.Description)
+	creatorClean := cleanXMLText(creator)
+	isoDT := cleanXMLText(m.IsoDT)
+	altText := cleanXMLText(m.AltText)
+
+	var buf bytes.Buffer
+	buf.Grow(2048 + len(title)*2 + len(desc)*2 + len(subjStr)*3 + len(scenesStr) + len(altText))
+	buf.WriteString(`<?xpacket begin="` + "\xef\xbb\xbf" + `" id="W5M0MpCehiHzreSzNTczkc9d"?>` +
 		`<x:xmpmeta xmlns:x="adobe:ns:meta/">` +
 		`<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` +
 		`<rdf:Description rdf:about="" ` +
@@ -548,54 +586,82 @@ func BuildXMPBytes(m StillMetadata) []byte {
 		`xmlns:digiKam="http://www.digikam.org/ns/1.0/" ` +
 		`xmlns:tiff="http://ns.adobe.com/tiff/1.0/" ` +
 		`xmlns:exif="http://ns.adobe.com/exif/1.0/">` +
-		`<dc:title><rdf:Alt><rdf:li xml:lang="x-default">` + cleanXMLText(m.Title) + `</rdf:li></rdf:Alt></dc:title>` +
-		`<dc:description><rdf:Alt><rdf:li xml:lang="x-default">` + cleanXMLText(m.Description) + `</rdf:li></rdf:Alt></dc:description>` +
-		`<dc:creator><rdf:Seq><rdf:li>` + cleanXMLText(creator) + `</rdf:li></rdf:Seq></dc:creator>` +
-		`<dc:subject><rdf:Bag>` + subj.String() + `</rdf:Bag></dc:subject>` +
-		`<lr:hierarchicalSubject><rdf:Bag>` + subj.String() + `</rdf:Bag></lr:hierarchicalSubject>` +
-		`<digiKam:TagsList><rdf:Seq>` + subj.String() + `</rdf:Seq></digiKam:TagsList>` +
-		`<tiff:ImageDescription><rdf:Alt><rdf:li xml:lang="x-default">` + cleanXMLText(m.Description) + `</rdf:li></rdf:Alt></tiff:ImageDescription>` +
-		`<exif:DateTimeOriginal>` + cleanXMLText(m.IsoDT) + `</exif:DateTimeOriginal>` +
-		`<xmp:CreateDate>` + cleanXMLText(m.IsoDT) + `</xmp:CreateDate>` +
-		`<xmp:ModifyDate>` + cleanXMLText(m.IsoDT) + `</xmp:ModifyDate>` +
-		`<xmp:CreatorTool>TVT Clip Studio</xmp:CreatorTool>` +
-		`<photoshop:DateCreated>` + cleanXMLText(m.IsoDT) + `</photoshop:DateCreated>` +
-		`<photoshop:Headline>` + cleanXMLText(m.Title) + `</photoshop:Headline>` +
-		srcElem +
-		`<Iptc4xmpCore:Scene><rdf:Bag>` + scenes.String() + `</rdf:Bag></Iptc4xmpCore:Scene>` +
-		`<Iptc4xmpCore:AltTextAccessibility><rdf:Alt><rdf:li xml:lang="x-default">` + cleanXMLText(m.AltText) + `</rdf:li></rdf:Alt></Iptc4xmpCore:AltTextAccessibility>` +
-		`</rdf:Description></rdf:RDF></x:xmpmeta>` +
-		`<?xpacket end="w"?>`
-	// Remove duplicate leading BOM from packet outside PI
-	xmlStr = strings.TrimPrefix(xmlStr, "\xef\xbb\xbf")
-	return []byte(xmlStr)
+		`<dc:title><rdf:Alt><rdf:li xml:lang="x-default">`)
+	buf.WriteString(title)
+	buf.WriteString(`</rdf:li></rdf:Alt></dc:title><dc:description><rdf:Alt><rdf:li xml:lang="x-default">`)
+	buf.WriteString(desc)
+	buf.WriteString(`</rdf:li></rdf:Alt></dc:description><dc:creator><rdf:Seq><rdf:li>`)
+	buf.WriteString(creatorClean)
+	buf.WriteString(`</rdf:li></rdf:Seq></dc:creator><dc:subject><rdf:Bag>`)
+	buf.WriteString(subjStr)
+	buf.WriteString(`</rdf:Bag></dc:subject><lr:hierarchicalSubject><rdf:Bag>`)
+	buf.WriteString(subjStr)
+	buf.WriteString(`</rdf:Bag></lr:hierarchicalSubject><digiKam:TagsList><rdf:Seq>`)
+	buf.WriteString(subjStr)
+	buf.WriteString(`</rdf:Seq></digiKam:TagsList><tiff:ImageDescription><rdf:Alt><rdf:li xml:lang="x-default">`)
+	buf.WriteString(desc)
+	buf.WriteString(`</rdf:li></rdf:Alt></tiff:ImageDescription><exif:DateTimeOriginal>`)
+	buf.WriteString(isoDT)
+	buf.WriteString(`</exif:DateTimeOriginal><xmp:CreateDate>`)
+	buf.WriteString(isoDT)
+	buf.WriteString(`</xmp:CreateDate><xmp:ModifyDate>`)
+	buf.WriteString(isoDT)
+	buf.WriteString(`</xmp:ModifyDate><xmp:CreatorTool>TVT Clip Studio</xmp:CreatorTool><photoshop:DateCreated>`)
+	buf.WriteString(isoDT)
+	buf.WriteString(`</photoshop:DateCreated><photoshop:Headline>`)
+	buf.WriteString(title)
+	buf.WriteString(`</photoshop:Headline>`)
+	if m.Channel != "" {
+		buf.WriteString(`<photoshop:Source>`)
+		buf.WriteString(creatorClean)
+		buf.WriteString(`</photoshop:Source>`)
+	}
+	buf.WriteString(`<Iptc4xmpCore:Scene><rdf:Bag>`)
+	buf.WriteString(scenesStr)
+	buf.WriteString(`</rdf:Bag></Iptc4xmpCore:Scene><Iptc4xmpCore:AltTextAccessibility><rdf:Alt><rdf:li xml:lang="x-default">`)
+	buf.WriteString(altText)
+	buf.WriteString(`</rdf:li></rdf:Alt></Iptc4xmpCore:AltTextAccessibility></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>`)
+	return buf.Bytes()
 }
 
-func makePNGChunk(typ string, data []byte) []byte {
-	out := make([]byte, 12+len(data))
-	binary.BigEndian.PutUint32(out[0:4], uint32(len(data)))
-	copy(out[4:8], typ)
-	if len(data) > 0 {
-		copy(out[8:], data)
-	}
-	crc := crc32.ChecksumIEEE(out[4:8])
-	if len(data) > 0 {
-		crc = crc32.Update(crc, crc32.IEEETable, data)
-	}
-	binary.BigEndian.PutUint32(out[8+len(data):], crc)
-	return out
+func appendPNGITXtBytes(dst []byte, keyword string, text []byte) []byte {
+	dataLen := len(keyword) + 5 + len(text)
+	lenOff := len(dst)
+	var hdr [8]byte
+	binary.BigEndian.PutUint32(hdr[0:4], uint32(dataLen))
+	copy(hdr[4:8], "iTXt")
+	dst = append(dst, hdr[:]...)
+	dst = append(dst, keyword...)
+	dst = append(dst, 0, 0, 0, 0, 0)
+	dst = append(dst, text...)
+	crc := crc32.ChecksumIEEE(dst[lenOff+4:])
+	var cbuf [4]byte
+	binary.BigEndian.PutUint32(cbuf[:], crc)
+	return append(dst, cbuf[:]...)
 }
 
-func makePNGITXt(keyword, text string) []byte {
-	var data bytes.Buffer
-	data.WriteString(keyword)
-	data.WriteByte(0) // NUL separator
-	data.WriteByte(0) // compression flag = 0 (uncompressed)
-	data.WriteByte(0) // compression method = 0
-	data.WriteByte(0) // language tag empty
-	data.WriteByte(0) // translated keyword empty
-	data.WriteString(text)
-	return makePNGChunk("iTXt", data.Bytes())
+func appendPNGITXt(dst []byte, keyword, text string) []byte {
+	dataLen := len(keyword) + 5 + len(text)
+	lenOff := len(dst)
+	var hdr [8]byte
+	binary.BigEndian.PutUint32(hdr[0:4], uint32(dataLen))
+	copy(hdr[4:8], "iTXt")
+	dst = append(dst, hdr[:]...)
+	dst = append(dst, keyword...)
+	dst = append(dst, 0, 0, 0, 0, 0)
+	dst = append(dst, text...)
+	crc := crc32.ChecksumIEEE(dst[lenOff+4:])
+	var cbuf [4]byte
+	binary.BigEndian.PutUint32(cbuf[:], crc)
+	return append(dst, cbuf[:]...)
+}
+
+func isStrippedPNGMetaKeyword(kw []byte) bool {
+	switch string(kw) {
+	case "XML:com.adobe.xmp", "Title", "Description", "Comment", "Keywords", "Author", "Creation Time", "Software":
+		return true
+	}
+	return false
 }
 
 func EmbedPNGMetadata(pngBytes []byte, m StillMetadata) []byte {
@@ -604,62 +670,62 @@ func EmbedPNGMetadata(pngBytes []byte, m StillMetadata) []byte {
 		return pngBytes
 	}
 	exifBytes := BuildExifBytes(m)
-	xmpStr := string(BuildXMPBytes(m))
+	xmpBytes := BuildXMPBytes(m)
 	author := m.Channel
 	if author == "" {
 		author = "TVT Clip Studio"
 	}
-	var metaChunks bytes.Buffer
-	metaChunks.Write(makePNGChunk("eXIf", exifBytes))
-	metaChunks.Write(makePNGITXt("XML:com.adobe.xmp", xmpStr))
-	metaChunks.Write(makePNGITXt("Title", m.Title))
-	metaChunks.Write(makePNGITXt("Description", m.Description))
-	metaChunks.Write(makePNGITXt("Comment", m.Description))
-	metaChunks.Write(makePNGITXt("Keywords", strings.Join(m.Keywords, ", ")))
-	metaChunks.Write(makePNGITXt("Author", author))
-	metaChunks.Write(makePNGITXt("Creation Time", m.IsoDT))
-	metaChunks.Write(makePNGITXt("Software", "TVT Clip Studio"))
+	keywords := strings.Join(m.Keywords, ", ")
 
-	// Rebuild cleanly keeping existing chunks (stripping prior eXIf/Title/Description/Comment/Keywords/Author/Creation Time/Software/XML:com.adobe.xmp) and inserting before IDAT
-	var out bytes.Buffer
-	out.Grow(len(pngBytes) + metaChunks.Len())
-	out.Write(sig)
+	metaEst := len(exifBytes) + len(xmpBytes) + len(m.Title) + len(m.Description)*2 + len(keywords) + len(author) + len(m.IsoDT) + 320
+	// Rebuild cleanly keeping existing chunks (stripping prior managed metadata chunks) and inserting before IDAT.
+	out := make([]byte, 0, len(pngBytes)+metaEst)
+	out = append(out, sig...)
 	pos := 8
 	inserted := false
 	for pos+12 <= len(pngBytes) {
 		clen := int(binary.BigEndian.Uint32(pngBytes[pos : pos+4]))
-		ctyp := string(pngBytes[pos+4 : pos+8])
+		ctypBytes := pngBytes[pos+4 : pos+8]
 		end := pos + 12 + clen
 		if end > len(pngBytes) {
 			return pngBytes
 		}
-		if ctyp == "IDAT" && !inserted {
-			out.Write(metaChunks.Bytes())
+		if !inserted && ctypBytes[0] == 'I' && ctypBytes[1] == 'D' && ctypBytes[2] == 'A' && ctypBytes[3] == 'T' {
+			out = appendPNGChunk(out, "eXIf", exifBytes)
+			out = appendPNGITXtBytes(out, "XML:com.adobe.xmp", xmpBytes)
+			out = appendPNGITXt(out, "Title", m.Title)
+			out = appendPNGITXt(out, "Description", m.Description)
+			out = appendPNGITXt(out, "Comment", m.Description)
+			out = appendPNGITXt(out, "Keywords", keywords)
+			out = appendPNGITXt(out, "Author", author)
+			out = appendPNGITXt(out, "Creation Time", m.IsoDT)
+			out = appendPNGITXt(out, "Software", "TVT Clip Studio")
 			inserted = true
 		}
-		if ctyp == "eXIf" {
+		if ctypBytes[0] == 'e' && ctypBytes[1] == 'X' && ctypBytes[2] == 'I' && ctypBytes[3] == 'f' {
 			pos = end
 			continue
 		}
-		if ctyp == "iTXt" || ctyp == "tEXt" {
+		if (ctypBytes[0] == 'i' || ctypBytes[0] == 't') &&
+			((ctypBytes[0] == 'i' && ctypBytes[1] == 'T' && ctypBytes[2] == 'X' && ctypBytes[3] == 't') ||
+				(ctypBytes[0] == 't' && ctypBytes[1] == 'E' && ctypBytes[2] == 'X' && ctypBytes[3] == 't')) {
 			payload := pngBytes[pos+8 : pos+8+clen]
 			kwBytes := payload
 			if nul := bytes.IndexByte(payload, 0); nul >= 0 {
 				kwBytes = payload[:nul]
 			}
-			kw := string(kwBytes)
-			if kw == "XML:com.adobe.xmp" || kw == "Title" || kw == "Description" || kw == "Comment" || kw == "Keywords" || kw == "Author" || kw == "Creation Time" || kw == "Software" {
+			if isStrippedPNGMetaKeyword(kwBytes) {
 				pos = end
 				continue
 			}
 		}
-		out.Write(pngBytes[pos:end])
+		out = append(out, pngBytes[pos:end]...)
 		pos = end
 	}
 	if !inserted {
 		return pngBytes
 	}
-	return out.Bytes()
+	return out
 }
 
 func truncateUTF8(s string, maxBytes int) []byte {

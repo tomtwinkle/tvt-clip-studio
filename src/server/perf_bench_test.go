@@ -2,12 +2,19 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"hash/adler32"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/png"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -278,6 +285,29 @@ func BenchmarkEmbedPNGMetadata_1080p(b *testing.B) {
 	}
 }
 
+func makeSyntheticPCM(nSamples int) []byte {
+	pcm := make([]byte, nSamples*2)
+	for i := 0; i < nSamples; i++ {
+		v := math.Sin(float64(i)*0.037) * math.Cos(float64(i)*0.0013) * 28000.0
+		if i%997 == 0 {
+			v = -32768.0
+		}
+		binary.LittleEndian.PutUint16(pcm[i*2:i*2+2], uint16(int16(v)))
+	}
+	return pcm
+}
+
+func BenchmarkComputeWaveformPeaks(b *testing.B) {
+	pcm := makeSyntheticPCM(300 * 4000) // 300s @ 4000 Hz (2.4 MB)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		peaks := computeWaveformPeaksFromPCM(pcm, 300)
+		if len(peaks) != 300 {
+			b.Fatalf("got %d peaks", len(peaks))
+		}
+	}
+}
+
 func assertImagesEqualNRGBA(t *testing.T, label string, got, want *image.NRGBA) {
 	t.Helper()
 	if !got.Bounds().Eq(want.Bounds()) {
@@ -538,5 +568,359 @@ func TestPureGoFFTAndPhaseCorrAndParsers(t *testing.T) {
 	}
 	if math.Abs(win[0].TimeSec-2.5) > 1e-6 {
 		t.Fatalf("win[0].TimeSec = %.6f, want 2.5", win[0].TimeSec)
+	}
+}
+
+func TestRound2PureGoOptimizations(t *testing.T) {
+	// 1. adler32Combine exactness across boundary lengths including > 65521 and s1A == 0.
+	base := make([]byte, 160000)
+	for i := range base {
+		base[i] = byte((i*37 + 13) & 0xFF)
+	}
+	splits := []int{0, 1, 17, 5552, 65520, 65521, 65522, 70000, len(base)}
+	for _, s := range splits {
+		a := base[:s]
+		b := base[s:]
+		got := adler32Combine(adler32.Checksum(a), adler32.Checksum(b), len(b))
+		want := adler32.Checksum(base)
+		if got != want {
+			t.Fatalf("adler32Combine split=%d got=0x%08x want=0x%08x", s, got, want)
+		}
+	}
+	// Crafted buffer where s1A == 0 (sum(A) == 65520 mod 65521, so 1+sum == 0 mod 65521).
+	zeroS1 := make([]byte, 257)
+	for i := 0; i < 256; i++ {
+		zeroS1[i] = 255
+	}
+	zeroS1[256] = 240 // 256*255 + 240 = 65520
+	if adler32.Checksum(zeroS1)&0xffff != 0 {
+		t.Fatalf("crafted zeroS1 checksum low 16 bits = %d, want 0", adler32.Checksum(zeroS1)&0xffff)
+	}
+	suffix := []byte("hello-adler-combine-edge-case")
+	joined := append(append([]byte(nil), zeroS1...), suffix...)
+	gotEdge := adler32Combine(adler32.Checksum(zeroS1), adler32.Checksum(suffix), len(suffix))
+	wantEdge := adler32.Checksum(joined)
+	if gotEdge != wantEdge {
+		t.Fatalf("adler32Combine s1A==0 got=0x%08x want=0x%08x", gotEdge, wantEdge)
+	}
+
+	// 2. Parallel encodePNGFast roundtrip (1080p, odd dims above threshold, non-opaque fallback, concurrency, optional ffmpeg check).
+	for _, sz := range []struct{ w, h, seed int }{
+		{1920, 1080, 21},
+		{777, 333, 22},
+	} {
+		im := makeSyntheticNRGBA(sz.w, sz.h, sz.seed)
+		raw, err := encodePNGFast(im)
+		if err != nil {
+			t.Fatalf("encodePNGFast %dx%d err: %v", sz.w, sz.h, err)
+		}
+		dec, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("png.Decode %dx%d err: %v", sz.w, sz.h, err)
+		}
+		assertImagesEqualNRGBA(t, fmt.Sprintf("parallel-png-%dx%d", sz.w, sz.h), toNRGBA(dec), im)
+		if sz.w == 1920 && sz.h == 1080 {
+			if ffmpegPath, lookErr := exec.LookPath("ffmpeg"); lookErr == nil {
+				tmpPath := filepath.Join(t.TempDir(), "parallel_1080p.png")
+				if wErr := os.WriteFile(tmpPath, raw, 0600); wErr != nil {
+					t.Fatalf("write tmp png err: %v", wErr)
+				}
+				cmd := exec.Command(ffmpegPath, "-v", "error", "-i", tmpPath, "-f", "null", "-")
+				out, cErr := cmd.CombinedOutput()
+				if cErr != nil || len(bytes.TrimSpace(out)) > 0 {
+					t.Fatalf("ffmpeg validation failed: err=%v out=%q", cErr, string(out))
+				}
+			}
+		}
+	}
+	nonOp := makeSyntheticNRGBA(777, 333, 23)
+	nonOp.SetNRGBA(776, 332, color.NRGBA{R: 10, G: 20, B: 30, A: 200})
+	rawNonOp, err := encodePNGFast(nonOp)
+	if err != nil {
+		t.Fatalf("encodePNGFast parallel non-opaque err: %v", err)
+	}
+	decNonOp, err := png.Decode(bytes.NewReader(rawNonOp))
+	if err != nil {
+		t.Fatalf("png.Decode parallel non-opaque err: %v", err)
+	}
+	assertImagesEqualNRGBA(t, "parallel-png-non-opaque", toNRGBA(decNonOp), nonOp)
+
+	var pngWG sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		pngWG.Add(1)
+		go func(seed int) {
+			defer pngWG.Done()
+			im := makeSyntheticNRGBA(640, 360, seed)
+			for k := 0; k < 3; k++ {
+				raw, e := encodePNGFast(im)
+				if e != nil {
+					t.Errorf("concurrent parallel encode err: %v", e)
+					return
+				}
+				dec, e := png.Decode(bytes.NewReader(raw))
+				if e != nil {
+					t.Errorf("concurrent parallel decode err: %v", e)
+					return
+				}
+				if !dec.Bounds().Eq(im.Bounds()) {
+					t.Errorf("concurrent parallel bounds mismatch: %v vs %v", dec.Bounds(), im.Bounds())
+					return
+				}
+			}
+		}(30 + g)
+	}
+	pngWG.Wait()
+
+	// 3. toNRGBA 4:2:0 paired-row exact match on parallel-sized even, odd, and odd-origin sub-images.
+	for _, sz := range []struct{ w, h int }{{260, 270}, {261, 271}} {
+		src := makeSyntheticYCbCr(sz.w, sz.h, image.YCbCrSubsampleRatio420)
+		want := image.NewNRGBA(image.Rect(0, 0, sz.w, sz.h))
+		draw.Draw(want, want.Bounds(), src, src.Bounds().Min, draw.Src)
+		got := toNRGBA(src)
+		assertImagesEqualNRGBA(t, fmt.Sprintf("ycbcr420-paired-%dx%d", sz.w, sz.h), got, want)
+	}
+	subBase := makeSyntheticYCbCr(280, 290, image.YCbCrSubsampleRatio420)
+	subOdd := subBase.SubImage(image.Rect(3, 5, 273, 281)).(*image.YCbCr)
+	wantSub := image.NewNRGBA(image.Rect(0, 0, subOdd.Bounds().Dx(), subOdd.Bounds().Dy()))
+	draw.Draw(wantSub, wantSub.Bounds(), subOdd, subOdd.Bounds().Min, draw.Src)
+	assertImagesEqualNRGBA(t, "ycbcr420-odd-sub", toNRGBA(subOdd), wantSub)
+
+	// 4. medianUpperFloat32 exhaustive permutation check for n=3..6 plus n=7..16.
+	var checkPerms func(n int)
+	checkPerms = func(n int) {
+		arr := make([]float32, n)
+		for i := range arr {
+			arr[i] = float32(i*3 - n)
+		}
+		var perm func(k int)
+		perm = func(k int) {
+			if k == n {
+				cp1 := append([]float32(nil), arr...)
+				got := medianUpperFloat32(cp1)
+				cp2 := append([]float32(nil), arr...)
+				sort.Slice(cp2, func(i, j int) bool { return cp2[i] < cp2[j] })
+				want := cp2[n/2]
+				if got != want {
+					t.Fatalf("medianUpperFloat32(%v) = %v, want %v", arr, got, want)
+				}
+				return
+			}
+			for i := k; i < n; i++ {
+				arr[k], arr[i] = arr[i], arr[k]
+				perm(k + 1)
+				arr[k], arr[i] = arr[i], arr[k]
+			}
+		}
+		perm(0)
+	}
+	for n := 3; n <= 6; n++ {
+		checkPerms(n)
+	}
+	for n := 7; n <= 16; n++ {
+		arr := make([]float32, n)
+		for i := range arr {
+			arr[i] = float32(((i*17 + n*7) % 23) - 11)
+		}
+		cp1 := append([]float32(nil), arr...)
+		cp2 := append([]float32(nil), arr...)
+		sort.Slice(cp2, func(i, j int) bool { return cp2[i] < cp2[j] })
+		if got, want := medianUpperFloat32(cp1), cp2[n/2]; got != want {
+			t.Fatalf("medianUpperFloat32 n=%d got=%v want=%v", n, got, want)
+		}
+	}
+
+	// 5. Radix-4 + odd-power-of-2 fft1D/fft2D accuracy vs naive DFT and roundtrip.
+	for _, n := range []int{2, 4, 8, 16, 32, 64, 128, 256, 512} {
+		orig := make([]complex128, n)
+		for i := range orig {
+			orig[i] = complex(math.Sin(float64(i)*0.31+0.2), math.Cos(float64(i)*0.19-0.4))
+		}
+		buf := append([]complex128(nil), orig...)
+		fft1D(buf, false)
+		if n == 8 || n == 16 || n == 32 {
+			var maxDFTErr float64
+			for k := 0; k < n; k++ {
+				var sum complex128
+				for j := 0; j < n; j++ {
+					ang := -2.0 * math.Pi * float64(k*j) / float64(n)
+					s, c := math.Sincos(ang)
+					sum += orig[j] * complex(c, s)
+				}
+				d := max(math.Abs(real(buf[k])-real(sum)), math.Abs(imag(buf[k])-imag(sum)))
+				if d > maxDFTErr {
+					maxDFTErr = d
+				}
+			}
+			if maxDFTErr > 1e-9 {
+				t.Fatalf("fft1D n=%d vs DFT maxErr=%g, want < 1e-9", n, maxDFTErr)
+			}
+		}
+		fft1D(buf, true)
+		var maxRT float64
+		for i := range orig {
+			d := max(math.Abs(real(buf[i])-real(orig[i])), math.Abs(imag(buf[i])-imag(orig[i])))
+			if d > maxRT {
+				maxRT = d
+			}
+		}
+		if maxRT > 1e-9 {
+			t.Fatalf("fft1D n=%d roundtrip maxErr=%g, want < 1e-9", n, maxRT)
+		}
+	}
+
+	// 6. parseNicoMail & unescapeHTMLFast edge cases.
+	mailCases := []struct {
+		in             string
+		pos, col, size string
+	}{
+		{"184 WHITE MEDIUM", "naka", "#FFFFFF", "medium"},
+		{"Ue\u3000#a1b2c3\tBig", "ue", "#A1B2C3", "big"},
+		{"SHITA yellow2 small unknownLongCommandToken", "shita", "#999900", "small"},
+		{"top #12345z", "ue", "#FFFFFF", "medium"},
+		{"bottom  orange2  184", "shita", "#FF6600", "medium"},
+	}
+	for _, tc := range mailCases {
+		p, c, s := parseNicoMail(tc.in)
+		if p != tc.pos || c != tc.col || s != tc.size {
+			t.Fatalf("parseNicoMail(%q) = (%q,%q,%q), want (%q,%q,%q)", tc.in, p, c, s, tc.pos, tc.col, tc.size)
+		}
+	}
+	escCases := [][2]string{
+		{"plain text", "plain text"},
+		{"a &amp; b &lt; c &gt; d &quot;e&quot; &apos;f&apos; &#39;g&#39;", "a & b < c > d \"e\" 'f' 'g'"},
+		{"line1&#10;line2&#13;end", "line1\nline2\rend"},
+		{"mix &amp; &nbsp; &#x3042;", "mix & \u00a0 あ"},
+	}
+	for _, tc := range escCases {
+		if got := unescapeHTMLFast(tc[0]); got != tc[1] {
+			t.Fatalf("unescapeHTMLFast(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+	attrCases := []struct {
+		in            string
+		date, us, ml  string
+		hD, hU, hM    bool
+	}{
+		{`mydate="999" date="1765000010" date_usec="123" mail="184 white"`, "1765000010", "123", "184 white", true, true, true},
+		{`flag date='1765000020' mail='ue #a1b2c3'`, "1765000020", "", "ue #a1b2c3", true, false, true},
+		{`thread="1" xdate="2" no="3"`, "", "", "", false, false, false},
+		{`date="100" date="200" mail=""`, "100", "", "", true, false, true},
+	}
+	for _, tc := range attrCases {
+		gd, gu, gm, hd, hu, hm := extractNicoChatAttrs(tc.in)
+		if gd != tc.date || gu != tc.us || gm != tc.ml || hd != tc.hD || hu != tc.hU || hm != tc.hM {
+			t.Fatalf("extractNicoChatAttrs(%q) = (%q,%q,%q,%v,%v,%v), want (%q,%q,%q,%v,%v,%v)",
+				tc.in, gd, gu, gm, hd, hu, hm, tc.date, tc.us, tc.ml, tc.hD, tc.hU, tc.hM)
+		}
+	}
+
+	// 7. computeWaveformPeaksFromPCM vs exact sorted p95 reference, silence, -32768 peak, and short input.
+	pcm := makeSyntheticPCM(300 * 400)
+	gotPeaks := computeWaveformPeaksFromPCM(pcm, 300)
+	if len(gotPeaks) != 300 {
+		t.Fatalf("got %d peaks, want 300", len(gotPeaks))
+	}
+	binSize := 400
+	refRaw := make([]float64, 300)
+	refMax := 0.0
+	vals := make([]float64, binSize)
+	for b := 0; b < 300; b++ {
+		base := b * binSize * 2
+		for j := 0; j < binSize; j++ {
+			s := int16(binary.LittleEndian.Uint16(pcm[base+j*2 : base+j*2+2]))
+			vals[j] = math.Abs(float64(s)) / 32768.0
+		}
+		sort.Float64s(vals)
+		pv := vals[int(float64(binSize-1)*0.95)]
+		refRaw[b] = pv
+		if pv > refMax {
+			refMax = pv
+		}
+	}
+	for b := 0; b < 300; b++ {
+		want := math.Round(min(1.0, refRaw[b]/refMax)*1000) / 1000
+		if diff := math.Abs(gotPeaks[b] - want); diff > 0.002 {
+			t.Fatalf("waveform bin %d got=%.4f want=%.4f diff=%.4f", b, gotPeaks[b], want, diff)
+		}
+	}
+	silent := make([]byte, 600*2)
+	for i, v := range computeWaveformPeaksFromPCM(silent, 10) {
+		if v != 0 {
+			t.Fatalf("silent bin %d = %v, want 0", i, v)
+		}
+	}
+	minSample := make([]byte, 200*2)
+	binary.LittleEndian.PutUint16(minSample[0:2], 0x8000) // -32768
+	if got := computeWaveformPeaksFromPCM(minSample, 1); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("single -32768 out of 200 samples p95 got=%v, want [0]", got)
+	}
+	allMin := make([]byte, 100*2)
+	for i := 0; i < 100; i++ {
+		binary.LittleEndian.PutUint16(allMin[i*2:i*2+2], 0x8000)
+	}
+	if got := computeWaveformPeaksFromPCM(allMin, 1); len(got) != 1 || got[0] != 1.0 {
+		t.Fatalf("all -32768 got=%v, want [1]", got)
+	}
+	shortPCM := makeSyntheticPCM(5)
+	if got := computeWaveformPeaksFromPCM(shortPCM, 20); len(got) != 5 {
+		t.Fatalf("short PCM len=%d, want 5", len(got))
+	}
+
+	// 8. EmbedPNGMetadata structural, CRC32, EXIF, XMP, and iTXt integrity check.
+	imMeta := makeSyntheticNRGBA(64, 48, 41)
+	rawMeta, err := encodePNGFast(imMeta)
+	if err != nil {
+		t.Fatalf("encodePNGFast meta err: %v", err)
+	}
+	dt := time.Date(2026, 12, 1, 21, 0, 0, 0, time.Local)
+	si := SceneInfo{CutType: "通常カット", VisualTags: []string{"アニメ", "風景"}}
+	meta := BuildStillMetadata("SampleTV", "Sample Show & <01>", dt, 64, 48, &si, "bright \"sky\" & clouds", []string{"scene", "tag'2"}, nil, false, "")
+	embedded := EmbedPNGMetadata(rawMeta, meta)
+	if _, err := png.Decode(bytes.NewReader(embedded)); err != nil {
+		t.Fatalf("png.Decode embedded failed: %v", err)
+	}
+	var gotExif []byte
+	var gotXMP string
+	gotITXt := map[string]string{}
+	pos := 8
+	for pos+12 <= len(embedded) {
+		clen := int(binary.BigEndian.Uint32(embedded[pos : pos+4]))
+		ctyp := string(embedded[pos+4 : pos+8])
+		data := embedded[pos+8 : pos+8+clen]
+		wantCRC := binary.BigEndian.Uint32(embedded[pos+8+clen : pos+12+clen])
+		gotCRC := crc32.ChecksumIEEE(embedded[pos+4 : pos+8+clen])
+		if gotCRC != wantCRC {
+			t.Fatalf("chunk %s CRC mismatch: got=0x%08x want=0x%08x", ctyp, gotCRC, wantCRC)
+		}
+		switch ctyp {
+		case "eXIf":
+			gotExif = data
+		case "iTXt":
+			if nul := bytes.IndexByte(data, 0); nul >= 0 && nul+5 <= len(data) {
+				kw := string(data[:nul])
+				txt := string(data[nul+5:])
+				if kw == "XML:com.adobe.xmp" {
+					gotXMP = txt
+				} else {
+					gotITXt[kw] = txt
+				}
+			}
+		}
+		pos += 12 + clen
+	}
+	if len(gotExif) < 16 || string(gotExif[:4]) != "II\x2a\x00" || binary.LittleEndian.Uint32(gotExif[4:8]) != 8 {
+		t.Fatalf("invalid eXIf TIFF header: %x", gotExif[:min(8, len(gotExif))])
+	}
+	title, desc, scene, isoDT, subs := parseXMPPacketFields(gotXMP)
+	if title != meta.Title || !strings.Contains(desc, `bright "sky" & clouds`) || scene != meta.CutTags[0] || isoDT != meta.IsoDT || len(subs) == 0 {
+		t.Fatalf("XMP readback mismatch: title=%q (want %q) desc=%q scene=%q (want %q) isoDT=%q subs=%v", title, meta.Title, desc, scene, meta.CutTags[0], isoDT, subs)
+	}
+	if gotITXt["Title"] != meta.Title || gotITXt["Author"] != "SampleTV" || gotITXt["Software"] != "TVT Clip Studio" {
+		t.Fatalf("iTXt readback mismatch: %+v", gotITXt)
+	}
+	// Re-embedding must remain idempotent in chunk size.
+	reembedded := EmbedPNGMetadata(embedded, meta)
+	if len(reembedded) != len(embedded) {
+		t.Fatalf("re-embed changed size: %d vs %d", len(reembedded), len(embedded))
 	}
 }

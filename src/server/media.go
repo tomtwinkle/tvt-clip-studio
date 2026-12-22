@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -2203,6 +2202,86 @@ type WaveformResult struct {
 	OffsetSec float64   `json:"offsetSec"`
 }
 
+func computeWaveformPeaksFromPCM(pcmBytes []byte, numBins int) []float64 {
+	if numBins <= 0 {
+		return []float64{}
+	}
+	nSamples := len(pcmBytes) / 2
+	peaks := make([]float64, 0, numBins)
+	if nSamples >= numBins {
+		binSize := nSamples / numBins
+		rawPeaks := make([]float64, numBins)
+		maxP := 0.0
+		p95Idx := int(float64(binSize-1) * 0.95)
+		needFromTop := binSize - p95Idx
+		var hist [1025]int
+		for b := 0; b < numBins; b++ {
+			clear(hist[:])
+			base := b * binSize * 2
+			seg := pcmBytes[base : base+binSize*2]
+			_ = seg[len(seg)-1]
+			for j := 0; j < binSize; j++ {
+				s := int(int16(binary.LittleEndian.Uint16(seg[j*2 : j*2+2])))
+				if s < 0 {
+					s = -s
+				}
+				hist[s>>5]++
+			}
+			rem := needFromTop
+			bucket := 0
+			for k := 1024; k >= 0; k-- {
+				rem -= hist[k]
+				if rem <= 0 {
+					bucket = k
+					break
+				}
+			}
+			var pv float64
+			if bucket == 0 {
+				pv = 0.0
+			} else if bucket == 1024 {
+				pv = 1.0
+			} else {
+				pv = float64(bucket*32+16) / 32768.0
+			}
+			rawPeaks[b] = pv
+			if pv > maxP {
+				maxP = pv
+			}
+		}
+		for _, pv := range rawPeaks {
+			if maxP > 1e-6 {
+				pv = pv / maxP
+			}
+			if pv > 1.0 {
+				pv = 1.0
+			}
+			peaks = append(peaks, math.Round(pv*1000)/1000)
+		}
+		return peaks
+	}
+	if nSamples > 0 {
+		step := max(1, nSamples/numBins)
+		maxP := 0.0
+		var raw []float64
+		for i := 0; i < nSamples && len(raw) < numBins; i += step {
+			s := int16(binary.LittleEndian.Uint16(pcmBytes[i*2 : i*2+2]))
+			v := math.Abs(float64(s)) / 32768.0
+			raw = append(raw, v)
+			if v > maxP {
+				maxP = v
+			}
+		}
+		for _, pv := range raw {
+			if maxP > 1e-6 {
+				pv = pv / maxP
+			}
+			peaks = append(peaks, math.Round(pv*1000)/1000)
+		}
+	}
+	return peaks
+}
+
 func ExtractAudioAndWaveform(p MediaProbe, audioOutPath, waveOutPath string, numBins int) WaveformResult {
 	_ = os.MkdirAll(filepath.Dir(audioOutPath), 0755)
 	_ = os.MkdirAll(filepath.Dir(waveOutPath), 0755)
@@ -2252,57 +2331,7 @@ func ExtractAudioAndWaveform(p MediaProbe, audioOutPath, waveOutPath string, num
 	err := cmd.Run()
 	if err == nil {
 		if info, stErr := os.Stat(tmpM4a); stErr == nil && info.Size() > 256 {
-			pcmBytes := stdout.Bytes()
-			nSamples := len(pcmBytes) / 2
-			peaks := make([]float64, 0, numBins)
-			if nSamples >= numBins {
-				binSize := nSamples / numBins
-				rawPeaks := make([]float64, numBins)
-				maxP := 0.0
-				vals := make([]float64, binSize)
-				for b := 0; b < numBins; b++ {
-					base := b * binSize * 2
-					for j := 0; j < binSize; j++ {
-						s := int16(binary.LittleEndian.Uint16(pcmBytes[base+j*2 : base+j*2+2]))
-						v := math.Abs(float64(s)) / 32768.0
-						vals[j] = v
-					}
-					sort.Float64s(vals)
-					p95Idx := int(float64(len(vals)-1) * 0.95)
-					pv := vals[p95Idx]
-					rawPeaks[b] = pv
-					if pv > maxP {
-						maxP = pv
-					}
-				}
-				for _, pv := range rawPeaks {
-					if maxP > 1e-6 {
-						pv = pv / maxP
-					}
-					if pv > 1.0 {
-						pv = 1.0
-					}
-					peaks = append(peaks, math.Round(pv*1000)/1000)
-				}
-			} else if nSamples > 0 {
-				step := max(1, nSamples/numBins)
-				maxP := 0.0
-				var raw []float64
-				for i := 0; i < nSamples && len(raw) < numBins; i += step {
-					s := int16(binary.LittleEndian.Uint16(pcmBytes[i*2 : i*2+2]))
-					v := math.Abs(float64(s)) / 32768.0
-					raw = append(raw, v)
-					if v > maxP {
-						maxP = v
-					}
-				}
-				for _, pv := range raw {
-					if maxP > 1e-6 {
-						pv = pv / maxP
-					}
-					peaks = append(peaks, math.Round(pv*1000)/1000)
-				}
-			}
+			peaks := computeWaveformPeaksFromPCM(stdout.Bytes(), numBins)
 			_ = os.Rename(tmpM4a, audioOutPath)
 			res := WaveformResult{
 				HasAudio:  true,

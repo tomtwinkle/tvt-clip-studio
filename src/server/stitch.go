@@ -6,7 +6,6 @@ import (
 	"image"
 	"image/draw"
 	"math"
-	"math/cmplx"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -57,127 +56,319 @@ func nextPow2(n int) int {
 }
 
 type fftPlan struct {
-	n      int
-	bitRev []int
-	fwd    [][]complex128
-	inv    [][]complex128
+	n         int
+	swapPairs [][2]int
+	r4Fwd     [][][3]complex128 // stages size = 16, 64, ...
+	r4Inv     [][][3]complex128
+	hasOddR2  bool
+	lastR2Fwd []complex128
+	lastR2Inv []complex128
 }
 
-var fftPlanCache sync.Map // map[int]*fftPlan
+var (
+	fftPlanCache      sync.Map // map[int]*fftPlan
+	fftComplexBufPool sync.Pool
+)
+
+const maxPooledFFTComplexCap = 2 * 1024 * 1024
 
 func getFFTPlan(n int) *fftPlan {
 	if v, ok := fftPlanCache.Load(n); ok {
 		return v.(*fftPlan)
 	}
-	bitRev := make([]int, n)
+	var swapPairs [][2]int
 	for i, j := 1, 0; i < n; i++ {
 		bit := n >> 1
 		for ; j&bit != 0; bit >>= 1 {
 			j ^= bit
 		}
 		j ^= bit
-		bitRev[i] = j
-	}
-	var fwd, inv [][]complex128
-	for size := 2; size <= n; size <<= 1 {
-		half := size >> 1
-		tf := make([]complex128, half)
-		ti := make([]complex128, half)
-		invSize := 2.0 * math.Pi / float64(size)
-		for k := 0; k < half; k++ {
-			ang := invSize * float64(k)
-			s, c := math.Sincos(ang)
-			tf[k] = complex(c, -s)
-			ti[k] = complex(c, s)
+		if i < j {
+			swapPairs = append(swapPairs, [2]int{i, j})
 		}
-		fwd = append(fwd, tf)
-		inv = append(inv, ti)
 	}
-	pl := &fftPlan{n: n, bitRev: bitRev, fwd: fwd, inv: inv}
+	var r4Fwd, r4Inv [][][3]complex128
+	size := 4
+	for size <= n {
+		if size > 4 {
+			q := size >> 2
+			tf := make([][3]complex128, q)
+			ti := make([][3]complex128, q)
+			invSize := 2.0 * math.Pi / float64(size)
+			for k := 0; k < q; k++ {
+				ang := invSize * float64(k)
+				s1, c1 := math.Sincos(ang)
+				s2, c2 := math.Sincos(2.0 * ang)
+				s3, c3 := math.Sincos(3.0 * ang)
+				tf[k] = [3]complex128{complex(c1, -s1), complex(c2, -s2), complex(c3, -s3)}
+				ti[k] = [3]complex128{complex(c1, s1), complex(c2, s2), complex(c3, s3)}
+			}
+			r4Fwd = append(r4Fwd, tf)
+			r4Inv = append(r4Inv, ti)
+		}
+		if size == n {
+			break
+		}
+		if size*4 <= n {
+			size *= 4
+		} else {
+			break
+		}
+	}
+	var hasOddR2 bool
+	var lastR2Fwd, lastR2Inv []complex128
+	if n > 2 && size < n {
+		hasOddR2 = true
+		half := n >> 1
+		lastR2Fwd = make([]complex128, half)
+		lastR2Inv = make([]complex128, half)
+		invN := 2.0 * math.Pi / float64(n)
+		for k := 0; k < half; k++ {
+			ang := invN * float64(k)
+			s, c := math.Sincos(ang)
+			lastR2Fwd[k] = complex(c, -s)
+			lastR2Inv[k] = complex(c, s)
+		}
+	}
+	pl := &fftPlan{
+		n:         n,
+		swapPairs: swapPairs,
+		r4Fwd:     r4Fwd,
+		r4Inv:     r4Inv,
+		hasOddR2:  hasOddR2,
+		lastR2Fwd: lastR2Fwd,
+		lastR2Inv: lastR2Inv,
+	}
 	actual, _ := fftPlanCache.LoadOrStore(n, pl)
 	return actual.(*fftPlan)
 }
 
-// fft1D computes an in-place radix-2 Cooley-Tukey FFT (or IFFT when invert is true)
-// using cached bit-reversal and twiddle tables.
+// fft1D computes an in-place radix-4 Cooley-Tukey FFT (with optional final radix-2 stage
+// for odd powers of two) using cached bit-reversal pairs and twiddle tables.
 func fft1D(buf []complex128, invert bool) {
 	n := len(buf)
 	if n <= 1 {
 		return
 	}
 	pl := getFFTPlan(n)
-	bitRev := pl.bitRev
-	for i := 0; i < n; i++ {
-		j := bitRev[i]
-		if i < j {
+	if n&(n-1) == 0 && len(buf) >= n {
+		mask := uint(n - 1)
+		for _, p := range pl.swapPairs {
+			i, j := uint(p[0])&mask, uint(p[1])&mask
 			buf[i], buf[j] = buf[j], buf[i]
 		}
-	}
-	twiddles := pl.fwd
-	if invert {
-		twiddles = pl.inv
-	}
-	for stage, size := 0, 2; size <= n; stage, size = stage+1, size<<1 {
-		half := size >> 1
-		tw := twiddles[stage]
-		for start := 0; start < n; start += size {
-			base := buf[start : start+size]
-			_ = base[size-1]
-			for k := 0; k < half; k++ {
-				u := base[k]
-				v := base[k+half] * tw[k]
-				base[k] = u + v
-				base[k+half] = u - v
-			}
+	} else {
+		for _, p := range pl.swapPairs {
+			buf[p[0]], buf[p[1]] = buf[p[1]], buf[p[0]]
 		}
 	}
-	if invert {
+	if n == 2 {
+		u, v := buf[0], buf[1]
+		buf[0] = u + v
+		buf[1] = u - v
+		if invert {
+			buf[0] = complex(real(buf[0])*0.5, imag(buf[0])*0.5)
+			buf[1] = complex(real(buf[1])*0.5, imag(buf[1])*0.5)
+		}
+		return
+	}
+
+	_ = buf[n-1]
+	if !invert {
+		// Stage size == 4 (no twiddle multiplies)
+		for i := 0; i < n; i += 4 {
+			a0, a1, a2, a3 := buf[i], buf[i+1], buf[i+2], buf[i+3]
+			p0, p1 := a0+a1, a0-a1
+			p2, p3 := a2+a3, a2-a3
+			p3r := complex(imag(p3), -real(p3))
+			buf[i] = p0 + p2
+			buf[i+1] = p1 + p3r
+			buf[i+2] = p0 - p2
+			buf[i+3] = p1 - p3r
+		}
+		for stage, size := 0, 16; stage < len(pl.r4Fwd); stage, size = stage+1, size<<2 {
+			q := size >> 2
+			q2 := q << 1
+			q3 := q2 + q
+			tw := pl.r4Fwd[stage]
+			for start := 0; start < n; start += size {
+				base := buf[start : start+size]
+				b0 := base[0:q:q]
+				b1 := base[q:q2:q2]
+				b2 := base[q2:q3:q3]
+				b3 := base[q3:size:size]
+				_ = b0[q-1]
+				_ = b1[q-1]
+				_ = b2[q-1]
+				_ = b3[q-1]
+				for k, w := range tw {
+					a0 := b0[k]
+					t1 := b1[k] * w[1]
+					t2 := b2[k] * w[0]
+					t3 := b3[k] * w[2]
+					p0, p1 := a0+t1, a0-t1
+					p2, p3 := t2+t3, t2-t3
+					p3r := complex(imag(p3), -real(p3))
+					b0[k] = p0 + p2
+					b1[k] = p1 + p3r
+					b2[k] = p0 - p2
+					b3[k] = p1 - p3r
+				}
+			}
+		}
+		if pl.hasOddR2 {
+			half := n >> 1
+			tw := pl.lastR2Fwd
+			_ = tw[half-1]
+			for k := 0; k < half; k++ {
+				u := buf[k]
+				v := buf[k+half] * tw[k]
+				buf[k] = u + v
+				buf[k+half] = u - v
+			}
+		}
+	} else {
+		for i := 0; i < n; i += 4 {
+			a0, a1, a2, a3 := buf[i], buf[i+1], buf[i+2], buf[i+3]
+			p0, p1 := a0+a1, a0-a1
+			p2, p3 := a2+a3, a2-a3
+			p3r := complex(-imag(p3), real(p3))
+			buf[i] = p0 + p2
+			buf[i+1] = p1 + p3r
+			buf[i+2] = p0 - p2
+			buf[i+3] = p1 - p3r
+		}
+		for stage, size := 0, 16; stage < len(pl.r4Inv); stage, size = stage+1, size<<2 {
+			q := size >> 2
+			q2 := q << 1
+			q3 := q2 + q
+			tw := pl.r4Inv[stage]
+			for start := 0; start < n; start += size {
+				base := buf[start : start+size]
+				b0 := base[0:q:q]
+				b1 := base[q:q2:q2]
+				b2 := base[q2:q3:q3]
+				b3 := base[q3:size:size]
+				_ = b0[q-1]
+				_ = b1[q-1]
+				_ = b2[q-1]
+				_ = b3[q-1]
+				for k, w := range tw {
+					a0 := b0[k]
+					t1 := b1[k] * w[1]
+					t2 := b2[k] * w[0]
+					t3 := b3[k] * w[2]
+					p0, p1 := a0+t1, a0-t1
+					p2, p3 := t2+t3, t2-t3
+					p3r := complex(-imag(p3), real(p3))
+					b0[k] = p0 + p2
+					b1[k] = p1 + p3r
+					b2[k] = p0 - p2
+					b3[k] = p1 - p3r
+				}
+			}
+		}
+		if pl.hasOddR2 {
+			half := n >> 1
+			tw := pl.lastR2Inv
+			_ = tw[half-1]
+			for k := 0; k < half; k++ {
+				u := buf[k]
+				v := buf[k+half] * tw[k]
+				buf[k] = u + v
+				buf[k+half] = u - v
+			}
+		}
 		invN := 1.0 / float64(n)
 		for i := range buf {
-			buf[i] *= complex(invN, 0)
+			v := buf[i]
+			buf[i] = complex(real(v)*invN, imag(v)*invN)
 		}
 	}
 }
 
-// fft2D computes an in-place 2D radix-2 FFT on row-major data of shape w x h.
-// Large transforms parallelize row and column passes across GOMAXPROCS workers.
-func fft2D(data []complex128, w, h int, invert bool, colScratch []complex128) {
-	if w*h >= 65536 && runtime.GOMAXPROCS(0) > 1 {
-		parallelRows(h, 1, func(yStart, yEnd int) {
-			for y := yStart; y < yEnd; y++ {
+// fft2D computes an in-place 2D FFT on row-major data of shape w x h using 2 fused
+// row-FFT + 8x8 tiled-transpose passes with a padded transposed stride to avoid L1D aliasing.
+func fft2D(data []complex128, w, h int, invert bool, _ []complex128) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	const tile = 8
+	transStride := h + 4
+	transNeed := w * transStride
+
+	var transPtr *[]complex128
+	var trans []complex128
+	if p := fftComplexBufPool.Get(); p != nil {
+		transPtr = p.(*[]complex128)
+		if cap(*transPtr) >= transNeed {
+			trans = (*transPtr)[:transNeed]
+		}
+	}
+	if trans == nil {
+		b := make([]complex128, transNeed)
+		trans = b
+		if cap(b) <= maxPooledFFTComplexCap {
+			transPtr = &b
+		}
+	}
+	defer func() {
+		if transPtr != nil && cap(*transPtr) <= maxPooledFFTComplexCap {
+			fftComplexBufPool.Put(transPtr)
+		}
+	}()
+
+	usePar := w*h >= 65536 && runtime.GOMAXPROCS(0) > 1
+	numTileY := (h + tile - 1) / tile
+	pass1 := func(tyStart, tyEnd int) {
+		for ty := tyStart; ty < tyEnd; ty++ {
+			y0 := ty * tile
+			y1 := min(h, y0+tile)
+			for y := y0; y < y1; y++ {
 				rowOff := y * w
 				fft1D(data[rowOff:rowOff+w], invert)
 			}
-		})
-		parallelRows(w, 1, func(xStart, xEnd int) {
-			local := make([]complex128, h)
-			for x := xStart; x < xEnd; x++ {
-				for y := 0; y < h; y++ {
-					local[y] = data[y*w+x]
-				}
-				fft1D(local, invert)
-				for y := 0; y < h; y++ {
-					data[y*w+x] = local[y]
+			for tx := 0; tx < w; tx += tile {
+				x1 := min(w, tx+tile)
+				for y := y0; y < y1; y++ {
+					sRow := data[y*w : y*w+w]
+					for x := tx; x < x1; x++ {
+						trans[x*transStride+y] = sRow[x]
+					}
 				}
 			}
-		})
-		return
-	}
-	for y := 0; y < h; y++ {
-		rowOff := y * w
-		fft1D(data[rowOff:rowOff+w], invert)
-	}
-	if len(colScratch) < h {
-		colScratch = make([]complex128, h)
-	}
-	for x := 0; x < w; x++ {
-		for y := 0; y < h; y++ {
-			colScratch[y] = data[y*w+x]
 		}
-		fft1D(colScratch[:h], invert)
-		for y := 0; y < h; y++ {
-			data[y*w+x] = colScratch[y]
+	}
+	if usePar {
+		parallelRows(numTileY, 1, pass1)
+	} else {
+		pass1(0, numTileY)
+	}
+
+	numTileX := (w + tile - 1) / tile
+	pass2 := func(txStart, txEnd int) {
+		for tx := txStart; tx < txEnd; tx++ {
+			x0 := tx * tile
+			x1 := min(w, x0+tile)
+			for x := x0; x < x1; x++ {
+				rowOff := x * transStride
+				fft1D(trans[rowOff:rowOff+h], invert)
+			}
+			for ty := 0; ty < h; ty += tile {
+				y1 := min(h, ty+tile)
+				for x := x0; x < x1; x++ {
+					sRow := trans[x*transStride : x*transStride+h]
+					for y := ty; y < y1; y++ {
+						data[y*w+x] = sRow[y]
+					}
+				}
+			}
 		}
+	}
+	if usePar {
+		parallelRows(numTileX, 1, pass2)
+	} else {
+		pass2(0, numTileX)
 	}
 }
 
@@ -336,46 +527,115 @@ func evaluateShiftMAD(prev, curr grayFrame, dx, dy int, suppressLogos bool) shif
 	var qDiff [4]int64
 	var qGrad [4]int64
 
+	pData := prev.Data
+	cData := curr.Data
 	for y := yStart; y < yEnd; y++ {
 		cy := y + dy
-		inCornerPrevY := suppressLogos && (y < ly || y >= h-ly)
-		inCornerCurrY := suppressLogos && (cy < ly || cy >= h-ly)
+		rx0, rx1 := xStart, xEnd
+		if suppressLogos {
+			if y < ly || y >= h-ly {
+				if lx > rx0 {
+					rx0 = lx
+				}
+				if w-lx < rx1 {
+					rx1 = w - lx
+				}
+			}
+			if cy < ly || cy >= h-ly {
+				lo := lx - dx
+				hi := w - lx - dx
+				if lo > rx0 {
+					rx0 = lo
+				}
+				if hi < rx1 {
+					rx1 = hi
+				}
+			}
+			if rx0 >= rx1 {
+				continue
+			}
+		}
 		pRow := y * w
 		cRow := cy * w
 		qTop := 0
 		if y >= midY {
 			qTop = 2
 		}
-		for x := xStart; x < xEnd; x++ {
-			cx := x + dx
-			if inCornerPrevY && (x < lx || x >= w-lx) {
-				continue
-			}
-			if inCornerCurrY && (cx < lx || cx >= w-lx) {
-				continue
-			}
-			pv := int(prev.Data[pRow+x])
-			cv := int(curr.Data[cRow+cx])
-			d := pv - cv
-			if d < 0 {
-				d = -d
-			}
-			totalDiff += int64(d)
-			totalCnt++
 
+		// Left quadrant half [rx0, leftEnd)
+		leftEnd := min(rx1, midX)
+		if rx0 < leftEnd {
 			qi := qTop
-			if x >= midX {
-				qi++
-			}
-			qDiff[qi] += int64(d)
-			res.quadCount[qi]++
-			if x+1 < xEnd {
-				gx := int(prev.Data[pRow+x+1]) - pv
+			var qd, qg int64
+			qc := leftEnd - rx0
+			gradEnd := min(leftEnd, xEnd-1)
+			for x := rx0; x < gradEnd; x++ {
+				pv := int(pData[pRow+x])
+				cv := int(cData[cRow+x+dx])
+				d := pv - cv
+				if d < 0 {
+					d = -d
+				}
+				qd += int64(d)
+				gx := int(pData[pRow+x+1]) - pv
 				if gx < 0 {
 					gx = -gx
 				}
-				qGrad[qi] += int64(gx)
+				qg += int64(gx)
 			}
+			if gradEnd < leftEnd {
+				x := gradEnd
+				pv := int(pData[pRow+x])
+				cv := int(cData[cRow+x+dx])
+				d := pv - cv
+				if d < 0 {
+					d = -d
+				}
+				qd += int64(d)
+			}
+			totalDiff += qd
+			totalCnt += int64(qc)
+			qDiff[qi] += qd
+			qGrad[qi] += qg
+			res.quadCount[qi] += qc
+		}
+
+		// Right quadrant half [rightStart, rx1)
+		rightStart := max(rx0, midX)
+		if rightStart < rx1 {
+			qi := qTop + 1
+			var qd, qg int64
+			qc := rx1 - rightStart
+			gradEnd := min(rx1, xEnd-1)
+			for x := rightStart; x < gradEnd; x++ {
+				pv := int(pData[pRow+x])
+				cv := int(cData[cRow+x+dx])
+				d := pv - cv
+				if d < 0 {
+					d = -d
+				}
+				qd += int64(d)
+				gx := int(pData[pRow+x+1]) - pv
+				if gx < 0 {
+					gx = -gx
+				}
+				qg += int64(gx)
+			}
+			if gradEnd < rx1 {
+				x := gradEnd
+				pv := int(pData[pRow+x])
+				cv := int(cData[cRow+x+dx])
+				d := pv - cv
+				if d < 0 {
+					d = -d
+				}
+				qd += int64(d)
+			}
+			totalDiff += qd
+			totalCnt += int64(qc)
+			qDiff[qi] += qd
+			qGrad[qi] += qg
+			res.quadCount[qi] += qc
 		}
 	}
 	if totalCnt == 0 {
@@ -422,65 +682,82 @@ func refineShiftSubpixel(prev, curr grayFrame, initDX, initDY int, suppressLogos
 	bestMAD := 1e9
 
 	evalSub := func(sdx, sdy float64) float64 {
-		x0 := max(mrgX, mrgX-int(math.Floor(sdx)))
+		dxFloor := int(math.Floor(sdx))
+		dyFloor := int(math.Floor(sdy))
+		x0 := max(mrgX, mrgX-dxFloor)
 		x1 := min(w-mrgX, w-mrgX-int(math.Ceil(sdx)))
-		y0 := max(mrgY, mrgY-int(math.Floor(sdy)))
+		y0 := max(mrgY, mrgY-dyFloor)
 		y1 := min(h-mrgY, h-mrgY-int(math.Ceil(sdy)))
 		if x1-x0 < w*35/100 || y1-y0 < h*35/100 {
 			return 1e9
 		}
-		var sum float64
+		// x + sdx >= mrgX >= 4 > 0 and y + sdy >= mrgY >= 4 > 0, so floor(s+0.5) matches math.Round.
+		dxRound := int(math.Floor(sdx + 0.5))
+		dyRound := int(math.Floor(sdy + 0.5))
+		tx := sdx - float64(dxFloor)
+		ty := sdy - float64(dyFloor)
+		w00 := int(math.Round((1.0 - tx) * (1.0 - ty) * 1024.0))
+		w10 := int(math.Round(tx * (1.0 - ty) * 1024.0))
+		w01 := int(math.Round((1.0 - tx) * ty * 1024.0))
+		w11 := 1024 - w00 - w10 - w01
+
+		var sumInt int64
 		var cnt int
 		pData := prev.Data
 		cData := curr.Data
 		for y := y0; y < y1; y += 2 {
-			fy := float64(y) + sdy
-			cy := int(math.Round(fy))
-			yOff := int(math.Floor(fy))
-			ty := fy - float64(yOff)
-			ity := 1.0 - ty
-			validY := yOff >= 0 && yOff+1 < h
-			inCornerPrevY := suppressLogos && (y < ly || y >= h-ly)
-			inCornerCurrY := suppressLogos && (cy < ly || cy >= h-ly)
+			cy := y + dyRound
+			rx0, rx1 := x0, x1
+			if suppressLogos {
+				if y < ly || y >= h-ly {
+					if lx > rx0 {
+						rx0 += (lx - rx0 + 1) &^ 1
+					}
+					if w-lx < rx1 {
+						rx1 = w - lx
+					}
+				}
+				if cy < ly || cy >= h-ly {
+					lo := lx - dxRound
+					hi := w - lx - dxRound
+					if lo > rx0 {
+						rx0 += (lo - rx0 + 1) &^ 1
+					}
+					if hi < rx1 {
+						rx1 = hi
+					}
+				}
+				if rx0 >= rx1 {
+					continue
+				}
+			}
 			pRow := y * w
-			cRow := yOff * w
-			for x := x0; x < x1; x += 2 {
-				fx := float64(x) + sdx
-				cx := int(math.Round(fx))
-				if inCornerPrevY && (x < lx || x >= w-lx) {
-					continue
+			cRow := (y + dyFloor) * w
+			for x := rx0; x < rx1; x += 2 {
+				off := cRow + x + dxFloor
+				sample := w00*int(cData[off]) + w10*int(cData[off+1]) + w01*int(cData[off+w]) + w11*int(cData[off+w+1])
+				d := (int(pData[pRow+x]) << 10) - sample
+				if d < 0 {
+					d = -d
 				}
-				if inCornerCurrY && (cx < lx || cx >= w-lx) {
-					continue
-				}
-				var sample float64
-				xOff := int(math.Floor(fx))
-				if validY && xOff >= 0 && xOff+1 < w {
-					tx := fx - float64(xOff)
-					itx := 1.0 - tx
-					off := cRow + xOff
-					v00 := float64(cData[off])
-					v10 := float64(cData[off+1])
-					v01 := float64(cData[off+w])
-					v11 := float64(cData[off+w+1])
-					sample = (v00*itx+v10*tx)*ity + (v01*itx+v11*tx)*ty
-				}
-				d := math.Abs(float64(pData[pRow+x]) - sample)
-				sum += d
+				sumInt += int64(d)
 				cnt++
 			}
 		}
 		if cnt == 0 {
 			return 1e9
 		}
-		return sum / float64(cnt)
+		return float64(sumInt) / (1024.0 * float64(cnt))
 	}
 
 	// Stage 1: +-1.0 px at 0.5 px step, then +-0.5 px at 0.25 px step
-	for _, step := range []float64{0.5, 0.25} {
+	for stageIdx, step := range []float64{0.5, 0.25} {
 		centerX, centerY := bestDX, bestDY
 		for oy := -2; oy <= 2; oy++ {
 			for ox := -2; ox <= 2; ox++ {
+				if stageIdx > 0 && ox == 0 && oy == 0 {
+					continue
+				}
 				candX := centerX + float64(ox)*step
 				candY := centerY + float64(oy)*step
 				m := evalSub(candX, candY)
@@ -574,22 +851,54 @@ func estimateShiftPhaseCorrWithScratch(
 	}
 
 	need := fftW * fftH
+	var surfPtr *[]complex128
 	surf := surfBuf
 	if len(surf) < need {
-		surf = make([]complex128, need)
+		if p := fftComplexBufPool.Get(); p != nil {
+			surfPtr = p.(*[]complex128)
+			if cap(*surfPtr) >= need {
+				surf = (*surfPtr)[:need]
+			}
+		}
+		if len(surf) < need {
+			b := make([]complex128, need)
+			surf = b
+			if cap(b) <= maxPooledFFTComplexCap {
+				surfPtr = &b
+			}
+		}
+		defer func() {
+			if surfPtr != nil && cap(*surfPtr) <= maxPooledFFTComplexCap {
+				fftComplexBufPool.Put(surfPtr)
+			}
+		}()
 	} else {
 		surf = surf[:need]
 	}
-	for i := 0; i < need; i++ {
-		prod := currFFT[i] * cmplx.Conj(prevFFT[i])
-		pr, pi := real(prod), imag(prod)
-		mag := math.Sqrt(pr*pr + pi*pi)
-		if mag > 1e-12 {
-			inv := 1.0 / mag
-			surf[i] = complex(pr*inv, pi*inv)
-		} else {
-			surf[i] = 0
+	fillCrossPower := func(iStart, iEnd int) {
+		_ = currFFT[iEnd-1]
+		_ = prevFFT[iEnd-1]
+		_ = surf[iEnd-1]
+		for i := iStart; i < iEnd; i++ {
+			cv := currFFT[i]
+			pv := prevFFT[i]
+			cr, ci := real(cv), imag(cv)
+			pr0, pi0 := real(pv), imag(pv)
+			re := cr*pr0 + ci*pi0
+			im := ci*pr0 - cr*pi0
+			mag := math.Sqrt(re*re + im*im)
+			if mag > 1e-12 {
+				inv := 1.0 / mag
+				surf[i] = complex(re*inv, im*inv)
+			} else {
+				surf[i] = 0
+			}
 		}
+	}
+	if need >= 65536 && runtime.GOMAXPROCS(0) > 1 {
+		parallelRows(need, 8192, fillCrossPower)
+	} else {
+		fillCrossPower(0, need)
 	}
 	fft2D(surf, fftW, fftH, true, colScratch)
 
@@ -606,14 +915,16 @@ func estimateShiftPhaseCorrWithScratch(
 		if wy < 0 {
 			wy += fftH
 		}
-		rowOff := wy * fftW
-		for px := -maxDX; px <= maxDX; px++ {
-			wx := px
-			if wx < 0 {
-				wx += fftW
+		row := surf[wy*fftW : wy*fftW+fftW]
+		for px := -maxDX; px < 0; px++ {
+			val := real(row[fftW+px])
+			if val > 0 && (len(allPeaks) < maxTopPeaks || val > allPeaks[0].score) {
+				allPeaks = peakHeapPushTop(allPeaks, maxTopPeaks, peakCand{dx: px, dy: py, score: val})
 			}
-			val := real(surf[rowOff+wx])
-			if val > 0 {
+		}
+		for px := 0; px <= maxDX; px++ {
+			val := real(row[px])
+			if val > 0 && (len(allPeaks) < maxTopPeaks || val > allPeaks[0].score) {
 				allPeaks = peakHeapPushTop(allPeaks, maxTopPeaks, peakCand{dx: px, dy: py, score: val})
 			}
 		}

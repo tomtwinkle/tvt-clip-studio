@@ -412,7 +412,7 @@ func parallelRows(h, minParallelH int, fn func(yStart, yEnd int)) {
 	wg.Wait()
 }
 
-func sortFloat64Small(a []float64) {
+func sortFloat32Small(a []float32) {
 	for i := 1; i < len(a); i++ {
 		v := a[i]
 		j := i - 1
@@ -423,6 +423,145 @@ func sortFloat64Small(a []float64) {
 		a[j+1] = v
 	}
 }
+
+// medianUpperFloat32 returns sorted[len(a)/2], matching insertion-sort median selection.
+func medianUpperFloat32(a []float32) float32 {
+	switch len(a) {
+	case 0:
+		return 0
+	case 1:
+		return a[0]
+	case 2:
+		if a[0] > a[1] {
+			return a[0]
+		}
+		return a[1]
+	case 3:
+		a0, a1, a2 := a[0], a[1], a[2]
+		if a0 > a1 {
+			a0, a1 = a1, a0
+		}
+		if a1 > a2 {
+			a1, a2 = a2, a1
+		}
+		if a0 > a1 {
+			a0, a1 = a1, a0
+		}
+		return a1
+	case 4:
+		a0, a1, a2, a3 := a[0], a[1], a[2], a[3]
+		if a0 > a2 {
+			a0, a2 = a2, a0
+		}
+		if a1 > a3 {
+			a1, a3 = a3, a1
+		}
+		if a0 > a1 {
+			a0, a1 = a1, a0
+		}
+		if a2 > a3 {
+			a2, a3 = a3, a2
+		}
+		if a1 > a2 {
+			a1, a2 = a2, a1
+		}
+		return a2
+	case 5:
+		a0, a1, a2, a3, a4 := a[0], a[1], a[2], a[3], a[4]
+		if a0 > a1 {
+			a0, a1 = a1, a0
+		}
+		if a3 > a4 {
+			a3, a4 = a4, a3
+		}
+		if a2 > a4 {
+			a2, a4 = a4, a2
+		}
+		if a2 > a3 {
+			a2, a3 = a3, a2
+		}
+		if a1 > a4 {
+			a1, a4 = a4, a1
+		}
+		if a0 > a3 {
+			a0, a3 = a3, a0
+		}
+		if a0 > a2 {
+			a0, a2 = a2, a0
+		}
+		if a1 > a3 {
+			a1, a3 = a3, a1
+		}
+		if a1 > a2 {
+			a1, a2 = a2, a1
+		}
+		return a2
+	case 6:
+		a0, a1, a2, a3, a4, a5 := a[0], a[1], a[2], a[3], a[4], a[5]
+		if a1 > a2 {
+			a1, a2 = a2, a1
+		}
+		if a0 > a2 {
+			a0, a2 = a2, a0
+		}
+		if a0 > a1 {
+			a0, a1 = a1, a0
+		}
+		if a4 > a5 {
+			a4, a5 = a5, a4
+		}
+		if a3 > a5 {
+			a3, a5 = a5, a3
+		}
+		if a3 > a4 {
+			a3, a4 = a4, a3
+		}
+		if a0 > a3 {
+			a0, a3 = a3, a0
+		}
+		if a1 > a4 {
+			a1, a4 = a4, a1
+		}
+		if a2 > a5 {
+			a2, a5 = a5, a2
+		}
+		if a2 > a4 {
+			a2, a4 = a4, a2
+		}
+		if a1 > a3 {
+			a1, a3 = a3, a1
+		}
+		if a2 > a3 {
+			a2, a3 = a3, a2
+		}
+		return a3
+	default:
+		sortFloat32Small(a)
+		return a[len(a)/2]
+	}
+}
+
+type rgb32 struct {
+	r, g, b float32
+}
+
+type inpaintScratch struct {
+	buf     []rgb32
+	fixed   []bool
+	freeIdx []int
+}
+
+type logoROIScratch struct {
+	lum     []float32
+	rawHits []bool
+	medGX   []float32
+	medGY   []float32
+}
+
+var (
+	inpaintScratchPool sync.Pool
+	logoROIScratchPool sync.Pool
+)
 
 func clampU8Int32(v int32) uint8 {
 	if uint32(v) > 255 {
@@ -497,6 +636,141 @@ func toNRGBA(img image.Image) *image.NRGBA {
 		case image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422,
 			image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440,
 			image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+			if ratio == image.YCbCrSubsampleRatio420 && b.Min.X >= 0 && b.Min.Y >= 0 && b.Min.X%2 == 0 && b.Min.Y%2 == 0 {
+				parallelRows(h, 256, func(yStart, yEnd int) {
+					rowBytes := w * 4
+					cCols := (w + 1) / 2
+					convertSingleRow := func(y int) {
+						ay := b.Min.Y + y
+						yi := src.YOffset(b.Min.X, ay)
+						ci := src.COffset(b.Min.X, ay)
+						dOff := y * out.Stride
+						yRow := src.Y[yi : yi+w]
+						dRow := out.Pix[dOff : dOff+rowBytes]
+						cbRow := src.Cb[ci : ci+cCols]
+						crRow := src.Cr[ci : ci+cCols]
+						_ = yRow[w-1]
+						_ = dRow[rowBytes-1]
+						_ = cbRow[cCols-1]
+						_ = crRow[cCols-1]
+						x := 0
+						for ; x+1 < w; x += 2 {
+							cx := x >> 1
+							cb1 := int32(cbRow[cx]) - 128
+							cr1 := int32(crRow[cx]) - 128
+							rAdd := 91881 * cr1
+							gAdd := -22554*cb1 - 46802*cr1
+							bAdd := 116130 * cb1
+							dp := x * 4
+							yy0 := int32(yRow[x]) * 0x10101
+							dRow[dp] = clampU8Int32((yy0 + rAdd) >> 16)
+							dRow[dp+1] = clampU8Int32((yy0 + gAdd) >> 16)
+							dRow[dp+2] = clampU8Int32((yy0 + bAdd) >> 16)
+							dRow[dp+3] = 255
+							yy1 := int32(yRow[x+1]) * 0x10101
+							dRow[dp+4] = clampU8Int32((yy1 + rAdd) >> 16)
+							dRow[dp+5] = clampU8Int32((yy1 + gAdd) >> 16)
+							dRow[dp+6] = clampU8Int32((yy1 + bAdd) >> 16)
+							dRow[dp+7] = 255
+						}
+						if x < w {
+							cx := x >> 1
+							cb1 := int32(cbRow[cx]) - 128
+							cr1 := int32(crRow[cx]) - 128
+							yy1 := int32(yRow[x]) * 0x10101
+							dp := x * 4
+							dRow[dp] = clampU8Int32((yy1 + 91881*cr1) >> 16)
+							dRow[dp+1] = clampU8Int32((yy1 - 22554*cb1 - 46802*cr1) >> 16)
+							dRow[dp+2] = clampU8Int32((yy1 + 116130*cb1) >> 16)
+							dRow[dp+3] = 255
+						}
+					}
+					y := yStart
+					if y&1 != 0 && y < yEnd {
+						convertSingleRow(y)
+						y++
+					}
+					for ; y+1 < yEnd; y += 2 {
+						ay := b.Min.Y + y
+						yi0 := src.YOffset(b.Min.X, ay)
+						yi1 := yi0 + src.YStride
+						ci := src.COffset(b.Min.X, ay)
+						dOff0 := y * out.Stride
+						dOff1 := dOff0 + out.Stride
+						yRow0 := src.Y[yi0 : yi0+w]
+						yRow1 := src.Y[yi1 : yi1+w]
+						dRow0 := out.Pix[dOff0 : dOff0+rowBytes]
+						dRow1 := out.Pix[dOff1 : dOff1+rowBytes]
+						cbRow := src.Cb[ci : ci+cCols]
+						crRow := src.Cr[ci : ci+cCols]
+						_ = yRow0[w-1]
+						_ = yRow1[w-1]
+						_ = dRow0[rowBytes-1]
+						_ = dRow1[rowBytes-1]
+						_ = cbRow[cCols-1]
+						_ = crRow[cCols-1]
+						x := 0
+						for ; x+1 < w; x += 2 {
+							cx := x >> 1
+							cb1 := int32(cbRow[cx]) - 128
+							cr1 := int32(crRow[cx]) - 128
+							rAdd := 91881 * cr1
+							gAdd := -22554*cb1 - 46802*cr1
+							bAdd := 116130 * cb1
+							dp := x * 4
+
+							y00 := int32(yRow0[x]) * 0x10101
+							dRow0[dp] = clampU8Int32((y00 + rAdd) >> 16)
+							dRow0[dp+1] = clampU8Int32((y00 + gAdd) >> 16)
+							dRow0[dp+2] = clampU8Int32((y00 + bAdd) >> 16)
+							dRow0[dp+3] = 255
+
+							y01 := int32(yRow0[x+1]) * 0x10101
+							dRow0[dp+4] = clampU8Int32((y01 + rAdd) >> 16)
+							dRow0[dp+5] = clampU8Int32((y01 + gAdd) >> 16)
+							dRow0[dp+6] = clampU8Int32((y01 + bAdd) >> 16)
+							dRow0[dp+7] = 255
+
+							y10 := int32(yRow1[x]) * 0x10101
+							dRow1[dp] = clampU8Int32((y10 + rAdd) >> 16)
+							dRow1[dp+1] = clampU8Int32((y10 + gAdd) >> 16)
+							dRow1[dp+2] = clampU8Int32((y10 + bAdd) >> 16)
+							dRow1[dp+3] = 255
+
+							y11 := int32(yRow1[x+1]) * 0x10101
+							dRow1[dp+4] = clampU8Int32((y11 + rAdd) >> 16)
+							dRow1[dp+5] = clampU8Int32((y11 + gAdd) >> 16)
+							dRow1[dp+6] = clampU8Int32((y11 + bAdd) >> 16)
+							dRow1[dp+7] = 255
+						}
+						if x < w {
+							cx := x >> 1
+							cb1 := int32(cbRow[cx]) - 128
+							cr1 := int32(crRow[cx]) - 128
+							rAdd := 91881 * cr1
+							gAdd := -22554*cb1 - 46802*cr1
+							bAdd := 116130 * cb1
+							dp := x * 4
+
+							y00 := int32(yRow0[x]) * 0x10101
+							dRow0[dp] = clampU8Int32((y00 + rAdd) >> 16)
+							dRow0[dp+1] = clampU8Int32((y00 + gAdd) >> 16)
+							dRow0[dp+2] = clampU8Int32((y00 + bAdd) >> 16)
+							dRow0[dp+3] = 255
+
+							y10 := int32(yRow1[x]) * 0x10101
+							dRow1[dp] = clampU8Int32((y10 + rAdd) >> 16)
+							dRow1[dp+1] = clampU8Int32((y10 + gAdd) >> 16)
+							dRow1[dp+2] = clampU8Int32((y10 + bAdd) >> 16)
+							dRow1[dp+3] = 255
+						}
+					}
+					if y < yEnd {
+						convertSingleRow(y)
+					}
+				})
+				return out
+			}
 			parallelRows(h, 256, func(yStart, yEnd int) {
 				rowBytes := w * 4
 				for y := yStart; y < yEnd; y++ {
@@ -728,7 +1002,14 @@ func DetectStaticLogoMasksFromFrames(frames []*image.NRGBA) []LogoMask {
 }
 
 func selectDistinctROIFrames(frames []*image.NRGBA, x0, y0, x1, y1 int) []*image.NRGBA {
+	sw := (x1 - x0 + 2) / 3
+	sh := (y1 - y0 + 2) / 3
+	nSamp := sw * sh
+	if nSamp <= 0 {
+		return nil
+	}
 	var distinct []*image.NRGBA
+	var distinctLuma [][]float32
 	for _, f := range frames {
 		if f == nil {
 			continue
@@ -737,27 +1018,42 @@ func selectDistinctROIFrames(frames []*image.NRGBA, x0, y0, x1, y1 int) []*image
 		if x0 < fb.Min.X || y0 < fb.Min.Y || x1 > fb.Max.X || y1 > fb.Max.Y {
 			continue
 		}
+		cur := make([]float32, nSamp)
+		pix := f.Pix
+		stride := f.Stride
+		si := 0
+		for y := y0; y < y1; y += 3 {
+			pRow := (y - fb.Min.Y) * stride
+			for x := x0; x < x1; x += 3 {
+				off := pRow + (x-fb.Min.X)*4
+				cur[si] = float32(0.2126)*float32(pix[off]) + float32(0.7152)*float32(pix[off+1]) + float32(0.0722)*float32(pix[off+2])
+				si++
+			}
+		}
 		if len(distinct) == 0 {
 			distinct = append(distinct, f)
+			distinctLuma = append(distinctLuma, cur)
 			continue
 		}
 		diverseFromAll := true
-		for _, prev := range distinct {
-			var diffSum float64
-			cnt := 0
-			for y := y0; y < y1; y += 3 {
-				for x := x0; x < x1; x += 3 {
-					diffSum += math.Abs(imgLumaAt(f, x, y) - imgLumaAt(prev, x, y))
-					cnt++
+		minTotal := float64(nSamp) * 8.0
+		for _, prev := range distinctLuma {
+			var diffSum float32
+			for k := 0; k < nSamp; k++ {
+				d := cur[k] - prev[k]
+				if d < 0 {
+					d = -d
 				}
+				diffSum += d
 			}
-			if cnt == 0 || diffSum/float64(cnt) < 8.0 {
+			if float64(diffSum) < minTotal {
 				diverseFromAll = false
 				break
 			}
 		}
 		if diverseFromAll {
 			distinct = append(distinct, f)
+			distinctLuma = append(distinctLuma, cur)
 		}
 	}
 	return distinct
@@ -796,10 +1092,45 @@ func detectStaticLogoMasksFromStrips(frames []*image.NRGBA, fullW, fullH int) []
 			return
 		}
 		n := len(distinct)
+		plane := rw * rh
+		totalLum := n * plane
 
-		roiLumas := make([][]float64, n)
+		var sc *logoROIScratch
+		if p := logoROIScratchPool.Get(); p != nil {
+			sc = p.(*logoROIScratch)
+		} else {
+			sc = &logoROIScratch{}
+		}
+		if cap(sc.lum) < totalLum {
+			sc.lum = make([]float32, totalLum)
+		}
+		if cap(sc.rawHits) < plane {
+			sc.rawHits = make([]bool, plane)
+		}
+		if cap(sc.medGX) < plane {
+			sc.medGX = make([]float32, plane)
+		}
+		if cap(sc.medGY) < plane {
+			sc.medGY = make([]float32, plane)
+		}
+		lumAll := sc.lum[:totalLum]
+		rawHits := sc.rawHits[:plane]
+		clear(rawHits)
+		medGX := sc.medGX[:plane]
+		medGY := sc.medGY[:plane]
+		defer func() {
+			if cap(sc.lum) <= 4*1024*1024 {
+				logoROIScratchPool.Put(sc)
+			}
+		}()
+
+		var roiLumasBuf [16][]float32
+		roiLumas := roiLumasBuf[:0]
+		if n > len(roiLumasBuf) {
+			roiLumas = make([][]float32, 0, n)
+		}
 		for fi, f := range distinct {
-			lum := make([]float64, rw*rh)
+			lum := lumAll[fi*plane : (fi+1)*plane]
 			stride := f.Stride
 			pix := f.Pix
 			for ly := 0; ly < rh; ly++ {
@@ -808,55 +1139,84 @@ func detectStaticLogoMasksFromStrips(frames []*image.NRGBA, fullW, fullH int) []
 				pRow := (y-f.Rect.Min.Y)*stride + (x0-f.Rect.Min.X)*4
 				for lx := 0; lx < rw; lx++ {
 					off := pRow + lx*4
-					lum[row+lx] = 0.2126*float64(pix[off]) + 0.7152*float64(pix[off+1]) + 0.0722*float64(pix[off+2])
+					lum[row+lx] = float32(0.2126)*float32(pix[off]) + float32(0.7152)*float32(pix[off+1]) + float32(0.0722)*float32(pix[off+2])
 				}
 			}
-			roiLumas[fi] = lum
+			roiLumas = append(roiLumas, lum)
 		}
 
-		rawHits := make([]bool, rw*rh)
-		medGX := make([]float64, rw*rh)
-		medGY := make([]float64, rw*rh)
-		gxs := make([]float64, n)
-		gys := make([]float64, n)
-		sgx := make([]float64, n)
-		sgy := make([]float64, n)
 		minAligned := max(3, int(math.Ceil(float64(n)*0.58)))
-
-		for ly := 1; ly < rh-1; ly++ {
-			row := ly * rw
-			for lx := 1; lx < rw-1; lx++ {
-				idx := row + lx
-				for fi := 0; fi < n; fi++ {
-					lum := roiLumas[fi]
-					gx := lum[idx+1] - lum[idx-1]
-					gy := lum[idx+rw] - lum[idx-rw]
-					gxs[fi] = gx
-					gys[fi] = gy
-					sgx[fi] = gx
-					sgy[fi] = gy
+		scanRows := func(rStart, rEnd int) {
+			var gxsBuf, gysBuf, sgxBuf, sgyBuf [16]float32
+			var gxs, gys, sgx, sgy []float32
+			if n <= len(gxsBuf) {
+				gxs, gys = gxsBuf[:n], gysBuf[:n]
+				if n > 6 {
+					sgx, sgy = sgxBuf[:n], sgyBuf[:n]
 				}
-				sortFloat64Small(sgx)
-				sortFloat64Small(sgy)
-				mgx := sgx[n/2]
-				mgy := sgy[n/2]
-				sm := math.Sqrt(mgx*mgx + mgy*mgy)
-				if sm < 5.0 {
-					continue
-				}
-				minProj := math.Max(2.5, sm*0.40)
-				aligned := 0
-				for fi := 0; fi < n; fi++ {
-					if (gxs[fi]*mgx+gys[fi]*mgy)/sm >= minProj {
-						aligned++
+			} else {
+				gxs = make([]float32, n)
+				gys = make([]float32, n)
+				sgx = make([]float32, n)
+				sgy = make([]float32, n)
+			}
+			for ly := rStart + 1; ly < rEnd+1; ly++ {
+				row := ly * rw
+				for lx := 1; lx < rw-1; lx++ {
+					idx := row + lx
+					var maxX2, maxY2 float32
+					for fi := 0; fi < n; fi++ {
+						lum := roiLumas[fi]
+						gx := lum[idx+1] - lum[idx-1]
+						gy := lum[idx+rw] - lum[idx-rw]
+						gxs[fi] = gx
+						gys[fi] = gy
+						if t := gx * gx; t > maxX2 {
+							maxX2 = t
+						}
+						if t := gy * gy; t > maxY2 {
+							maxY2 = t
+						}
+					}
+					// Exact upper bound: mgx^2 <= maxX2 and mgy^2 <= maxY2.
+					if maxX2+maxY2 < 25.0 {
+						continue
+					}
+					var mgx, mgy float32
+					if n <= 6 {
+						mgx = medianUpperFloat32(gxs)
+						mgy = medianUpperFloat32(gys)
+					} else {
+						copy(sgx, gxs)
+						copy(sgy, gys)
+						mgx = medianUpperFloat32(sgx)
+						mgy = medianUpperFloat32(sgy)
+					}
+					sm2 := mgx*mgx + mgy*mgy
+					if sm2 < 25.0 {
+						continue
+					}
+					sm := float32(math.Sqrt(float64(sm2)))
+					minDot := sm * float32(2.5)
+					if t := sm2 * float32(0.40); t > minDot {
+						minDot = t
+					}
+					aligned := 0
+					for fi := 0; fi < n; fi++ {
+						if gxs[fi]*mgx+gys[fi]*mgy >= minDot {
+							aligned++
+						}
+					}
+					if aligned >= minAligned {
+						rawHits[idx] = true
+						medGX[idx] = mgx
+						medGY[idx] = mgy
 					}
 				}
-				if aligned >= minAligned {
-					rawHits[idx] = true
-					medGX[idx] = mgx
-					medGY[idx] = mgy
-				}
 			}
+		}
+		if rh > 2 {
+			parallelRows(rh-2, 32, scanRows)
 		}
 
 		type corePt struct {
@@ -886,7 +1246,7 @@ func detectStaticLogoMasksFromStrips(frames []*image.NRGBA, fullW, fullH int) []
 				if nb < 4 {
 					continue
 				}
-				core = append(core, corePt{lx: lx, ly: ly, gx: medGX[idx], gy: medGY[idx]})
+				core = append(core, corePt{lx: lx, ly: ly, gx: float64(medGX[idx]), gy: float64(medGY[idx])})
 				x, y := x0+lx, y0+ly
 				if x < minX {
 					minX = x
@@ -1098,10 +1458,31 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 	}
 	pw, ph := mw+2, mh+2
 	total := pw * ph
-	bufR := make([]float32, total)
-	bufG := make([]float32, total)
-	bufB := make([]float32, total)
-	fixed := make([]bool, total)
+	var sc *inpaintScratch
+	if p := inpaintScratchPool.Get(); p != nil {
+		sc = p.(*inpaintScratch)
+	} else {
+		sc = &inpaintScratch{}
+	}
+	if cap(sc.buf) < total {
+		sc.buf = make([]rgb32, total)
+	}
+	if cap(sc.fixed) < total {
+		sc.fixed = make([]bool, total)
+	}
+	buf := sc.buf[:total]
+	fixed := sc.fixed[:total]
+	clear(fixed)
+	freeIdx := sc.freeIdx[:0]
+	if cap(freeIdx) < mw*mh/2 {
+		freeIdx = make([]int, 0, mw*mh/2)
+	}
+	defer func() {
+		sc.freeIdx = freeIdx[:0]
+		if cap(sc.buf) <= 256*1024 {
+			inpaintScratchPool.Put(sc)
+		}
+	}()
 
 	b := img.Bounds()
 	pix := img.Pix
@@ -1110,14 +1491,17 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 		y := min(b.Max.Y-1, max(b.Min.Y, r.Min.Y-1+py))
 		yOff := (y - b.Min.Y) * stride
 		row := py * pw
+		borderY := py == 0 || py == ph-1
 		for px := 0; px < pw; px++ {
 			x := min(b.Max.X-1, max(b.Min.X, r.Min.X-1+px))
 			pOff := yOff + (x-b.Min.X)*4
 			idx := row + px
-			bufR[idx] = float32(pix[pOff])
-			bufG[idx] = float32(pix[pOff+1])
-			bufB[idx] = float32(pix[pOff+2])
-			if px == 0 || py == 0 || px == pw-1 || py == ph-1 {
+			buf[idx] = rgb32{
+				r: float32(pix[pOff]),
+				g: float32(pix[pOff+1]),
+				b: float32(pix[pOff+2]),
+			}
+			if borderY || px == 0 || px == pw-1 {
 				fixed[idx] = true
 			} else if mask.Alpha[(py-1)*mw+(px-1)] < 0.2 {
 				fixed[idx] = true
@@ -1126,10 +1510,10 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 	}
 
 	bufLuma := func(idx int) float32 {
-		return 0.2126*bufR[idx] + 0.7152*bufG[idx] + 0.0722*bufB[idx]
+		c := buf[idx]
+		return 0.2126*c.r + 0.7152*c.g + 0.0722*c.b
 	}
 	var eh, ev float64
-	freeIdx := make([]int, 0, mw*mh/2)
 	for py := 1; py < ph-1; py++ {
 		row := py * pw
 		for px := 1; px < pw-1; px++ {
@@ -1148,11 +1532,58 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 	wx := float32(math.Max(0.04, math.Min(0.46, 0.5*ratio)))
 	wy := float32(0.5) - wx
 
+	_ = buf[total-1]
 	for iter := 0; iter < 48; iter++ {
+		if iter&7 != 7 {
+			for _, idx := range freeIdx {
+				l := &buf[idx-1]
+				rr := &buf[idx+1]
+				u := &buf[idx-pw]
+				d := &buf[idx+pw]
+				cur := &buf[idx]
+				cur.r = wx*(l.r+rr.r) + wy*(u.r+d.r)
+				cur.g = wx*(l.g+rr.g) + wy*(u.g+d.g)
+				cur.b = wx*(l.b+rr.b) + wy*(u.b+d.b)
+			}
+			continue
+		}
+		var maxDelta float32
 		for _, idx := range freeIdx {
-			bufR[idx] = wx*(bufR[idx-1]+bufR[idx+1]) + wy*(bufR[idx-pw]+bufR[idx+pw])
-			bufG[idx] = wx*(bufG[idx-1]+bufG[idx+1]) + wy*(bufG[idx-pw]+bufG[idx+pw])
-			bufB[idx] = wx*(bufB[idx-1]+bufB[idx+1]) + wy*(bufB[idx-pw]+bufB[idx+pw])
+			l := &buf[idx-1]
+			rr := &buf[idx+1]
+			u := &buf[idx-pw]
+			d := &buf[idx+pw]
+			cur := &buf[idx]
+			nr := wx*(l.r+rr.r) + wy*(u.r+d.r)
+			ng := wx*(l.g+rr.g) + wy*(u.g+d.g)
+			nb := wx*(l.b+rr.b) + wy*(u.b+d.b)
+			dr := nr - cur.r
+			if dr < 0 {
+				dr = -dr
+			}
+			if dr > maxDelta {
+				maxDelta = dr
+			}
+			dg := ng - cur.g
+			if dg < 0 {
+				dg = -dg
+			}
+			if dg > maxDelta {
+				maxDelta = dg
+			}
+			db := nb - cur.b
+			if db < 0 {
+				db = -db
+			}
+			if db > maxDelta {
+				maxDelta = db
+			}
+			cur.r = nr
+			cur.g = ng
+			cur.b = nb
+		}
+		if maxDelta < 0.02 {
+			break
 		}
 	}
 
@@ -1173,12 +1604,12 @@ func inpaintMaskedLogo(img *image.NRGBA, mask LogoMask) {
 			if x < b.Min.X || x >= b.Max.X {
 				continue
 			}
-			idx := bRow + lx + 1
+			c := buf[bRow+lx+1]
 			pOff := yOff + (x-b.Min.X)*4
 			invA := float32(1.0) - a
-			pix[pOff] = uint8(float32(pix[pOff])*invA + bufR[idx]*a + 0.5)
-			pix[pOff+1] = uint8(float32(pix[pOff+1])*invA + bufG[idx]*a + 0.5)
-			pix[pOff+2] = uint8(float32(pix[pOff+2])*invA + bufB[idx]*a + 0.5)
+			pix[pOff] = uint8(float32(pix[pOff])*invA + c.r*a + 0.5)
+			pix[pOff+1] = uint8(float32(pix[pOff+1])*invA + c.g*a + 0.5)
+			pix[pOff+2] = uint8(float32(pix[pOff+2])*invA + c.b*a + 0.5)
 		}
 	}
 }
