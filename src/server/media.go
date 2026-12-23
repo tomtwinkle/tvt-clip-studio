@@ -662,7 +662,7 @@ func ProbeMedia(path string, serviceID int, videoPID int) (MediaProbe, error) {
 
 func probeMediaWithLimits(path string, serviceID int, videoPID int, analyzeDur, probeSize string, strictTarget bool) (MediaProbe, error) {
 	cmd := exec.Command(
-		"ffprobe",
+		ffprobeExe(),
 		"-v", "quiet",
 		"-analyzeduration", analyzeDur,
 		"-probesize", probeSize,
@@ -1363,7 +1363,7 @@ func runFFmpegPipeContext(ctx context.Context, args ...string) ([]byte, error) {
 	fullArgs := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, args...)
 	cmdCtx, cancel := context.WithTimeout(ctx, defaultCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "ffmpeg", fullArgs...)
+	cmd := exec.CommandContext(cmdCtx, ffmpegExe(), fullArgs...)
 	hideCmdWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -1511,7 +1511,7 @@ func (fc *FrameCache) startStreamingWindowJob(p MediaProbe, deint string, startI
 			}
 		}()
 
-		cmd := exec.CommandContext(jobCtx, "ffmpeg", args...)
+		cmd := exec.CommandContext(jobCtx, ffmpegExe(), args...)
 		hideCmdWindow(cmd)
 		stdout, err := cmd.StdoutPipe()
 		var stderr bytes.Buffer
@@ -2316,7 +2316,7 @@ func ExtractAudioAndWaveform(p MediaProbe, audioOutPath, waveOutPath string, num
 	aSpec := ffmpegStreamSpec(p, "audio")
 	tmpM4a := strings.TrimSuffix(audioOutPath, filepath.Ext(audioOutPath)) + ".part.m4a"
 	cmd := exec.Command(
-		"ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		ffmpegExe(), "-y", "-hide_banner", "-loglevel", "error",
 		"-analyzeduration", "8000000", "-probesize", "10000000",
 		"-i", p.Path,
 		"-map", aSpec, "-vn", "-sn", "-dn",

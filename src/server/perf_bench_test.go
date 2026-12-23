@@ -1022,3 +1022,30 @@ func TestWriteStillOutputFile_ChunkedMetadataMatchesEmbed(t *testing.T) {
 		t.Fatalf("chunked write differs from EmbedPNGMetadata: got=%d want=%d", len(got), len(want))
 	}
 }
+
+func TestResolveToolExecutable_ParsesShimFile(t *testing.T) {
+	dir := t.TempDir()
+	realBin := filepath.Join(dir, "realtool.exe")
+	shimBin := filepath.Join(dir, "faketool.exe")
+	shimCfg := filepath.Join(dir, "faketool.shim")
+	if err := os.WriteFile(realBin, []byte("stub"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shimBin, []byte("shim"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shimCfg, []byte("path = \""+realBin+"\"\nargs = -foo\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := parseWindowsShimTarget(shimBin)
+	if !ok || got != realBin {
+		t.Fatalf("parseWindowsShimTarget got=(%q, %v), want=(%q, true)", got, ok, realBin)
+	}
+	// Missing target must return ok=false.
+	if err := os.WriteFile(shimCfg, []byte("path = \""+filepath.Join(dir, "missing.exe")+"\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got2, ok2 := parseWindowsShimTarget(shimBin); ok2 {
+		t.Fatalf("expected missing target to fail, got=(%q, %v)", got2, ok2)
+	}
+}

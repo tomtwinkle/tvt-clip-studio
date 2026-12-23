@@ -2216,7 +2216,7 @@ func extractGIFMeta(filePath string, rec *CatalogRecord) {
 
 func extractVideoMetaFFprobe(filePath string, rec *CatalogRecord) {
 	cmd := exec.Command(
-		"ffprobe", "-v", "quiet",
+		ffprobeExe(), "-v", "quiet",
 		"-print_format", "json",
 		"-show_format", "-show_streams",
 		filePath,

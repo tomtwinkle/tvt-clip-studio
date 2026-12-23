@@ -94,7 +94,7 @@ func (s *StudioServer) registerMediaAndSubtitleRoutes(mux *http.ServeMux) {
 			return
 		}
 
-		cmd := exec.CommandContext(r.Context(), "ffmpeg", args...)
+		cmd := exec.CommandContext(r.Context(), ffmpegExe(), args...)
 		hideCmdWindow(cmd)
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {

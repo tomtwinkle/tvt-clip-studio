@@ -101,7 +101,7 @@ func runCmdArgs(exe string, args ...string) error {
 
 func runFFmpeg(args ...string) error {
 	full := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, args...)
-	return runCmdArgs("ffmpeg", full...)
+	return runCmdArgs(ffmpegExe(), full...)
 }
 
 func findSystemJapaneseFont(preferred string) string {
@@ -274,7 +274,7 @@ func runFFmpegInDir(dir string, args ...string) error {
 	full := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, args...)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", full...)
+	cmd := exec.CommandContext(ctx, ffmpegExe(), full...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -1031,7 +1031,7 @@ func runFFmpegRawRGBAPipeInDir(dir string, stdinData []byte, outFrames, outW, ou
 	full := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, extraArgs...)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", full...)
+	cmd := exec.CommandContext(ctx, ffmpegExe(), full...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -1431,7 +1431,7 @@ func runFFmpegRawPipeCaptureStderrInDir(dir, logLevel string, expectedBytes int,
 	full := append([]string{"-y", "-hide_banner", "-loglevel", logLevel}, args...)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", full...)
+	cmd := exec.CommandContext(ctx, ffmpegExe(), full...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -1508,7 +1508,7 @@ func runFFmpegCaptureStderrInDir(dir, logLevel string, args ...string) (string, 
 	full := append([]string{"-y", "-hide_banner", "-loglevel", logLevel}, args...)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", full...)
+	cmd := exec.CommandContext(ctx, ffmpegExe(), full...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -1891,6 +1891,7 @@ func extractFrameToNRGBAYUVPipeInDirTracked(
 	isTS := extLow == ".ts" || extLow == ".m2ts"
 
 	attempts := []frameExtractAttempt{
+		{analyzeUs: "50000", probeSz: "131072", preSS: fastPreSS, relSS: fastRelSS, discardCorrupt: true, strictErrDetect: true},
 		{analyzeUs: "250000", probeSz: "524288", preSS: fastPreSS, relSS: fastRelSS, discardCorrupt: true, strictErrDetect: true},
 		{analyzeUs: "2000000", probeSz: "3000000", preSS: preSS, relSS: relSS, discardCorrupt: true, strictErrDetect: true},
 		{analyzeUs: "8000000", probeSz: "10000000", preSS: preSS, relSS: relSS, discardCorrupt: true, strictErrDetect: false},
@@ -1910,9 +1911,9 @@ func extractFrameToNRGBAYUVPipeInDirTracked(
 	var backupImg *image.NRGBA
 	backupT := targetT
 	for _, att := range attempts {
-		var args []string
+		args := []string{"-nostdin"}
 		if att.discardCorrupt {
-			args = append(args, "-fflags", "+discardcorrupt")
+			args = append(args, "-fflags", "+discardcorrupt+fastseek")
 		}
 		if att.strictErrDetect {
 			args = append(args, "-err_detect", "+crccheck+bitstream+buffer+explode")
@@ -1933,7 +1934,7 @@ func extractFrameToNRGBAYUVPipeInDirTracked(
 		if vf != "" {
 			args = append(args, "-vf", vf)
 		}
-		args = append(args, "-frames:v", "1", "-an", "-sn", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-")
+		args = append(args, "-frames:v", "1", "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-")
 
 		yuv, stderrText, err := runFFmpegRawPipeCaptureStderrInDir(workDir, logLevel, expectedBytes, args...)
 		if err != nil {

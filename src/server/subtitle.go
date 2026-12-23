@@ -150,7 +150,7 @@ func ExtractARIBSubtitles(probe MediaProbe) ([]SubtitleCue, error) {
 			"-f", "srt",
 			"-",
 		)
-		cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+		cmd := exec.CommandContext(ctx, ffmpegExe(), args...)
 		hideCmdWindow(cmd)
 		var out bytes.Buffer
 		cmd.Stdout = &out
@@ -1042,7 +1042,7 @@ func ExtractARIBSubtitlesASS(probe MediaProbe) (string, error) {
 		args = append(args, outArgs...)
 		args = append(args, "-f", "ass", "-")
 		args = append(args, extraOutputs...)
-		cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+		cmd := exec.CommandContext(ctx, ffmpegExe(), args...)
 		hideCmdWindow(cmd)
 		var out bytes.Buffer
 		cmd.Stdout = &out
