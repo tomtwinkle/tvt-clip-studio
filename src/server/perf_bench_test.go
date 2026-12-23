@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1047,5 +1048,70 @@ func TestResolveToolExecutable_ParsesShimFile(t *testing.T) {
 	}
 	if got2, ok2 := parseWindowsShimTarget(shimBin); ok2 {
 		t.Fatalf("expected missing target to fail, got=(%q, %v)", got2, ok2)
+	}
+}
+
+func TestSubFilterRGB24SIMDMatchesScalar(t *testing.T) {
+	for _, w := range []int{16, 31, 64, 131} {
+		const h = 4
+		im := makeSyntheticNRGBA(w, h, w)
+		rowBytes := 1 + w*3
+		rawGot := make([]byte, rowBytes*h)
+		rawWant := make([]byte, rowBytes*h)
+		var no1, no2 atomic.Bool
+		handled, ok := subFilterRGB24RowsSIMD(im.Pix, im.Stride, w, 0, h, rowBytes, rawGot, &no1)
+		if !handled {
+			continue
+		}
+		if !ok || no1.Load() {
+			t.Fatalf("w=%d: unexpected non-opaque SIMD result", w)
+		}
+		// Scalar reference loop.
+		for y := 0; y < h; y++ {
+			src := im.Pix[y*im.Stride : y*im.Stride+w*4]
+			dOff := y * rowBytes
+			rawWant[dOff] = 1
+			var pr, pg, pb byte
+			for x, di := 0, dOff+1; x < w*4; x, di = x+4, di+3 {
+				r, g, b := src[x], src[x+1], src[x+2]
+				rawWant[di] = r - pr
+				rawWant[di+1] = g - pg
+				rawWant[di+2] = b - pb
+				pr, pg, pb = r, g, b
+			}
+		}
+		if !bytes.Equal(rawGot, rawWant) {
+			t.Fatalf("w=%d: subFilterRGB24RowsSIMD differs from scalar", w)
+		}
+		// Non-opaque detection check.
+		im.Pix[(w-2)*4+3] = 200
+		_, ok2 := subFilterRGB24RowsSIMD(im.Pix, im.Stride, w, 0, h, rowBytes, rawGot, &no2)
+		if ok2 || !no2.Load() {
+			t.Fatalf("w=%d: expected SIMD non-opaque detection", w)
+		}
+	}
+}
+
+func TestWriteOpaqueNRGBAPNGDirect_BitExact(t *testing.T) {
+	im := makeSyntheticNRGBA(640, 360, 37)
+	rawPNG, err := encodePNGFast(im)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dt := time.Date(2026, 12, 3, 10, 20, 30, 0, time.Local)
+	si := SceneInfo{CutType: "通常カット", VisualTags: []string{"アニメ"}}
+	meta := BuildStillMetadata("SampleTV", "Sample Show #03", dt, 640, 360, &si, "direct test", []string{"t1"}, nil, false, "")
+	want := EmbedPNGMetadata(rawPNG, meta)
+	outPath := filepath.Join(t.TempDir(), "direct.png")
+	ok, err := writeOpaqueNRGBAPNGDirect(outPath, im, &meta, nil)
+	if err != nil || !ok {
+		t.Fatalf("writeOpaqueNRGBAPNGDirect got=(%v, %v)", ok, err)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("direct PNG write differs from EmbedPNGMetadata: got=%d want=%d", len(got), len(want))
 	}
 }

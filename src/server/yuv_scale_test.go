@@ -155,3 +155,77 @@ func BenchmarkConvertYUV420pTo4K_Lanczos(b *testing.B) {
 		}
 	}
 }
+
+func TestYUV420pSIMDMatchesScalar(t *testing.T) {
+	const dstW = 131 // odd tail coverage
+	makeRow := func(seed int) []int16 {
+		r := make([]int16, dstW)
+		for x := 0; x < dstW; x++ {
+			// Exercise clamping, negatives from ringing, and high luminance.
+			r[x] = int16(((x*197 + seed*43) % 4400) - 160)
+		}
+		return r
+	}
+	yr := [6][]int16{makeRow(1), makeRow(2), makeRow(3), makeRow(4), makeRow(5), makeRow(6)}
+	ur := [4][]int16{makeRow(7), makeRow(8), makeRow(9), makeRow(10)}
+	vr := [4][]int16{makeRow(11), makeRow(12), makeRow(13), makeRow(14)}
+	yw6 := [6]int32{-120, 420, 2100, 1800, -180, 76}
+	yw4 := [4]int32{-256, 2304, 2304, -256}
+	cw4 := [4]int32{-192, 2240, 2240, -192}
+	const (
+		cY16  = 4769
+		cRV16 = 7343
+		cGU16 = 873
+		cGV16 = 2183
+		cBU16 = 8652
+	)
+	got6 := make([]byte, dstW*4)
+	if yuvVertBT709Row6SIMD(yr[0], yr[1], yr[2], yr[3], yr[4], yr[5], ur[0], ur[1], ur[2], ur[3], vr[0], vr[1], vr[2], vr[3], yw6, cw4, got6, dstW) {
+		for x := 0; x < dstW; x++ {
+			y16 := (int32(yr[0][x])*yw6[0] + int32(yr[1][x])*yw6[1] + int32(yr[2][x])*yw6[2] +
+				int32(yr[3][x])*yw6[3] + int32(yr[4][x])*yw6[4] + int32(yr[5][x])*yw6[5] + 2048) >> 12
+			u16 := (int32(ur[0][x])*cw4[0] + int32(ur[1][x])*cw4[1] + int32(ur[2][x])*cw4[2] + int32(ur[3][x])*cw4[3] + 2048) >> 12
+			v16 := (int32(vr[0][x])*cw4[0] + int32(vr[1][x])*cw4[1] + int32(vr[2][x])*cw4[2] + int32(vr[3][x])*cw4[3] + 2048) >> 12
+			if y16 < 256 {
+				y16 = 256
+			}
+			yy := (y16 - 256) * cY16
+			du, dv := u16-2048, v16-2048
+			want := [4]byte{
+				clampByte((yy + cRV16*dv + 32768) >> 16),
+				clampByte((yy - cGU16*du - cGV16*dv + 32768) >> 16),
+				clampByte((yy + cBU16*du + 32768) >> 16),
+				255,
+			}
+			for c := 0; c < 4; c++ {
+				if got6[x*4+c] != want[c] {
+					t.Fatalf("row6 SIMD mismatch at x=%d c=%d: got=%d want=%d", x, c, got6[x*4+c], want[c])
+				}
+			}
+		}
+	}
+	got4 := make([]byte, dstW*4)
+	if yuvVertBT709Row4SIMD(yr[0], yr[1], yr[2], yr[3], ur[0], ur[1], ur[2], ur[3], vr[0], vr[1], vr[2], vr[3], yw4, cw4, got4, dstW) {
+		for x := 0; x < dstW; x++ {
+			y16 := (int32(yr[0][x])*yw4[0] + int32(yr[1][x])*yw4[1] + int32(yr[2][x])*yw4[2] + int32(yr[3][x])*yw4[3] + 2048) >> 12
+			u16 := (int32(ur[0][x])*cw4[0] + int32(ur[1][x])*cw4[1] + int32(ur[2][x])*cw4[2] + int32(ur[3][x])*cw4[3] + 2048) >> 12
+			v16 := (int32(vr[0][x])*cw4[0] + int32(vr[1][x])*cw4[1] + int32(vr[2][x])*cw4[2] + int32(vr[3][x])*cw4[3] + 2048) >> 12
+			if y16 < 256 {
+				y16 = 256
+			}
+			yy := (y16 - 256) * cY16
+			du, dv := u16-2048, v16-2048
+			want := [4]byte{
+				clampByte((yy + cRV16*dv + 32768) >> 16),
+				clampByte((yy - cGU16*du - cGV16*dv + 32768) >> 16),
+				clampByte((yy + cBU16*du + 32768) >> 16),
+				255,
+			}
+			for c := 0; c < 4; c++ {
+				if got4[x*4+c] != want[c] {
+					t.Fatalf("row4 SIMD mismatch at x=%d c=%d: got=%d want=%d", x, c, got4[x*4+c], want[c])
+				}
+			}
+		}
+	}
+}

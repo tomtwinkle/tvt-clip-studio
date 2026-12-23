@@ -189,13 +189,48 @@ func clampI16(v, lo, hi int32) int16 {
 	return int16(v)
 }
 
+var nrgbaPixPool sync.Pool
+
+const maxPooledNRGBAPixCap = 36 * 1024 * 1024
+
+// getPooledNRGBA borrows a contiguous pixel buffer sized for w*h NRGBA pixels.
+// Callers must ensure no goroutine retains dst after putPooledNRGBA is called.
+func getPooledNRGBA(w, h int) (*image.NRGBA, *[]byte) {
+	need := w * h * 4
+	if need <= 0 || need > maxPooledNRGBAPixCap {
+		return image.NewNRGBA(image.Rect(0, 0, w, h)), nil
+	}
+	if p := nrgbaPixPool.Get(); p != nil {
+		bp := p.(*[]byte)
+		if cap(*bp) >= need {
+			pix := (*bp)[:need]
+			return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, bp
+		}
+	}
+	b := make([]byte, need)
+	bp := &b
+	return &image.NRGBA{Pix: b, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, bp
+}
+
+func putPooledNRGBA(bp *[]byte) {
+	if bp != nil && cap(*bp) <= maxPooledNRGBAPixCap {
+		nrgbaPixPool.Put(bp)
+	}
+}
+
 func convertYUV420pBT709SameSize(yuv []byte, w, h int) *image.NRGBA {
+	return convertYUV420pBT709SameSizeInto(yuv, w, h, nil)
+}
+
+func convertYUV420pBT709SameSizeInto(yuv []byte, w, h int, dst *image.NRGBA) *image.NRGBA {
 	cw := w / 2
 	ch := h / 2
 	yPlane := yuv[:w*h]
 	uPlane := yuv[w*h : w*h+cw*ch]
 	vPlane := yuv[w*h+cw*ch : w*h+2*cw*ch]
-	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if dst == nil || dst.Bounds().Dx() != w || dst.Bounds().Dy() != h || dst.Stride < w*4 || len(dst.Pix) < (h-1)*dst.Stride+w*4 {
+		dst = image.NewNRGBA(image.Rect(0, 0, w, h))
+	}
 	pix := dst.Pix
 	stride := dst.Stride
 
@@ -348,6 +383,10 @@ func clampRowIdx(y, maxY int) int {
 // directly to a scaled *image.NRGBA using parallel separable Lanczos-3, Bicubic, or Spline
 // resampling in Pure Go (no unsafe, zero FFmpeg 4K swscale/PNG bottleneck).
 func convertYUV420pBT709ToNRGBAScaled(yuv []byte, srcW, srcH, dstW, dstH int, method string) (*image.NRGBA, error) {
+	return convertYUV420pBT709ToNRGBAScaledInto(yuv, srcW, srcH, dstW, dstH, method, nil)
+}
+
+func convertYUV420pBT709ToNRGBAScaledInto(yuv []byte, srcW, srcH, dstW, dstH int, method string, dst *image.NRGBA) (*image.NRGBA, error) {
 	if srcW <= 0 || srcH <= 0 || srcW%2 != 0 || srcH%2 != 0 || dstW <= 0 || dstH <= 0 {
 		return nil, fmt.Errorf("invalid yuv420p scale dimensions %dx%d -> %dx%d", srcW, srcH, dstW, dstH)
 	}
@@ -356,7 +395,7 @@ func convertYUV420pBT709ToNRGBAScaled(yuv []byte, srcW, srcH, dstW, dstH int, me
 		return nil, fmt.Errorf("yuv420p byte length mismatch: got %d, want %d", len(yuv), want)
 	}
 	if srcW == dstW && srcH == dstH {
-		return convertYUV420pBT709SameSize(yuv, srcW, srcH), nil
+		return convertYUV420pBT709SameSizeInto(yuv, srcW, srcH, dst), nil
 	}
 
 	norm := normalizeYUVScaleMethod(method)
@@ -384,7 +423,9 @@ func convertYUV420pBT709ToNRGBAScaled(yuv []byte, srcW, srcH, dstW, dstH int, me
 	horizResamplePlaneToI16(uPlane, cw, ch, cXTaps, 4, tmpU, dstW)
 	horizResamplePlaneToI16(vPlane, cw, ch, cXTaps, 4, tmpV, dstW)
 
-	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	if dst == nil || dst.Bounds().Dx() != dstW || dst.Bounds().Dy() != dstH || dst.Stride < dstW*4 || len(dst.Pix) < (dstH-1)*dst.Stride+dstW*4 {
+		dst = image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	}
 	pix := dst.Pix
 	stride := dst.Stride
 
@@ -444,6 +485,9 @@ func convertYUV420pBT709ToNRGBAScaled(yuv []byte, srcW, srcH, dstW, dstH int, me
 				_ = yr4[dstW-1]
 				_ = yr5[dstW-1]
 
+				if yuvVertBT709Row6SIMD(yr0, yr1, yr2, yr3, yr4, yr5, ur0, ur1, ur2, ur3, vr0, vr1, vr2, vr3, yt.weights, [4]int32(ct.weights[:4]), dRow, dstW) {
+					continue
+				}
 				for x := 0; x < dstW; x++ {
 					y16 := (int32(yr0[x])*yw0 + int32(yr1[x])*yw1 + int32(yr2[x])*yw2 +
 						int32(yr3[x])*yw3 + int32(yr4[x])*yw4 + int32(yr5[x])*yw5 + 2048) >> 12
@@ -472,6 +516,9 @@ func convertYUV420pBT709ToNRGBAScaled(yuv []byte, srcW, srcH, dstW, dstH int, me
 				_ = yr2[dstW-1]
 				_ = yr3[dstW-1]
 
+				if yuvVertBT709Row4SIMD(yr0, yr1, yr2, yr3, ur0, ur1, ur2, ur3, vr0, vr1, vr2, vr3, [4]int32(yt.weights[:4]), [4]int32(ct.weights[:4]), dRow, dstW) {
+					continue
+				}
 				for x := 0; x < dstW; x++ {
 					y16 := (int32(yr0[x])*yw0 + int32(yr1[x])*yw1 + int32(yr2[x])*yw2 + int32(yr3[x])*yw3 + 2048) >> 12
 					u16 := (int32(ur0[x])*cw0 + int32(ur1[x])*cw1 + int32(ur2[x])*cw2 + int32(ur3[x])*cw3 + 2048) >> 12

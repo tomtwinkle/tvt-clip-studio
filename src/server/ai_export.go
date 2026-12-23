@@ -454,6 +454,9 @@ func writePNGChunk(buf *bytes.Buffer, typ string, data []byte) {
 }
 
 func subFilterRGB24Rows(pix []byte, stride, w, yStart, yEnd, rowBytes int, raw []byte, nonOpaque *atomic.Bool) bool {
+	if handled, ok := subFilterRGB24RowsSIMD(pix, stride, w, yStart, yEnd, rowBytes, raw, nonOpaque); handled {
+		return ok
+	}
 	srcRowLen := w * 4
 	for y := yStart; y < yEnd; y++ {
 		if nonOpaque.Load() {
@@ -527,7 +530,21 @@ func stripesPixelsEqual(pixA []byte, strideA int, pixB []byte, strideB int, w, y
 	return true
 }
 
+func writeOpaqueNRGBAPNGDirect(outPath string, img *image.NRGBA, metaVal *StillMetadata, cache *fastPNGStripeCache) (bool, error) {
+	if img == nil {
+		return false, nil
+	}
+	b := img.Bounds()
+	off := img.PixOffset(b.Min.X, b.Min.Y)
+	_, _, ok, err := encodeOpaqueRGB24PNGInternal(img.Pix[off:], img.Stride, b.Dx(), b.Dy(), cache, false, outPath, metaVal)
+	return ok, err
+}
+
 func encodeOpaqueRGB24PNGWithCache(pix []byte, stride, w, h int, cache *fastPNGStripeCache, saveCache bool) ([]byte, *fastPNGStripeCache, bool, error) {
+	return encodeOpaqueRGB24PNGInternal(pix, stride, w, h, cache, saveCache, "", nil)
+}
+
+func encodeOpaqueRGB24PNGInternal(pix []byte, stride, w, h int, cache *fastPNGStripeCache, saveCache bool, directOutPath string, metaVal *StillMetadata) ([]byte, *fastPNGStripeCache, bool, error) {
 	if w <= 0 || h <= 0 || stride < w*4 || len(pix) < (h-1)*stride+w*4 {
 		return nil, nil, false, nil
 	}
@@ -671,6 +688,48 @@ func encodeOpaqueRGB24PNGWithCache(pix []byte, stride, w, h int, cache *fastPNGS
 				payloadSum += len(stripeBytes[wi])
 			}
 			idatLen := 2 + payloadSum + 4
+			if directOutPath != "" {
+				var hdr [33]byte
+				copy(hdr[0:8], []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A})
+				binary.BigEndian.PutUint32(hdr[8:12], 13)
+				copy(hdr[12:16], "IHDR")
+				binary.BigEndian.PutUint32(hdr[16:20], uint32(w))
+				binary.BigEndian.PutUint32(hdr[20:24], uint32(h))
+				hdr[24] = 8
+				hdr[25] = 2
+				binary.BigEndian.PutUint32(hdr[29:33], crc32.ChecksumIEEE(hdr[12:29]))
+
+				var idatHdr [10]byte
+				binary.BigEndian.PutUint32(idatHdr[0:4], uint32(idatLen))
+				copy(idatHdr[4:8], "IDAT")
+				idatHdr[8] = 0x78
+				idatHdr[9] = 0x01
+				crc := crc32.ChecksumIEEE(idatHdr[4:10])
+				chunks := make([][]byte, 0, workers+4)
+				chunks = append(chunks, hdr[:])
+				if metaVal != nil {
+					chunks = append(chunks, buildPNGMetadataChunks(*metaVal))
+				}
+				chunks = append(chunks, idatHdr[:])
+				for wi := 0; wi < workers; wi++ {
+					bs := stripeBytes[wi]
+					chunks = append(chunks, bs)
+					crc = crc32Combine(crc, crcs[wi], len(bs))
+				}
+				var trailer [20]byte
+				binary.BigEndian.PutUint32(trailer[0:4], adler)
+				crc = crc32.Update(crc, crc32.IEEETable, trailer[0:4])
+				binary.BigEndian.PutUint32(trailer[4:8], crc)
+				copy(trailer[8:20], []byte{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82})
+				chunks = append(chunks, trailer[:])
+				if wErr := atomicWriteFileChunks(directOutPath, 0644, chunks...); wErr != nil {
+					return nil, nil, true, wErr
+				}
+				if metaVal != nil {
+					_ = os.Chtimes(directOutPath, metaVal.DT, metaVal.DT)
+				}
+				return nil, nil, true, nil
+			}
 			out := make([]byte, 0, 8+25+12+idatLen+12)
 			out = append(out, 137, 80, 78, 71, 13, 10, 26, 10)
 			var ihdr [13]byte
@@ -1860,6 +1919,19 @@ func extractFrameToNRGBAYUVPipeInDirTracked(
 	upscaleMethod string,
 	withPTS, allowConcealRetry bool,
 ) (*image.NRGBA, float64, bool, error) {
+	return extractFrameToNRGBAYUVPipeInDirTrackedInto(workDir, probe, targetT, preMargin, preFilterChain, srcW, srcH, dstW, dstH, upscaleMethod, withPTS, allowConcealRetry, nil)
+}
+
+func extractFrameToNRGBAYUVPipeInDirTrackedInto(
+	workDir string,
+	probe MediaProbe,
+	targetT, preMargin float64,
+	preFilterChain string,
+	srcW, srcH, dstW, dstH int,
+	upscaleMethod string,
+	withPTS, allowConcealRetry bool,
+	dst *image.NRGBA,
+) (*image.NRGBA, float64, bool, error) {
 	if srcW <= 0 || srcH <= 0 || srcW%2 != 0 || srcH%2 != 0 || dstW <= 0 || dstH <= 0 {
 		return nil, targetT, false, errYUVPipeMismatch
 	}
@@ -1944,7 +2016,7 @@ func extractFrameToNRGBAYUVPipeInDirTracked(
 			}
 			continue
 		}
-		img, scErr := convertYUV420pBT709ToNRGBAScaled(yuv, srcW, srcH, dstW, dstH, upscaleMethod)
+		img, scErr := convertYUV420pBT709ToNRGBAScaledInto(yuv, srcW, srcH, dstW, dstH, upscaleMethod, dst)
 		if scErr != nil {
 			return nil, targetT, false, scErr
 		}
@@ -2391,6 +2463,17 @@ func captureFromTSBytesInternal(
 
 	basePNG := filepath.Join(tmpWorkDir, "base.png")
 	var workImg *image.NRGBA
+	var pooledPix *[]byte
+	var cleanWg sync.WaitGroup
+	cleanStarted := false
+	defer func() {
+		if cleanStarted {
+			cleanWg.Wait()
+		}
+		if pooledPix != nil {
+			putPooledNRGBA(pooledPix)
+		}
+	}()
 	var rawPNG []byte
 	modified := false
 	actualSubT := targetT
@@ -2400,7 +2483,11 @@ func captureFromTSBytesInternal(
 		yuvOK := false
 		if canUseNativeYUVPipe(preset, probe, targetW, targetH) {
 			preChain := buildStillPreScaleFilterChain(preset, deintMode)
-			if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTracked(tmpWorkDir, probe, targetT, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, true, true); yErr == nil && yImg != nil {
+			var dstBuf *image.NRGBA
+			if !copyClipboard {
+				dstBuf, pooledPix = getPooledNRGBA(targetW, targetH)
+			}
+			if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTrackedInto(tmpWorkDir, probe, targetT, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, true, true, dstBuf); yErr == nil && yImg != nil {
 				workImg, rawPNG, modified, actualSubT, extractedT = yImg, nil, true, yT, yT
 				yuvOK = true
 				if isCorruptConcealedFrame(workImg) {
@@ -2409,6 +2496,9 @@ func captureFromTSBytesInternal(
 						workImg, rawPNG, modified, actualSubT, extractedT = cImg, nil, true, cT, cT
 					}
 				}
+			} else if pooledPix != nil {
+				putPooledNRGBA(pooledPix)
+				pooledPix = nil
 			}
 		}
 		if !yuvOK {
@@ -2488,7 +2578,11 @@ func captureFromTSBytesInternal(
 			yuvOK := false
 			if canUseNativeYUVPipe(cpuPreset, probe, targetW, targetH) {
 				preChain := buildStillPreScaleFilterChain(cpuPreset, deintMode)
-				if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTracked(tmpWorkDir, probe, targetT, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, withPTS, true); yErr == nil && yImg != nil {
+				var dstBuf *image.NRGBA
+				if !copyClipboard {
+					dstBuf, pooledPix = getPooledNRGBA(targetW, targetH)
+				}
+				if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTrackedInto(tmpWorkDir, probe, targetT, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, withPTS, true, dstBuf); yErr == nil && yImg != nil {
 					workImg, rawPNG, modified, extractedT, actualSubT = yImg, nil, true, yT, yT
 					yuvOK = true
 					if isCorruptConcealedFrame(workImg) {
@@ -2497,6 +2591,9 @@ func captureFromTSBytesInternal(
 							workImg, rawPNG, modified, extractedT, actualSubT = cImg, nil, true, cT, cT
 						}
 					}
+				} else if pooledPix != nil {
+					putPooledNRGBA(pooledPix)
+					pooledPix = nil
 				}
 			}
 			if !yuvOK {
@@ -2707,7 +2804,6 @@ func captureFromTSBytesInternal(
 	}
 	canOverlapClean := wantExtraSub && baseCleanImg != nil && ext == "png" && !burnSubtitles && !hasNico && scaledCrop == nil && !asyncEnhance
 	var cleanCacheCh chan *fastPNGStripeCache
-	var cleanWg sync.WaitGroup
 	var cleanWriteErr error
 	var sz int64
 	if canOverlapClean {
@@ -2718,6 +2814,7 @@ func captureFromTSBytesInternal(
 		cleanPath := diskPath
 		cleanMeta := syncMeta
 		cacheCh := cleanCacheCh
+		cleanStarted = true
 		cleanWg.Add(1)
 		go func() {
 			defer cleanWg.Done()
@@ -2755,27 +2852,45 @@ func captureFromTSBytesInternal(
 			}
 		}()
 	} else {
-		if modified || len(rawPNG) == 0 {
-			rawPNG, err = encodePNGFast(workImg)
-			if err != nil {
-				return nil, err
+		wroteDirect := false
+		if ext == "png" && workImg != nil && (modified || len(rawPNG) == 0) {
+			dOK, dErr := writeOpaqueNRGBAPNGDirect(diskPath, workImg, syncMeta, nil)
+			if dErr != nil {
+				return nil, dErr
+			}
+			if dOK {
+				wroteDirect = true
+				if syncMeta == nil && useEmbed {
+					_ = os.Chtimes(diskPath, dtCap, dtCap)
+				}
+				if stOut, _ := os.Stat(diskPath); stOut != nil {
+					sz = stOut.Size()
+				}
 			}
 		}
-		finalWorkPNG := ""
-		if ext != "png" {
-			finalWorkPNG = filepath.Join(tmpWorkDir, "final_src.png")
-			if err := os.WriteFile(finalWorkPNG, rawPNG, 0644); err != nil {
+		if !wroteDirect {
+			if modified || len(rawPNG) == 0 {
+				rawPNG, err = encodePNGFast(workImg)
+				if err != nil {
+					return nil, err
+				}
+			}
+			finalWorkPNG := ""
+			if ext != "png" {
+				finalWorkPNG = filepath.Join(tmpWorkDir, "final_src.png")
+				if err := os.WriteFile(finalWorkPNG, rawPNG, 0644); err != nil {
+					return nil, err
+				}
+			}
+			if err := writeStillOutputFile(diskPath, ext, finalWorkPNG, rawPNG, encArgs, syncMeta); err != nil {
 				return nil, err
 			}
-		}
-		if err := writeStillOutputFile(diskPath, ext, finalWorkPNG, rawPNG, encArgs, syncMeta); err != nil {
-			return nil, err
-		}
-		if syncMeta == nil && useEmbed {
-			_ = os.Chtimes(diskPath, dtCap, dtCap)
-		}
-		if stOut, _ := os.Stat(diskPath); stOut != nil {
-			sz = stOut.Size()
+			if syncMeta == nil && useEmbed {
+				_ = os.Chtimes(diskPath, dtCap, dtCap)
+			}
+			if stOut, _ := os.Stat(diskPath); stOut != nil {
+				sz = stOut.Size()
+			}
 		}
 	}
 
@@ -2903,6 +3018,7 @@ func captureFromTSBytesInternal(
 	}
 	if canOverlapClean {
 		cleanWg.Wait()
+		cleanStarted = false
 		if cleanWriteErr != nil {
 			return nil, cleanWriteErr
 		}
@@ -3120,20 +3236,13 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 		metaJob   MetaWriteJob
 	}
 	outcomes := make([]varWriteOutcome, len(preps))
+	var directCache *fastPNGStripeCache
 	writeOne := func(idx int) {
 		pv := preps[idx]
 		vName, vImg, vPNG := pv.name, pv.img, pv.png
 		if pv.err != nil {
 			logMsg("[multi-cap] encode PNG failed for %s: %v", vName, pv.err)
 			return
-		}
-		vFinalPNG := ""
-		if req.ext != "png" {
-			vFinalPNG = filepath.Join(req.tmpWorkDir, "final_"+vName+".png")
-			if wErr := os.WriteFile(vFinalPNG, vPNG, 0644); wErr != nil {
-				logMsg("[multi-cap] write temp PNG failed for %s: %v", vName, wErr)
-				return
-			}
 		}
 		vBurnSub := vName == "sub" || vName == "sub_nico"
 		vw, vh := vImg.Bounds().Dx(), vImg.Bounds().Dy()
@@ -3150,9 +3259,37 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 		if stageVar {
 			vDiskPath = withTempPrefix(vPath)
 		}
-		if wErr := writeStillOutputFile(vDiskPath, req.ext, vFinalPNG, vPNG, req.encArgs, vSyncMeta); wErr != nil {
-			logMsg("[multi-cap] write failed for %s (%s): %v", vName, vPath, wErr)
-			return
+		wroteDirect := false
+		if req.ext == "png" && len(vPNG) == 0 && vImg != nil {
+			c := directCache
+			dOK, dErr := writeOpaqueNRGBAPNGDirect(vDiskPath, vImg, vSyncMeta, c)
+			if dErr != nil {
+				logMsg("[multi-cap] direct write failed for %s (%s): %v", vName, vPath, dErr)
+				return
+			}
+			wroteDirect = dOK
+			if !wroteDirect {
+				var eErr error
+				vPNG, eErr = encodePNGFast(vImg)
+				if eErr != nil {
+					logMsg("[multi-cap] encode PNG failed for %s: %v", vName, eErr)
+					return
+				}
+			}
+		}
+		if !wroteDirect {
+			vFinalPNG := ""
+			if req.ext != "png" {
+				vFinalPNG = filepath.Join(req.tmpWorkDir, "final_"+vName+".png")
+				if wErr := os.WriteFile(vFinalPNG, vPNG, 0644); wErr != nil {
+					logMsg("[multi-cap] write temp PNG failed for %s: %v", vName, wErr)
+					return
+				}
+			}
+			if wErr := writeStillOutputFile(vDiskPath, req.ext, vFinalPNG, vPNG, req.encArgs, vSyncMeta); wErr != nil {
+				logMsg("[multi-cap] write failed for %s (%s): %v", vName, vPath, wErr)
+				return
+			}
 		}
 		if vSyncMeta == nil && req.useEmbed {
 			_ = os.Chtimes(vDiskPath, req.dtCap, req.dtCap)
@@ -3177,7 +3314,31 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 		}
 		outcomes[idx] = oc
 	}
-	if baseCache == nil && len(encIdxs) == 2 && len(preps) == 2 {
+	if req.ext == "png" && baseCache != nil && len(preps) >= 2 {
+		directCache = baseCache
+		var wWg sync.WaitGroup
+		for i := range preps {
+			wWg.Add(1)
+			go func(idx int) {
+				defer wWg.Done()
+				writeOne(idx)
+			}(i)
+		}
+		wWg.Wait()
+	} else if req.ext == "png" && baseCache == nil && len(encIdxs) == 2 && len(preps) == 2 {
+		i0, i1 := encIdxs[0], encIdxs[1]
+		var subCache *fastPNGStripeCache
+		preps[i0].png, subCache, preps[i0].err = encodePNGFastWithCache(preps[i0].img, nil, true)
+		directCache = subCache
+		var wWg sync.WaitGroup
+		wWg.Add(1)
+		go func(idx int) {
+			defer wWg.Done()
+			writeOne(idx)
+		}(i0)
+		writeOne(i1)
+		wWg.Wait()
+	} else if baseCache == nil && len(encIdxs) == 2 && len(preps) == 2 {
 		i0, i1 := encIdxs[0], encIdxs[1]
 		var subCache *fastPNGStripeCache
 		preps[i0].png, subCache, preps[i0].err = encodePNGFastWithCache(preps[i0].img, nil, true)
