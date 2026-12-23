@@ -924,3 +924,101 @@ func TestRound2PureGoOptimizations(t *testing.T) {
 		t.Fatalf("re-embed changed size: %d vs %d", len(reembedded), len(embedded))
 	}
 }
+
+func TestCRC32CombineMatchesIEEE(t *testing.T) {
+	buf := make([]byte, 8192)
+	for i := range buf {
+		buf[i] = byte((i*31 + 17) ^ (i >> 3))
+	}
+	splits := []int{0, 1, 2, 3, 7, 64, 511, 1024, 4093, len(buf) - 1, len(buf)}
+	for _, s := range splits {
+		want := crc32.ChecksumIEEE(buf)
+		c1 := crc32.ChecksumIEEE(buf[:s])
+		c2 := crc32.ChecksumIEEE(buf[s:])
+		got := crc32Combine(c1, c2, len(buf)-s)
+		if got != want {
+			t.Fatalf("split=%d: crc32Combine got=0x%08x want=0x%08x", s, got, want)
+		}
+	}
+}
+
+func TestEncodePNGFastWithCache_BitExact(t *testing.T) {
+	base := makeSyntheticNRGBA(640, 360, 19)
+	basePNG, cache, err := encodePNGFastWithCache(base, nil, true)
+	if err != nil {
+		t.Fatalf("encode base with cache failed: %v", err)
+	}
+	if cache == nil {
+		t.Fatalf("expected non-nil stripe cache for 640x360 opaque image")
+	}
+	decBase, err := png.Decode(bytes.NewReader(basePNG))
+	if err != nil {
+		t.Fatalf("decode base PNG failed: %v", err)
+	}
+	if imagesVisiblyDiffer(base, decBase) {
+		t.Fatalf("decoded base differs from source")
+	}
+
+	// Clone base before mutating bottom rows (cache borrows base.Pix read-only).
+	mod := image.NewNRGBA(base.Bounds())
+	copy(mod.Pix, base.Pix)
+	for y := 355; y < 358; y++ {
+		for x := 40; x < 200; x++ {
+			off := y*mod.Stride + x*4
+			mod.Pix[off] = 255 - mod.Pix[off]
+			mod.Pix[off+1] = uint8((x + y) & 0xFF)
+			mod.Pix[off+2] = 240
+			mod.Pix[off+3] = 255
+		}
+	}
+	modCachedPNG, _, err := encodePNGFastWithCache(mod, cache, false)
+	if err != nil {
+		t.Fatalf("encode modified with cache failed: %v", err)
+	}
+	modUncachedPNG, err := encodePNGFast(mod)
+	if err != nil {
+		t.Fatalf("encode modified uncached failed: %v", err)
+	}
+	if !bytes.Equal(modCachedPNG, modUncachedPNG) {
+		t.Fatalf("cached PNG bytes differ from uncached: cached=%d uncached=%d", len(modCachedPNG), len(modUncachedPNG))
+	}
+	decMod, err := png.Decode(bytes.NewReader(modCachedPNG))
+	if err != nil {
+		t.Fatalf("decode modified PNG failed: %v", err)
+	}
+	for y := 0; y < 360; y++ {
+		for x := 0; x < 640; x++ {
+			off := y*mod.Stride + x*4
+			r, g, b, a := decMod.At(x, y).RGBA()
+			if uint8(r>>8) != mod.Pix[off] || uint8(g>>8) != mod.Pix[off+1] || uint8(b>>8) != mod.Pix[off+2] || uint8(a>>8) != mod.Pix[off+3] {
+				t.Fatalf("pixel mismatch at (%d,%d)", x, y)
+			}
+		}
+	}
+}
+
+func TestWriteStillOutputFile_ChunkedMetadataMatchesEmbed(t *testing.T) {
+	im := makeSyntheticNRGBA(640, 360, 29)
+	rawPNG, err := encodePNGFast(im)
+	if err != nil {
+		t.Fatalf("encodePNGFast failed: %v", err)
+	}
+	if !pngHasSimpleIHDRIDATIEND(rawPNG) {
+		t.Fatalf("expected fast PNG to match simple IHDR+IDAT+IEND layout")
+	}
+	dt := time.Date(2026, 12, 2, 12, 34, 56, 0, time.Local)
+	si := SceneInfo{CutType: "通常カット", VisualTags: []string{"アニメ"}}
+	meta := BuildStillMetadata("SampleTV", "Sample Show #02", dt, 640, 360, &si, "test desc", []string{"tag1"}, nil, false, "")
+	want := EmbedPNGMetadata(rawPNG, meta)
+	outPath := filepath.Join(t.TempDir(), "chunked.png")
+	if err := writeStillOutputFile(outPath, "png", "", rawPNG, nil, &meta); err != nil {
+		t.Fatalf("writeStillOutputFile failed: %v", err)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read output failed: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("chunked write differs from EmbedPNGMetadata: got=%d want=%d", len(got), len(want))
+	}
+}

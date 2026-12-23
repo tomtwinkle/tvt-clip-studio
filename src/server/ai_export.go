@@ -348,6 +348,77 @@ func adler32Combine(adler1, adler2 uint32, len2 int) uint32 {
 	return uint32((s2 << 16) | s1)
 }
 
+// gf2MatrixTimes / gf2MatrixSquare / crc32Combine merge IEEE CRC-32 checksums of contiguous
+// byte slices A and B given len(B) in O(log len(B)) time (standard zlib GF(2) operator method).
+func gf2MatrixTimes(mat *[32]uint32, vec uint32) uint32 {
+	var sum uint32
+	i := 0
+	for vec != 0 {
+		if vec&1 != 0 {
+			sum ^= mat[i]
+		}
+		vec >>= 1
+		i++
+	}
+	return sum
+}
+
+func gf2MatrixSquare(square, mat *[32]uint32) {
+	for n := 0; n < 32; n++ {
+		square[n] = gf2MatrixTimes(mat, mat[n])
+	}
+}
+
+func crc32Combine(crc1, crc2 uint32, len2 int) uint32 {
+	if len2 <= 0 {
+		return crc1
+	}
+	var even [32]uint32
+	var odd [32]uint32
+	odd[0] = 0xedb88320
+	row := uint32(1)
+	for n := 1; n < 32; n++ {
+		odd[n] = row
+		row <<= 1
+	}
+	gf2MatrixSquare(&even, &odd)
+	gf2MatrixSquare(&odd, &even)
+	l := uint64(len2)
+	for {
+		gf2MatrixSquare(&even, &odd)
+		if l&1 != 0 {
+			crc1 = gf2MatrixTimes(&even, crc1)
+		}
+		l >>= 1
+		if l == 0 {
+			break
+		}
+		gf2MatrixSquare(&odd, &even)
+		if l&1 != 0 {
+			crc1 = gf2MatrixTimes(&odd, crc1)
+		}
+		l >>= 1
+		if l == 0 {
+			break
+		}
+	}
+	return crc1 ^ crc2
+}
+
+// fastPNGStripeCache stores per-stripe compressed DEFLATE payloads, Adler-32, and CRC-32
+// values from an opaque base NRGBA image so variant encodes (e.g. subtitle overlays) skip
+// unchanged stripes completely. basePix is borrowed read-only and must not be mutated while
+// the cache is active; stripes alias the returned PNG buffer (immutable after return).
+type fastPNGStripeCache struct {
+	w, h, workers int
+	basePix       []byte
+	baseStride    int
+	stripes       [][]byte
+	adlers        []uint32
+	crcs          []uint32
+	rawLens       []int
+}
+
 func appendPNGChunk(dst []byte, typ string, data []byte) []byte {
 	var hdr [8]byte
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(len(data)))
@@ -440,8 +511,25 @@ func subFilterRGB24Rows(pix []byte, stride, w, yStart, yEnd, rowBytes int, raw [
 }
 
 func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
+	data, _, ok, err := encodeOpaqueRGB24PNGWithCache(pix, stride, w, h, nil, false)
+	return data, ok, err
+}
+
+func stripesPixelsEqual(pixA []byte, strideA int, pixB []byte, strideB int, w, ys, ye int) bool {
+	rowBytes := w * 4
+	for y := ys; y < ye; y++ {
+		oa := y * strideA
+		ob := y * strideB
+		if !bytes.Equal(pixA[oa:oa+rowBytes], pixB[ob:ob+rowBytes]) {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeOpaqueRGB24PNGWithCache(pix []byte, stride, w, h int, cache *fastPNGStripeCache, saveCache bool) ([]byte, *fastPNGStripeCache, bool, error) {
 	if w <= 0 || h <= 0 || stride < w*4 || len(pix) < (h-1)*stride+w*4 {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	rowBytes := 1 + w*3
 	need := rowBytes * h
@@ -469,15 +557,18 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 
 	var nonOpaque atomic.Bool
 	if need >= 256*1024 && h >= 128 && runtime.GOMAXPROCS(0) > 1 {
-		workers := min(8, runtime.GOMAXPROCS(0))
+		workers := min(12, runtime.GOMAXPROCS(0))
 		if maxByRows := h / 16; maxByRows < workers {
 			workers = maxByRows
 		}
 		if workers >= 2 {
-			var stripeBufs [8]*bytes.Buffer
-			var adlers [8]uint32
-			var stripeLens [8]int
-			var stripeErrs [8]error
+			const maxStripeWorkers = 12
+			var stripeBufs [maxStripeWorkers]*bytes.Buffer
+			var stripeBytes [maxStripeWorkers][]byte
+			var adlers [maxStripeWorkers]uint32
+			var crcs [maxStripeWorkers]uint32
+			var stripeLens [maxStripeWorkers]int
+			var stripeErrs [maxStripeWorkers]error
 			defer func() {
 				for wi := 0; wi < workers; wi++ {
 					if sb := stripeBufs[wi]; sb != nil && sb.Cap() <= maxPooledPNGStripeCap {
@@ -486,6 +577,8 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 					}
 				}
 			}()
+			canReuse := cache != nil && cache.w == w && cache.h == h && cache.workers == workers &&
+				len(cache.stripes) == workers && len(cache.basePix) >= (h-1)*cache.baseStride+w*4
 
 			var wg sync.WaitGroup
 			wg.Add(workers)
@@ -494,6 +587,13 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 				yEnd := ((wi + 1) * h) / workers
 				go func(idx, ys, ye int) {
 					defer wg.Done()
+					if canReuse && stripesPixelsEqual(pix, stride, cache.basePix, cache.baseStride, w, ys, ye) {
+						stripeBytes[idx] = cache.stripes[idx]
+						adlers[idx] = cache.adlers[idx]
+						crcs[idx] = cache.crcs[idx]
+						stripeLens[idx] = cache.rawLens[idx]
+						return
+					}
 					if !subFilterRGB24Rows(pix, stride, w, ys, ye, rowBytes, raw, &nonOpaque) {
 						return
 					}
@@ -548,24 +648,27 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 					}
 					fw.Reset(io.Discard)
 					fastPNGFlatePool.Put(fw)
+					bs := sb.Bytes()
+					stripeBytes[idx] = bs
+					crcs[idx] = crc32.ChecksumIEEE(bs)
 				}(wi, yStart, yEnd)
 			}
 			wg.Wait()
 
 			if nonOpaque.Load() {
-				return nil, false, nil
+				return nil, nil, false, nil
 			}
 			for wi := 0; wi < workers; wi++ {
 				if stripeErrs[wi] != nil {
-					return nil, false, stripeErrs[wi]
+					return nil, nil, false, stripeErrs[wi]
 				}
 			}
 
 			adler := adlers[0]
-			payloadSum := stripeBufs[0].Len()
+			payloadSum := len(stripeBytes[0])
 			for wi := 1; wi < workers; wi++ {
 				adler = adler32Combine(adler, adlers[wi], stripeLens[wi])
-				payloadSum += stripeBufs[wi].Len()
+				payloadSum += len(stripeBytes[wi])
 			}
 			idatLen := 2 + payloadSum + 4
 			out := make([]byte, 0, 8+25+12+idatLen+12)
@@ -581,17 +684,44 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 			out = append(out, 0, 0, 0, 0, 'I', 'D', 'A', 'T', 0x78, 0x01)
 			idatTypeOff := idatLenOff + 4
 			binary.BigEndian.PutUint32(out[idatLenOff:idatTypeOff], uint32(idatLen))
+			crc := crc32.ChecksumIEEE(out[idatTypeOff:])
+			var stripeOffsets [maxStripeWorkers][2]int
 			for wi := 0; wi < workers; wi++ {
-				out = append(out, stripeBufs[wi].Bytes()...)
+				bs := stripeBytes[wi]
+				st := len(out)
+				out = append(out, bs...)
+				stripeOffsets[wi] = [2]int{st, len(out)}
+				crc = crc32Combine(crc, crcs[wi], len(bs))
 			}
 			var trailer [8]byte
 			binary.BigEndian.PutUint32(trailer[0:4], adler)
 			out = append(out, trailer[0:4]...)
-			crc := crc32.ChecksumIEEE(out[idatTypeOff:])
+			crc = crc32.Update(crc, crc32.IEEETable, trailer[0:4])
 			binary.BigEndian.PutUint32(trailer[4:8], crc)
 			out = append(out, trailer[4:8]...)
 			out = append(out, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82)
-			return out, true, nil
+
+			var outCache *fastPNGStripeCache
+			if saveCache {
+				outCache = &fastPNGStripeCache{
+					w:          w,
+					h:          h,
+					workers:    workers,
+					basePix:    pix,
+					baseStride: stride,
+					stripes:    make([][]byte, workers),
+					adlers:     make([]uint32, workers),
+					crcs:       make([]uint32, workers),
+					rawLens:    make([]int, workers),
+				}
+				for wi := 0; wi < workers; wi++ {
+					outCache.stripes[wi] = out[stripeOffsets[wi][0]:stripeOffsets[wi][1]]
+					outCache.adlers[wi] = adlers[wi]
+					outCache.crcs[wi] = crcs[wi]
+					outCache.rawLens[wi] = stripeLens[wi]
+				}
+			}
+			return out, outCache, true, nil
 		}
 	}
 
@@ -599,7 +729,7 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 		subFilterRGB24Rows(pix, stride, w, yStart, yEnd, rowBytes, raw, &nonOpaque)
 	})
 	if nonOpaque.Load() {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 
 	var idat bytes.Buffer
@@ -612,15 +742,15 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 		var err error
 		zw, err = zlib.NewWriterLevel(&idat, zlib.HuffmanOnly)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 	}
 	if _, err := zw.Write(raw); err != nil {
 		_ = zw.Close()
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if err := zw.Close(); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	fastPNGZlibPool.Put(zw)
 
@@ -635,7 +765,21 @@ func encodeOpaqueRGB24PNG(pix []byte, stride, w, h int) ([]byte, bool, error) {
 	writePNGChunk(&out, "IHDR", ihdr[:])
 	writePNGChunk(&out, "IDAT", idat.Bytes())
 	writePNGChunk(&out, "IEND", nil)
-	return out.Bytes(), true, nil
+	return out.Bytes(), nil, true, nil
+}
+
+func encodePNGFastWithCache(img *image.NRGBA, cache *fastPNGStripeCache, saveCache bool) ([]byte, *fastPNGStripeCache, error) {
+	if img != nil {
+		b := img.Bounds()
+		off := img.PixOffset(b.Min.X, b.Min.Y)
+		if data, outCache, ok, err := encodeOpaqueRGB24PNGWithCache(img.Pix[off:], img.Stride, b.Dx(), b.Dy(), cache, saveCache); err != nil {
+			return nil, nil, err
+		} else if ok {
+			return data, outCache, nil
+		}
+	}
+	data, err := encodePNGFast(img)
+	return data, nil, err
 }
 
 func encodePNGFast(img image.Image) ([]byte, error) {
@@ -2561,26 +2705,42 @@ func captureFromTSBytesInternal(
 		diskPath = withTempPrefix(outPath)
 	}
 	canOverlapClean := wantExtraSub && baseCleanImg != nil && ext == "png" && !burnSubtitles && !hasNico && scaledCrop == nil && !asyncEnhance
+	var cleanCacheCh chan *fastPNGStripeCache
 	var cleanWg sync.WaitGroup
 	var cleanWriteErr error
 	var sz int64
 	if canOverlapClean {
+		cleanCacheCh = make(chan *fastPNGStripeCache, 1)
 		cleanImg := workImg
 		cleanRaw := rawPNG
 		cleanMod := modified
 		cleanPath := diskPath
 		cleanMeta := syncMeta
+		cacheCh := cleanCacheCh
 		cleanWg.Add(1)
 		go func() {
 			defer cleanWg.Done()
+			sentCache := false
+			sendCache := func(c *fastPNGStripeCache) {
+				if !sentCache {
+					sentCache = true
+					cacheCh <- c
+					close(cacheCh)
+				}
+			}
+			defer sendCache(nil)
 			data := cleanRaw
 			if cleanMod || len(data) == 0 {
+				var c *fastPNGStripeCache
 				var eErr error
-				data, eErr = encodePNGFast(cleanImg)
+				data, c, eErr = encodePNGFastWithCache(cleanImg, nil, true)
 				if eErr != nil {
 					cleanWriteErr = eErr
 					return
 				}
+				sendCache(c)
+			} else {
+				sendCache(nil)
 			}
 			if wErr := writeStillOutputFile(cleanPath, ext, "", data, encArgs, cleanMeta); wErr != nil {
 				cleanWriteErr = wErr
@@ -2736,6 +2896,7 @@ func captureFromTSBytesInternal(
 			baseCleanImg:      baseCleanImg,
 			baseCleanPNG:      baseCleanPNG,
 			baseCleanMod:      baseCleanMod,
+			baseStripeCacheCh: cleanCacheCh,
 			res:               res,
 		})
 	}
@@ -2803,6 +2964,7 @@ type instantCaptureVariantReq struct {
 	baseCleanImg                                              *image.NRGBA
 	baseCleanPNG                                              []byte
 	baseCleanMod                                              bool
+	baseStripeCacheCh                                         <-chan *fastPNGStripeCache
 	res                                                       map[string]any
 }
 
@@ -2945,27 +3107,16 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 			encIdxs = append(encIdxs, i)
 		}
 	}
-	if len(encIdxs) >= 2 {
-		var encWg sync.WaitGroup
-		for _, idx := range encIdxs {
-			encWg.Add(1)
-			go func(pi int) {
-				defer encWg.Done()
-				preps[pi].png, preps[pi].err = encodePNGFast(preps[pi].img)
-			}(idx)
-		}
-		encWg.Wait()
-	} else if len(encIdxs) == 1 {
-		pi := encIdxs[0]
-		preps[pi].png, preps[pi].err = encodePNGFast(preps[pi].img)
+	var baseCache *fastPNGStripeCache
+	if req.cropBox == nil && req.baseStripeCacheCh != nil && len(encIdxs) > 0 {
+		baseCache = <-req.baseStripeCacheCh
 	}
-
 	type varWriteOutcome struct {
-		ok         bool
-		vPath      string
-		vName      string
-		needQueue  bool
-		metaJob    MetaWriteJob
+		ok        bool
+		vPath     string
+		vName     string
+		needQueue bool
+		metaJob   MetaWriteJob
 	}
 	outcomes := make([]varWriteOutcome, len(preps))
 	writeOne := func(idx int) {
@@ -3025,18 +3176,55 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 		}
 		outcomes[idx] = oc
 	}
-	if len(preps) >= 2 {
+	if baseCache == nil && len(encIdxs) == 2 && len(preps) == 2 {
+		i0, i1 := encIdxs[0], encIdxs[1]
+		var subCache *fastPNGStripeCache
+		preps[i0].png, subCache, preps[i0].err = encodePNGFastWithCache(preps[i0].img, nil, true)
 		var wWg sync.WaitGroup
-		for i := range preps {
-			wWg.Add(1)
-			go func(idx int) {
-				defer wWg.Done()
-				writeOne(idx)
-			}(i)
-		}
+		wWg.Add(1)
+		go func(idx int) {
+			defer wWg.Done()
+			writeOne(idx)
+		}(i0)
+		preps[i1].png, _, preps[i1].err = encodePNGFastWithCache(preps[i1].img, subCache, false)
+		writeOne(i1)
 		wWg.Wait()
-	} else if len(preps) == 1 {
-		writeOne(0)
+	} else {
+		if len(encIdxs) >= 2 {
+			var encWg sync.WaitGroup
+			for _, idx := range encIdxs {
+				encWg.Add(1)
+				go func(pi int) {
+					defer encWg.Done()
+					if baseCache != nil {
+						preps[pi].png, _, preps[pi].err = encodePNGFastWithCache(preps[pi].img, baseCache, false)
+					} else {
+						preps[pi].png, preps[pi].err = encodePNGFast(preps[pi].img)
+					}
+				}(idx)
+			}
+			encWg.Wait()
+		} else if len(encIdxs) == 1 {
+			pi := encIdxs[0]
+			if baseCache != nil {
+				preps[pi].png, _, preps[pi].err = encodePNGFastWithCache(preps[pi].img, baseCache, false)
+			} else {
+				preps[pi].png, preps[pi].err = encodePNGFast(preps[pi].img)
+			}
+		}
+		if len(preps) >= 2 {
+			var wWg sync.WaitGroup
+			for i := range preps {
+				wWg.Add(1)
+				go func(idx int) {
+					defer wWg.Done()
+					writeOne(idx)
+				}(i)
+			}
+			wWg.Wait()
+		} else if len(preps) == 1 {
+			writeOne(0)
+		}
 	}
 
 	savedPaths := []string{req.outPath}
@@ -5117,9 +5305,16 @@ func writeStillOutputFile(outPath, ext, srcPNGPath string, rawPNG []byte, encArg
 			return fmt.Errorf("empty PNG data for %s", filepath.Base(outPath))
 		}
 		if metaVal != nil {
-			rawPNG = EmbedPNGMetadata(rawPNG, *metaVal)
-		}
-		if err := atomicWriteFile(outPath, rawPNG, 0644); err != nil {
+			if pngHasSimpleIHDRIDATIEND(rawPNG) {
+				if err := atomicWriteFileChunks(outPath, 0644, rawPNG[:33], buildPNGMetadataChunks(*metaVal), rawPNG[33:]); err != nil {
+					return err
+				}
+			} else {
+				if err := atomicWriteFile(outPath, EmbedPNGMetadata(rawPNG, *metaVal), 0644); err != nil {
+					return err
+				}
+			}
+		} else if err := atomicWriteFile(outPath, rawPNG, 0644); err != nil {
 			return err
 		}
 	} else {

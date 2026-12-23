@@ -181,15 +181,25 @@ func tempStemFromPath(path string) string {
 // atomicWriteFile safely writes data to a temporary file in the same directory
 // and atomically renames it over path after checking available disk space.
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return atomicWriteFileChunks(path, perm, data)
+}
+
+// atomicWriteFileChunks safely writes multiple byte slices sequentially to a temporary
+// file in the same directory and atomically renames it over path after checking free space.
+func atomicWriteFileChunks(path string, perm os.FileMode, chunks ...[]byte) error {
 	clean := strings.TrimSpace(path)
 	if clean == "" {
 		return fmt.Errorf("atomicWriteFile: empty path")
+	}
+	var total uint64
+	for _, c := range chunks {
+		total += uint64(len(c))
 	}
 	dir := filepath.Dir(clean)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	if err := checkFreeDiskSpace(dir, uint64(len(data))*2); err != nil {
+	if err := checkFreeDiskSpace(dir, total*2); err != nil {
 		return err
 	}
 	stem := tempStemFromPath(clean)
@@ -205,17 +215,19 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 			_ = os.Remove(tmp)
 		}
 	}()
-	for written := 0; written < len(data); {
-		n, wErr := f.Write(data[written:])
-		if wErr != nil {
-			_ = f.Close()
-			return wErr
+	for _, data := range chunks {
+		for written := 0; written < len(data); {
+			n, wErr := f.Write(data[written:])
+			if wErr != nil {
+				_ = f.Close()
+				return wErr
+			}
+			if n == 0 {
+				_ = f.Close()
+				return fmt.Errorf("atomicWriteFile: short write for %s", clean)
+			}
+			written += n
 		}
-		if n == 0 {
-			_ = f.Close()
-			return fmt.Errorf("atomicWriteFile: short write for %s", clean)
-		}
-		written += n
 	}
 	if err := f.Close(); err != nil {
 		return err

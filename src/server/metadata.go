@@ -664,11 +664,7 @@ func isStrippedPNGMetaKeyword(kw []byte) bool {
 	return false
 }
 
-func EmbedPNGMetadata(pngBytes []byte, m StillMetadata) []byte {
-	sig := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
-	if len(pngBytes) < 33 || !bytes.Equal(pngBytes[:8], sig) {
-		return pngBytes
-	}
+func buildPNGMetadataChunks(m StillMetadata) []byte {
 	exifBytes := BuildExifBytes(m)
 	xmpBytes := BuildXMPBytes(m)
 	author := m.Channel
@@ -678,8 +674,51 @@ func EmbedPNGMetadata(pngBytes []byte, m StillMetadata) []byte {
 	keywords := strings.Join(m.Keywords, ", ")
 
 	metaEst := len(exifBytes) + len(xmpBytes) + len(m.Title) + len(m.Description)*2 + len(keywords) + len(author) + len(m.IsoDT) + 320
+	meta := make([]byte, 0, metaEst)
+	meta = appendPNGChunk(meta, "eXIf", exifBytes)
+	meta = appendPNGITXtBytes(meta, "XML:com.adobe.xmp", xmpBytes)
+	meta = appendPNGITXt(meta, "Title", m.Title)
+	meta = appendPNGITXt(meta, "Description", m.Description)
+	meta = appendPNGITXt(meta, "Comment", m.Description)
+	meta = appendPNGITXt(meta, "Keywords", keywords)
+	meta = appendPNGITXt(meta, "Author", author)
+	meta = appendPNGITXt(meta, "Creation Time", m.IsoDT)
+	meta = appendPNGITXt(meta, "Software", "TVT Clip Studio")
+	return meta
+}
+
+func pngHasSimpleIHDRIDATIEND(pngBytes []byte) bool {
+	if len(pngBytes) < 57 {
+		return false
+	}
+	sig := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
+	if !bytes.Equal(pngBytes[:8], sig) {
+		return false
+	}
+	if binary.BigEndian.Uint32(pngBytes[8:12]) != 13 ||
+		pngBytes[12] != 'I' || pngBytes[13] != 'H' || pngBytes[14] != 'D' || pngBytes[15] != 'R' {
+		return false
+	}
+	idatLen := int64(binary.BigEndian.Uint32(pngBytes[33:37]))
+	if idatLen < 0 || pngBytes[37] != 'I' || pngBytes[38] != 'D' || pngBytes[39] != 'A' || pngBytes[40] != 'T' {
+		return false
+	}
+	iendOff := int64(33) + 12 + idatLen
+	if iendOff+12 != int64(len(pngBytes)) {
+		return false
+	}
+	return binary.BigEndian.Uint32(pngBytes[iendOff:iendOff+4]) == 0 &&
+		pngBytes[iendOff+4] == 'I' && pngBytes[iendOff+5] == 'E' && pngBytes[iendOff+6] == 'N' && pngBytes[iendOff+7] == 'D'
+}
+
+func EmbedPNGMetadata(pngBytes []byte, m StillMetadata) []byte {
+	sig := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
+	if len(pngBytes) < 33 || !bytes.Equal(pngBytes[:8], sig) {
+		return pngBytes
+	}
+	metaChunks := buildPNGMetadataChunks(m)
 	// Rebuild cleanly keeping existing chunks (stripping prior managed metadata chunks) and inserting before IDAT.
-	out := make([]byte, 0, len(pngBytes)+metaEst)
+	out := make([]byte, 0, len(pngBytes)+len(metaChunks))
 	out = append(out, sig...)
 	pos := 8
 	inserted := false
@@ -691,15 +730,7 @@ func EmbedPNGMetadata(pngBytes []byte, m StillMetadata) []byte {
 			return pngBytes
 		}
 		if !inserted && ctypBytes[0] == 'I' && ctypBytes[1] == 'D' && ctypBytes[2] == 'A' && ctypBytes[3] == 'T' {
-			out = appendPNGChunk(out, "eXIf", exifBytes)
-			out = appendPNGITXtBytes(out, "XML:com.adobe.xmp", xmpBytes)
-			out = appendPNGITXt(out, "Title", m.Title)
-			out = appendPNGITXt(out, "Description", m.Description)
-			out = appendPNGITXt(out, "Comment", m.Description)
-			out = appendPNGITXt(out, "Keywords", keywords)
-			out = appendPNGITXt(out, "Author", author)
-			out = appendPNGITXt(out, "Creation Time", m.IsoDT)
-			out = appendPNGITXt(out, "Software", "TVT Clip Studio")
+			out = append(out, metaChunks...)
 			inserted = true
 		}
 		if ctypBytes[0] == 'e' && ctypBytes[1] == 'X' && ctypBytes[2] == 'I' && ctypBytes[3] == 'f' {
