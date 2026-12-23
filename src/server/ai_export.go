@@ -732,6 +732,30 @@ func resizeNRGBABilinear(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
 	}
 
 	processRows := func(yStart, yEnd int) {
+		if sh == dstH {
+			const half1 = int32(1) << (shift - 1)
+			for y := yStart; y < yEnd; y++ {
+				row0 := y * src.Stride
+				dRow := y * dst.Stride
+				sLine := src.Pix[row0 : row0+sw*4]
+				dLine := dst.Pix[dRow : dRow+dstW*4]
+				_ = dLine[dstW*4-1]
+				for x := 0; x < dstW; x++ {
+					xt := xTaps[x]
+					fx := xt.fx
+					ifx := xt.ifx
+					p0 := xt.off0
+					p1 := xt.off1
+					dp := x * 4
+					dLine[dp] = uint8((int32(sLine[p0])*ifx + int32(sLine[p1])*fx + half1) >> shift)
+					dLine[dp+1] = uint8((int32(sLine[p0+1])*ifx + int32(sLine[p1+1])*fx + half1) >> shift)
+					dLine[dp+2] = uint8((int32(sLine[p0+2])*ifx + int32(sLine[p1+2])*fx + half1) >> shift)
+					dLine[dp+3] = 255
+				}
+			}
+			return
+		}
+		const half = int32(1) << (shift*2 - 1)
 		for y := yStart; y < yEnd; y++ {
 			sy := (float64(y)+0.5)*yRatio - 0.5
 			if sy < 0 {
@@ -748,22 +772,23 @@ func resizeNRGBABilinear(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
 			row0 := y0 * src.Stride
 			row1 := y1 * src.Stride
 			dRow := y * dst.Stride
+			sLine0 := src.Pix[row0 : row0+sw*4]
+			sLine1 := src.Pix[row1 : row1+sw*4]
+			dLine := dst.Pix[dRow : dRow+dstW*4]
+			_ = dLine[dstW*4-1]
 			for x := 0; x < dstW; x++ {
 				xt := xTaps[x]
 				w00 := xt.ifx * ify
 				w10 := xt.fx * ify
 				w01 := xt.ifx * fy
 				w11 := xt.fx * fy
-				p00 := row0 + xt.off0
-				p10 := row0 + xt.off1
-				p01 := row1 + xt.off0
-				p11 := row1 + xt.off1
-				dp := dRow + x*4
-				const half = int32(1) << (shift*2 - 1)
-				dst.Pix[dp] = uint8((int32(src.Pix[p00])*w00 + int32(src.Pix[p10])*w10 + int32(src.Pix[p01])*w01 + int32(src.Pix[p11])*w11 + half) >> (shift * 2))
-				dst.Pix[dp+1] = uint8((int32(src.Pix[p00+1])*w00 + int32(src.Pix[p10+1])*w10 + int32(src.Pix[p01+1])*w01 + int32(src.Pix[p11+1])*w11 + half) >> (shift * 2))
-				dst.Pix[dp+2] = uint8((int32(src.Pix[p00+2])*w00 + int32(src.Pix[p10+2])*w10 + int32(src.Pix[p01+2])*w01 + int32(src.Pix[p11+2])*w11 + half) >> (shift * 2))
-				dst.Pix[dp+3] = 255
+				p0 := xt.off0
+				p1 := xt.off1
+				dp := x * 4
+				dLine[dp] = uint8((int32(sLine0[p0])*w00 + int32(sLine0[p1])*w10 + int32(sLine1[p0])*w01 + int32(sLine1[p1])*w11 + half) >> (shift * 2))
+				dLine[dp+1] = uint8((int32(sLine0[p0+1])*w00 + int32(sLine0[p1+1])*w10 + int32(sLine1[p0+1])*w01 + int32(sLine1[p1+1])*w11 + half) >> (shift * 2))
+				dLine[dp+2] = uint8((int32(sLine0[p0+2])*w00 + int32(sLine0[p1+2])*w10 + int32(sLine1[p0+2])*w01 + int32(sLine1[p1+2])*w11 + half) >> (shift * 2))
+				dLine[dp+3] = 255
 			}
 		}
 	}
