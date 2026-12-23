@@ -1025,12 +1025,16 @@ func ExtractARIBSubtitlesASS(probe MediaProbe) (string, error) {
 		return "", nil
 	}
 	sSpec := ffmpegStreamSpec(probe, "subtitle")
-	runDec := func(preArgs []string, decArgs []string, outArgs []string, extraOutputs []string) (string, error) {
+	runDec := func(analyzeUs, probeSz string, preArgs []string, decArgs []string, outArgs []string, extraOutputs []string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		args := []string{
 			"-hide_banner", "-loglevel", "quiet",
-			"-analyzeduration", "8000000", "-probesize", "10000000",
+			"-analyzeduration", analyzeUs, "-probesize", probeSz,
+		}
+		extLow := strings.ToLower(filepath.Ext(probe.Path))
+		if extLow == ".ts" || extLow == ".m2ts" {
+			args = append(args, "-f", "mpegts")
 		}
 		args = append(args, preArgs...)
 		args = append(args, decArgs...)
@@ -1052,7 +1056,7 @@ func ExtractARIBSubtitlesASS(probe MediaProbe) (string, error) {
 	aribCapArgs := []string{"-c:s", "libaribcaption", "-sub_type", "ass", "-ass_single_rect", "0", "-replace_msz_japanese", "0"}
 	if ptsBase := probeSubtitlePTSBase(probe); ptsBase > 0.001 {
 		offArgs := []string{"-itsoffset", fmt.Sprintf("-%.6f", ptsBase), "-copyts"}
-		if s, err := runDec(offArgs, aribCapArgs, []string{"-vn", "-an"}, nil); err == nil {
+		if s, err := runDec("500000", "1000000", offArgs, aribCapArgs, []string{"-vn", "-an"}, nil); err == nil {
 			if strings.Contains(s, "Dialogue:") {
 				if assHasValidOffsetTimings(s) {
 					return s, nil
@@ -1062,16 +1066,25 @@ func ExtractARIBSubtitlesASS(probe MediaProbe) (string, error) {
 				return s, nil
 			}
 		}
+		if s, err := runDec("8000000", "10000000", offArgs, aribCapArgs, []string{"-vn", "-an"}, nil); err == nil {
+			if strings.Contains(s, "Dialogue:") {
+				if assHasValidOffsetTimings(s) {
+					return s, nil
+				}
+			} else if hasValidASSHeader(s) {
+				return s, nil
+			}
+		}
 	}
 	// Fallback: anchor muxer start_time via video stream if available (handles rare 33-bit PTS wraps)
 	if vSpec := ffmpegStreamSpec(probe, "video"); vSpec != "" {
-		if s, err := runDec(nil, aribCapArgs, []string{"-vn", "-an"}, []string{"-map", vSpec, "-t", "0.05", "-c", "copy", "-f", "null", "-"}); err == nil {
+		if s, err := runDec("8000000", "10000000", nil, aribCapArgs, []string{"-vn", "-an"}, []string{"-map", vSpec, "-t", "0.05", "-c", "copy", "-f", "null", "-"}); err == nil {
 			if strings.Contains(s, "Dialogue:") || hasValidASSHeader(s) {
 				return s, nil
 			}
 		}
 	}
-	if s, err := runDec(nil, aribCapArgs, []string{"-vn", "-an"}, nil); err == nil {
+	if s, err := runDec("8000000", "10000000", nil, aribCapArgs, []string{"-vn", "-an"}, nil); err == nil {
 		if strings.Contains(s, "Dialogue:") || hasValidASSHeader(s) {
 			return s, nil
 		}
@@ -1080,11 +1093,11 @@ func ExtractARIBSubtitlesASS(probe MediaProbe) (string, error) {
 	// Fallback: libaribb24
 	if ptsBase := probeSubtitlePTSBase(probe); ptsBase > 0.001 {
 		offArgs := []string{"-itsoffset", fmt.Sprintf("-%.6f", ptsBase), "-copyts"}
-		if s, err := runDec(offArgs, []string{"-c:s", "libaribb24"}, []string{"-vn", "-an"}, nil); err == nil && strings.Contains(s, "Dialogue:") && assHasValidOffsetTimings(s) {
+		if s, err := runDec("8000000", "10000000", offArgs, []string{"-c:s", "libaribb24"}, []string{"-vn", "-an"}, nil); err == nil && strings.Contains(s, "Dialogue:") && assHasValidOffsetTimings(s) {
 			return s, nil
 		}
 	}
-	return runDec(nil, []string{"-c:s", "libaribb24"}, []string{"-vn", "-an"}, nil)
+	return runDec("8000000", "10000000", nil, []string{"-c:s", "libaribb24"}, []string{"-vn", "-an"}, nil)
 }
 
 // GenerateARIBFallbackASS renders SubtitleCues with default ARIB subtitle style.

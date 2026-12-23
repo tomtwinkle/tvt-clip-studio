@@ -2471,12 +2471,6 @@ func captureFromTSBytesInternal(
 	var baseCleanPNG []byte
 	baseCleanMod := false
 	if wantExtraSub && workImg != nil {
-		if modified || len(rawPNG) == 0 {
-			if encPNG, encErr := encodePNGFast(workImg); encErr == nil {
-				rawPNG = encPNG
-				modified = false
-			}
-		}
 		baseCleanImg = workImg
 		baseCleanPNG = rawPNG
 		baseCleanMod = modified
@@ -2511,7 +2505,8 @@ func captureFromTSBytesInternal(
 	}
 
 	useEmbed := cfg.EmbedSearchMetadata
-	needSceneBeforeWrite := !deferMeta || cfg.IncludeSceneInFilename || customTemplateUsesScene(&cfg, folderStructure, organizePtr)
+	syncPNGMeta := ext == "png" && useEmbed && decImg != nil && !asyncEnhance
+	needSceneBeforeWrite := !deferMeta || syncPNGMeta || cfg.IncludeSceneInFilename || customTemplateUsesScene(&cfg, folderStructure, organizePtr)
 	var sceneInfo SceneInfo
 	var metaVal *StillMetadata
 	dtCap := time.Now().In(time.Local)
@@ -2555,19 +2550,6 @@ func captureFromTSBytesInternal(
 	if err != nil {
 		return nil, err
 	}
-	if modified || len(rawPNG) == 0 {
-		rawPNG, err = encodePNGFast(workImg)
-		if err != nil {
-			return nil, err
-		}
-	}
-	finalWorkPNG := ""
-	if ext != "png" {
-		finalWorkPNG = filepath.Join(tmpWorkDir, "final_src.png")
-		if err := os.WriteFile(finalWorkPNG, rawPNG, 0644); err != nil {
-			return nil, err
-		}
-	}
 	var syncMeta *StillMetadata
 	if !deferMeta || needSceneBeforeWrite {
 		syncMeta = metaVal
@@ -2578,21 +2560,67 @@ func captureFromTSBytesInternal(
 	if stagePrimary {
 		diskPath = withTempPrefix(outPath)
 	}
-	if err := writeStillOutputFile(diskPath, ext, finalWorkPNG, rawPNG, encArgs, syncMeta); err != nil {
-		return nil, err
-	}
-	if syncMeta == nil && useEmbed {
-		_ = os.Chtimes(diskPath, dtCap, dtCap)
+	canOverlapClean := wantExtraSub && baseCleanImg != nil && ext == "png" && !burnSubtitles && !hasNico && scaledCrop == nil && !asyncEnhance
+	var cleanWg sync.WaitGroup
+	var cleanWriteErr error
+	var sz int64
+	if canOverlapClean {
+		cleanImg := workImg
+		cleanRaw := rawPNG
+		cleanMod := modified
+		cleanPath := diskPath
+		cleanMeta := syncMeta
+		cleanWg.Add(1)
+		go func() {
+			defer cleanWg.Done()
+			data := cleanRaw
+			if cleanMod || len(data) == 0 {
+				var eErr error
+				data, eErr = encodePNGFast(cleanImg)
+				if eErr != nil {
+					cleanWriteErr = eErr
+					return
+				}
+			}
+			if wErr := writeStillOutputFile(cleanPath, ext, "", data, encArgs, cleanMeta); wErr != nil {
+				cleanWriteErr = wErr
+				return
+			}
+			if cleanMeta == nil && useEmbed {
+				_ = os.Chtimes(cleanPath, dtCap, dtCap)
+			}
+			if stOut, _ := os.Stat(cleanPath); stOut != nil {
+				sz = stOut.Size()
+			}
+		}()
+	} else {
+		if modified || len(rawPNG) == 0 {
+			rawPNG, err = encodePNGFast(workImg)
+			if err != nil {
+				return nil, err
+			}
+		}
+		finalWorkPNG := ""
+		if ext != "png" {
+			finalWorkPNG = filepath.Join(tmpWorkDir, "final_src.png")
+			if err := os.WriteFile(finalWorkPNG, rawPNG, 0644); err != nil {
+				return nil, err
+			}
+		}
+		if err := writeStillOutputFile(diskPath, ext, finalWorkPNG, rawPNG, encArgs, syncMeta); err != nil {
+			return nil, err
+		}
+		if syncMeta == nil && useEmbed {
+			_ = os.Chtimes(diskPath, dtCap, dtCap)
+		}
+		if stOut, _ := os.Stat(diskPath); stOut != nil {
+			sz = stOut.Size()
+		}
 	}
 
 	clipOK := false
 	if copyClipboard && !isAuto && decImg != nil {
 		clipOK = CopyImageToClipboard(decImg)
-	}
-	stOut, _ := os.Stat(diskPath)
-	var sz int64
-	if stOut != nil {
-		sz = stOut.Size()
 	}
 	progDir, epDir := ParseProgramAndEpisode(event, channel)
 	cutTags := append([]string{}, sceneInfo.VisualTags...)
@@ -2710,6 +2738,14 @@ func captureFromTSBytesInternal(
 			baseCleanMod:      baseCleanMod,
 			res:               res,
 		})
+	}
+	if canOverlapClean {
+		cleanWg.Wait()
+		if cleanWriteErr != nil {
+			return nil, cleanWriteErr
+		}
+		res["sizeBytes"] = sz
+		res["elapsedSec"] = math.Round(time.Since(t0).Seconds()*1000) / 1000
 	}
 
 	if asyncEnhance {
@@ -2924,48 +2960,55 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 		preps[pi].png, preps[pi].err = encodePNGFast(preps[pi].img)
 	}
 
-	savedPaths := []string{req.outPath}
-	savedVariants := []string{"clean"}
-	for _, pv := range preps {
+	type varWriteOutcome struct {
+		ok         bool
+		vPath      string
+		vName      string
+		needQueue  bool
+		metaJob    MetaWriteJob
+	}
+	outcomes := make([]varWriteOutcome, len(preps))
+	writeOne := func(idx int) {
+		pv := preps[idx]
 		vName, vImg, vPNG := pv.name, pv.img, pv.png
 		if pv.err != nil {
 			logMsg("[multi-cap] encode PNG failed for %s: %v", vName, pv.err)
-			continue
+			return
 		}
 		vFinalPNG := ""
 		if req.ext != "png" {
 			vFinalPNG = filepath.Join(req.tmpWorkDir, "final_"+vName+".png")
 			if wErr := os.WriteFile(vFinalPNG, vPNG, 0644); wErr != nil {
 				logMsg("[multi-cap] write temp PNG failed for %s: %v", vName, wErr)
-				continue
+				return
 			}
 		}
 		vBurnSub := vName == "sub" || vName == "sub_nico"
 		vw, vh := vImg.Bounds().Dx(), vImg.Bounds().Dy()
+		syncVarMeta := req.useEmbed && (!req.queuedMeta || req.ext == "png")
 		var vSyncMeta *StillMetadata
-		if req.useEmbed && !req.queuedMeta {
+		if syncVarMeta {
 			vScene := AnalyzeStillScene(image.Image(vImg), req.cropBox != nil, req.preset, vBurnSub, req.event, "通常カット")
 			m := BuildStillMetadata(req.channel, req.event, req.dtCap, vw, vh, &vScene, "", nil, nil, true, "")
 			vSyncMeta = &m
 		}
 		vPath := buildVariantStillPath(req.outPath, "_"+vName)
-		stageVar := req.queuedMeta
+		stageVar := req.queuedMeta && vSyncMeta == nil
 		vDiskPath := vPath
 		if stageVar {
 			vDiskPath = withTempPrefix(vPath)
 		}
 		if wErr := writeStillOutputFile(vDiskPath, req.ext, vFinalPNG, vPNG, req.encArgs, vSyncMeta); wErr != nil {
 			logMsg("[multi-cap] write failed for %s (%s): %v", vName, vPath, wErr)
-			continue
+			return
 		}
 		if vSyncMeta == nil && req.useEmbed {
 			_ = os.Chtimes(vDiskPath, req.dtCap, req.dtCap)
 		}
-		savedPaths = append(savedPaths, vPath)
-		savedVariants = append(savedVariants, vName)
-		if req.queuedMeta {
-			existingJobs, _ := req.res["_metaJobs"].([]MetaWriteJob)
-			req.res["_metaJobs"] = append(existingJobs, MetaWriteJob{
+		oc := varWriteOutcome{ok: true, vPath: vPath, vName: vName}
+		if req.queuedMeta && vSyncMeta == nil {
+			oc.needQueue = true
+			oc.metaJob = MetaWriteJob{
 				FilePath:      vPath,
 				Ext:           req.ext,
 				Channel:       req.channel,
@@ -2978,9 +3021,37 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 				IsLive:        true,
 				Preset:        req.preset,
 				StagedTemp:    stageVar,
-			})
+			}
+		}
+		outcomes[idx] = oc
+	}
+	if len(preps) >= 2 {
+		var wWg sync.WaitGroup
+		for i := range preps {
+			wWg.Add(1)
+			go func(idx int) {
+				defer wWg.Done()
+				writeOne(idx)
+			}(i)
+		}
+		wWg.Wait()
+	} else if len(preps) == 1 {
+		writeOne(0)
+	}
+
+	savedPaths := []string{req.outPath}
+	savedVariants := []string{"clean"}
+	for _, oc := range outcomes {
+		if !oc.ok {
+			continue
+		}
+		savedPaths = append(savedPaths, oc.vPath)
+		savedVariants = append(savedVariants, oc.vName)
+		if oc.needQueue {
+			existingJobs, _ := req.res["_metaJobs"].([]MetaWriteJob)
+			req.res["_metaJobs"] = append(existingJobs, oc.metaJob)
 			existingStaged, _ := req.res["_stagedPaths"].([]string)
-			req.res["_stagedPaths"] = append(existingStaged, vPath)
+			req.res["_stagedPaths"] = append(existingStaged, oc.vPath)
 		}
 	}
 	req.res["paths"] = savedPaths
@@ -3317,7 +3388,8 @@ func exportStillInternal(
 			outW, outH = pw, ph
 		}
 		dt := ResolveCaptureDateTime(capturedAt, &t, dur)
-		needSceneBeforeWrite := !deferMeta || useSceneFn || customTemplateUsesScene(&cfg, folderStructure, nil)
+		syncPNGMeta := ext == "png" && useEmbed && decImg != nil && !asyncEnhance
+		needSceneBeforeWrite := !deferMeta || syncPNGMeta || useSceneFn || customTemplateUsesScene(&cfg, folderStructure, nil)
 		var sceneInfo SceneInfo
 		var metaVal *StillMetadata
 		if needSceneBeforeWrite {
