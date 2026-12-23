@@ -6,7 +6,10 @@ import (
 	"image"
 	"image/png"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -227,5 +230,142 @@ func TestYUV420pSIMDMatchesScalar(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func computeLaplacianVar(im *image.NRGBA) float64 {
+	b := im.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w < 3 || h < 3 {
+		return 0
+	}
+	luma := func(x, y int) float64 {
+		off := im.PixOffset(b.Min.X+x, b.Min.Y+y)
+		return 0.2126*float64(im.Pix[off]) + 0.7152*float64(im.Pix[off+1]) + 0.0722*float64(im.Pix[off+2])
+	}
+	n := float64((w - 2) * (h - 2))
+	var sum, sumSq float64
+	for y := 1; y < h-1; y++ {
+		for x := 1; x < w-1; x++ {
+			v := -4*luma(x, y) + luma(x-1, y) + luma(x+1, y) + luma(x, y-1) + luma(x, y+1)
+			sum += v
+			sumSq += v * v
+		}
+	}
+	mean := sum / n
+	return sumSq/n - mean*mean
+}
+
+func TestStillQuality_PresetsAndSharpening(t *testing.T) {
+	preFast := buildStillPreScaleFilterChain("fast_deblock", "bwdif")
+	for _, want := range []string{"bwdif=mode=send_frame", "deblock=filter=strong", "atadenoise="} {
+		if !strings.Contains(preFast, want) {
+			t.Fatalf("fast_deblock pre-scale chain missing %q: %s", want, preFast)
+		}
+	}
+	probe := MediaProbe{SrcWidth: 1440, SrcHeight: 1080}
+	if canUseNativeYUVPipe("sharp_deblock", probe, 3840, 2160) {
+		t.Fatalf("sharp_deblock must stay on FFmpeg path to preserve cas sharpening")
+	}
+	aiChain := buildStillFilterChain("anime_ai", "bwdif", 1440, 1080, true)
+	for _, want := range []string{"deblock=filter=weak", "atadenoise="} {
+		if !strings.Contains(aiChain, want) {
+			t.Fatalf("anime_ai chain missing %q: %s", want, aiChain)
+		}
+	}
+
+	// Smooth high-contrast lineart (6px anti-aliased strokes like 4x ESRGAN output):
+	// Lanczos-3 preserves strictly sharper edges than Bilinear without aliasing artifacts.
+	makeLineart := func(w, h int) *image.NRGBA {
+		im := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				off := y*im.Stride + x*4
+				// Smooth periodic bars/diagonals above Nyquist so Bilinear cannot beat Lanczos via aliasing.
+				p := math.Abs(float64((x*3+y*4)%192) - 96.0)
+				tVal := math.Max(0, math.Min(1, (p-10.0)/10.0))
+				bgR := uint8(20 + tVal*210)
+				bgG := uint8(25 + tVal*200)
+				bgB := uint8(35 + tVal*180)
+				im.Pix[off], im.Pix[off+1], im.Pix[off+2], im.Pix[off+3] = bgR, bgG, bgB, 255
+			}
+		}
+		return im
+	}
+	src := makeLineart(1440, 1080)
+	gotBil := resizeNRGBABilinear(src, 960, 540)
+	gotLan := resizeNRGBALanczos3(src, 960, 540)
+	sharpBil := computeLaplacianVar(gotBil)
+	sharpLan := computeLaplacianVar(gotLan)
+	var sumBil, sumLan float64
+	for y := 0; y < 540; y++ {
+		for x := 0; x < 960; x++ {
+			o := y*gotBil.Stride + x*4
+			for c := 0; c < 3; c++ {
+				sumBil += float64(gotBil.Pix[o+c])
+				sumLan += float64(gotLan.Pix[o+c])
+			}
+		}
+	}
+	meanDiff := math.Abs(sumBil-sumLan) / float64(960*540*3)
+	t.Logf("lineart 1440x1080->960x540: sharpBil=%.1f sharpLan=%.1f meanDiff=%.3f", sharpBil, sharpLan, meanDiff)
+	if sharpLan <= sharpBil {
+		t.Fatalf("expected Lanczos-3 sharper than Bilinear: %.1f <= %.1f", sharpLan, sharpBil)
+	}
+	if meanDiff >= 1.0 {
+		t.Fatalf("unexpected color shift between Lanczos-3 and Bilinear: meanDiff=%.3f", meanDiff)
+	}
+	// Horizontal-only fast path (e.g. anamorphic 2x output) must also sharpen cleanly.
+	srcH := makeLineart(720, 540)
+	gotH := resizeNRGBALanczos3(srcH, 960, 540)
+	sharpHBil := computeLaplacianVar(resizeNRGBABilinear(srcH, 960, 540))
+	sharpHLan := computeLaplacianVar(gotH)
+	t.Logf("lineart horiz 720x540->960x540: sharpBil=%.1f sharpLan=%.1f", sharpHBil, sharpHLan)
+	if sharpHLan <= sharpHBil {
+		t.Fatalf("expected horizontal-only Lanczos-3 sharper than Bilinear: %.1f <= %.1f", sharpHLan, sharpHBil)
+	}
+
+	// Verify fast_deblock native YUV pipe matches FFmpeg fast_deblock reference (PSNR >= 45 dB).
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	tsPath := filepath.Join(dir, "interlaced.ts")
+	mk := exec.Command(ffmpegExe(), "-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=1440x1080:rate=29.97:duration=3",
+		"-c:v", "mpeg2video", "-b:v", "8000k", "-flags", "+ilme+ildct", "-aspect", "16:9",
+		"-f", "mpegts", tsPath,
+	)
+	hideCmdWindow(mk)
+	if out, err := mk.CombinedOutput(); err != nil {
+		t.Fatalf("make synthetic TS failed: %v %s", err, string(out))
+	}
+	pr := MediaProbe{Path: tsPath, SrcWidth: 1440, SrcHeight: 1080, DisplayWidth: 1920, DisplayHeight: 1080, Duration: 3.0}
+	gotFast, _, _, err := extractFrameToNRGBAYUVPipeInDirTracked(dir, pr, 1.5, 0.75, preFast, 1440, 1080, 3840, 2160, "lanczos", false, false)
+	if err != nil {
+		t.Fatalf("native yuv fast_deblock failed: %v", err)
+	}
+	refPath := filepath.Join(dir, "ref_fast.png")
+	refChain := buildStillFilterChainWithMethod("fast_deblock", "bwdif", 3840, 2160, false, "lanczos")
+	refCmd := exec.Command(ffmpegExe(), "-y", "-hide_banner", "-loglevel", "error",
+		"-f", "mpegts", "-ss", "1.000", "-i", tsPath, "-ss", "0.500",
+		"-map", "0:v:0", "-vf", refChain, "-frames:v", "1", "-an", "-sn", refPath,
+	)
+	hideCmdWindow(refCmd)
+	if out, rErr := refCmd.CombinedOutput(); rErr != nil {
+		t.Fatalf("ffmpeg ref fast_deblock failed: %v %s", rErr, string(out))
+	}
+	refBytes, err := os.ReadFile(refPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refIm, err := png.Decode(bytes.NewReader(refBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	psnr := computeNRGBAPSNR(gotFast, toNRGBA(refIm))
+	t.Logf("fast_deblock 4K native YUV vs FFmpeg reference PSNR=%.2f dB", psnr)
+	if psnr < 45.0 {
+		t.Fatalf("fast_deblock PSNR too low: %.2f dB (< 45.0 dB)", psnr)
 	}
 }

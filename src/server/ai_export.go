@@ -1271,7 +1271,7 @@ func runVulkanESRGANImageWithMethod(baseDir, inPNG, preset, upscaleMethod string
 	if up.Bounds().Dx() == dispW && up.Bounds().Dy() == dispH {
 		return up, true
 	}
-	return resizeNRGBABilinear(up, dispW, dispH), true
+	return resizeNRGBALanczos3(up, dispW, dispH), true
 }
 
 func runVulkanESRGANImage(baseDir, inPNG, preset string, dispW, dispH int) (*image.NRGBA, bool) {
