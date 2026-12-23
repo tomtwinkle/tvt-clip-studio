@@ -1115,3 +1115,106 @@ func TestWriteOpaqueNRGBAPNGDirect_BitExact(t *testing.T) {
 		t.Fatalf("direct PNG write differs from EmbedPNGMetadata: got=%d want=%d", len(got), len(want))
 	}
 }
+
+func TestTightBandASS_MatchesFullFrameFFmpeg(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	const w, h = 1920, 1080
+	base := makeSyntheticNRGBA(w, h, 53)
+	inPix, _, _ := nrgbaContiguousPix(base)
+	assScript := "[Script Info]\n" +
+		"ScriptType: v4.00+\n" +
+		"PlayResX: 1920\n" +
+		"PlayResY: 1080\n" +
+		"ScaledBorderAndShadow: yes\n" +
+		"[V4+ Styles]\n" +
+		"Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n" +
+		"Style: Default,Yu Gothic UI,64,&H00FFFFFF,&H000000FF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,3,0,2,40,40,50,1\n" +
+		"[Events]\n" +
+		"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+		"Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(960,960)}Sample Subtitle Line\n"
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "full.ass"), []byte(assScript), 0644); err != nil {
+		t.Fatal(err)
+	}
+	refFrames, err := runFFmpegRawRGBAPipeInDir(dir, inPix, 1, w, h, []string{
+		"-f", "rawvideo", "-pix_fmt", "rgba", "-s", fmt.Sprintf("%dx%d", w, h), "-i", "pipe:0",
+		"-vf", "ass=full.ass", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+	})
+	if err != nil {
+		t.Fatalf("full ASS render failed: %v", err)
+	}
+	refImg := &image.NRGBA{Pix: refFrames[0], Stride: w * 4, Rect: image.Rect(0, 0, w, h)}
+
+	spec := computeTightASSBand(assScript, w, h)
+	if !spec.ok {
+		t.Fatalf("expected tight band ok=true")
+	}
+	band, ok := rewriteASSBand(assScript, spec, h, spec.h)
+	if !ok {
+		t.Fatalf("rewriteASSBand failed")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "band.ass"), []byte(band.script), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ovFrames, err := runFFmpegRawRGBAPipeInDir(dir, nil, 1, w, band.h, []string{
+		"-nostdin",
+		"-f", "lavfi", "-i", fmt.Sprintf("color=c=black@0.0:s=%dx%d:r=1:d=1,format=rgba", w, band.h),
+		"-vf", "ass=band.ass:alpha=1", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+	})
+	if err != nil {
+		t.Fatalf("band ASS render failed: %v", err)
+	}
+	gotImg := compositeAlphaOverBand(base, ovFrames[0], w, band.y0, band.h)
+
+	var mseSum float64
+	diffs := make([]int, 0, 1024)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := y*gotImg.Stride + x*4
+			for c := 0; c < 3; c++ {
+				d := int(gotImg.Pix[off+c]) - int(refImg.Pix[off+c])
+				if d < 0 {
+					d = -d
+				}
+				mseSum += float64(d * d)
+				if d > 0 {
+					diffs = append(diffs, d)
+				}
+			}
+		}
+	}
+	mse := mseSum / float64(w*h*3)
+	psnr := 99.99
+	if mse > 0 {
+		psnr = 10.0 * math.Log10((255.0*255.0)/mse)
+	}
+	t.Logf("tight-band ASS band=(y0=%d h=%d) PSNR=%.2f dB nonzero_diffs=%d", band.y0, band.h, psnr, len(diffs))
+	if psnr < 48.0 {
+		t.Fatalf("tight-band ASS PSNR too low: %.2f dB (< 48.0)", psnr)
+	}
+	if len(diffs) > 0 {
+		sort.Ints(diffs)
+		totalCh := w * h * 3
+		p999Idx := int(math.Floor(float64(totalCh)*0.999)) - (totalCh - len(diffs))
+		if p999Idx >= 0 && diffs[p999Idx] > 1 {
+			t.Fatalf("tight-band ASS p99.9 diff=%d (>1)", diffs[p999Idx])
+		}
+	}
+	// Unsafe tags must fall back cleanly.
+	if computeTightASSBand(strings.Replace(assScript, `\pos(960,960)`, `\move(100,960,900,960)`, 1), w, h).ok {
+		t.Fatalf("expected \\move to disable tight-band optimization")
+	}
+	// UTF-8 BOM (emitted by ApplyUserStyleToNativeASS) must be handled identically.
+	bomScript := "\xef\xbb\xbf" + assScript
+	bomSpec := computeTightASSBand(bomScript, w, h)
+	if !bomSpec.ok || bomSpec.y0 != spec.y0 || bomSpec.h != spec.h {
+		t.Fatalf("BOM tight-band mismatch: got=%+v want=(y0=%d h=%d)", bomSpec, spec.y0, spec.h)
+	}
+	bomBand, bomOK := rewriteASSBand(bomScript, bomSpec, h, bomSpec.h)
+	if !bomOK || bomBand.script != band.script {
+		t.Fatalf("BOM rewriteASSBand mismatch: ok=%v", bomOK)
+	}
+}

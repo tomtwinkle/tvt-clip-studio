@@ -1096,28 +1096,39 @@ func runFFmpegRawRGBAPipeInDir(dir string, stdinData []byte, outFrames, outW, ou
 	}
 	hideCmdWindow(cmd)
 
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
+	var stdin io.WriteCloser
+	var err error
+	if len(stdinData) > 0 {
+		stdin, err = cmd.StdinPipe()
+		if err != nil {
+			return nil, err
+		}
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		_ = stdin.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
 		return nil, err
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
 		return nil, err
 	}
 
-	writeDone := make(chan struct{})
-	go func() {
-		defer close(writeDone)
-		_, _ = stdin.Write(stdinData)
-		_ = stdin.Close()
-	}()
+	var writeDone chan struct{}
+	if stdin != nil {
+		writeDone = make(chan struct{})
+		go func() {
+			defer close(writeDone)
+			_, _ = stdin.Write(stdinData)
+			_ = stdin.Close()
+		}()
+	}
 
 	frames := make([][]byte, outFrames)
 	var readErr error
@@ -1132,7 +1143,9 @@ func runFFmpegRawRGBAPipeInDir(dir string, stdinData []byte, outFrames, outW, ou
 	if readErr != nil {
 		_, _ = io.Copy(io.Discard, stdout)
 	}
-	<-writeDone
+	if writeDone != nil {
+		<-writeDone
+	}
 	waitErr := cmd.Wait()
 	if waitErr != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -3121,9 +3134,69 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 	hasNicoVar := false
 	cropAlreadyApplied := false
 
-	// Fast path: burn ARIB + Nico variants in a single FFmpeg split=2 + concat=n=2 raw RGBA pipe
+	// Fast path A: render ARIB + Nico on tight transparent bands (zero 33MB stdin, ~2.5x faster).
+	var pooledBandSub, pooledBandNico *[]byte
+	defer func() {
+		if pooledBandSub != nil {
+			putPooledNRGBA(pooledBandSub)
+		}
+		if pooledBandNico != nil {
+			putPooledNRGBA(pooledBandNico)
+		}
+	}()
+	if req.multiMode == "with_sub_nico" && vAribASS != "" && vNicoASS != "" && req.baseCleanImg != nil && req.cropBox == nil {
+		bw, bh := req.baseCleanImg.Bounds().Dx(), req.baseCleanImg.Bounds().Dy()
+		specA := computeTightASSBand(vAribASS, bw, bh)
+		specN := computeTightASSBand(vNicoASS, bw, bh)
+		if specA.ok && specN.ok && specA.scaleY == specN.scaleY {
+			targetH := max(specA.h, specN.h)
+			bandA, okA := rewriteASSBand(vAribASS, specA, bh, targetH)
+			bandN, okN := rewriteASSBand(vNicoASS, specN, bh, targetH)
+			if okA && okN && bandA.h == bandN.h {
+				vBandDir := filepath.Join(req.tmpWorkDir, "v_band")
+				if os.MkdirAll(vBandDir, 0755) == nil &&
+					os.WriteFile(filepath.Join(vBandDir, "arib_band.ass"), []byte(bandA.script), 0644) == nil &&
+					os.WriteFile(filepath.Join(vBandDir, "nico_band.ass"), []byte(bandN.script), 0644) == nil {
+					fc := "[0:v]split=2[a][b];[a]ass=arib_band.ass:alpha=1[s1];[b]ass=nico_band.ass:alpha=1[s2];[s1][s2]concat=n=2:v=1:a=0[out]"
+					outFrames, fErr := runFFmpegRawRGBAPipeInDir(
+						vBandDir, nil, 2, bw, bandA.h,
+						[]string{
+							"-nostdin",
+							"-f", "lavfi", "-i", fmt.Sprintf("color=c=black@0.0:s=%dx%d:r=1:d=1,format=rgba", bw, bandA.h),
+							"-filter_complex", fc,
+							"-map", "[out]", "-frames:v", "2", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+						},
+					)
+					if fErr == nil && len(outFrames) == 2 {
+						dstSub, bpSub := getPooledNRGBA(bw, bh)
+						sIm := compositeAlphaOverBandInto(req.baseCleanImg, dstSub, outFrames[0], bw, bandA.y0, bandA.h)
+						if imagesVisiblyDiffer(req.baseCleanImg, sIm) {
+							pooledBandSub = bpSub
+							hasSub = true
+							subImg, subPNG, subMod = sIm, nil, true
+							dstNico, bpNico := getPooledNRGBA(bw, bh)
+							snIm := compositeAlphaOverBandInto(sIm, dstNico, outFrames[1], bw, bandN.y0, bandN.h)
+							if imagesVisiblyDiffer(sIm, snIm) {
+								pooledBandNico = bpNico
+								hasNicoVar = true
+								nicoImg, nicoPNG, nicoMod = snIm, nil, true
+							} else if bpNico != nil {
+								putPooledNRGBA(bpNico)
+							}
+						} else if bpSub != nil {
+							putPooledNRGBA(bpSub)
+						}
+					} else if fErr != nil {
+						logMsg("[multi-cap] band ASS render failed: %v", fErr)
+					}
+				}
+			}
+		}
+	}
+
+	// Fast path B: burn ARIB + Nico variants in a single FFmpeg split=2 + concat=n=2 raw RGBA pipe
 	// (no intermediate PNG encode, disk write, or single-threaded PNG decode).
-	if req.multiMode == "with_sub_nico" && vAribASS != "" && vNicoASS != "" && req.baseCleanImg != nil {
+	if !hasSub && req.multiMode == "with_sub_nico" && vAribASS != "" && vNicoASS != "" && req.baseCleanImg != nil {
 		vBothDir := filepath.Join(req.tmpWorkDir, "v_both")
 		if os.MkdirAll(vBothDir, 0755) == nil &&
 			os.WriteFile(filepath.Join(vBothDir, "arib.ass"), []byte(vAribASS), 0644) == nil &&
