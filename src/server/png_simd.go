@@ -27,7 +27,6 @@ func subFilterRGB24RowsSIMD(pix []byte, stride, w, yStart, yEnd, rowBytes int, r
 	vPackIdx := archsimd.LoadInt8x32Array(&simdRGBPackIdx)
 	srcRowLen := w * 4
 	dstRowLen := w * 3
-	var tmp [32]byte
 
 	for y := yStart; y < yEnd; y++ {
 		if nonOpaque.Load() {
@@ -51,8 +50,9 @@ func subFilterRGB24RowsSIMD(pix []byte, stride, w, yStart, yEnd, rowBytes int, r
 		}
 
 		// Vectorized loop: 8 RGBA pixels (32B) -> 8 Sub-filtered RGB24 pixels (24B) per step.
+		// Overlapping 16-byte stores avoid stack temp buffers and copy calls.
 		x, di := 16, 12
-		for ; x+32 <= srcRowLen && di+24 <= dstRowLen; x, di = x+32, di+24 {
+		for ; x+32 <= srcRowLen && di+28 <= dstRowLen; x, di = x+32, di+24 {
 			cur := archsimd.LoadUint8x32(src[x:])
 			if cur.Or(vNotAlpha).Equal(vAllFF).ToBits() != 0xFFFFFFFF {
 				nonOpaque.Store(true)
@@ -60,9 +60,8 @@ func subFilterRGB24RowsSIMD(pix []byte, stride, w, yStart, yEnd, rowBytes int, r
 			}
 			prev := archsimd.LoadUint8x32(src[x-4:])
 			packed := cur.Sub(prev).PermuteOrZeroGrouped(vPackIdx)
-			packed.StoreArray(&tmp)
-			copy(dst[di:di+12], tmp[0:12])
-			copy(dst[di+12:di+24], tmp[16:28])
+			packed.Lo().Store(dst[di:])
+			packed.Hi().Store(dst[di+12:])
 		}
 		if x > 16 {
 			pr, pg, pb = src[x-4], src[x-3], src[x-2]

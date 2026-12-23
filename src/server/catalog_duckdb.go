@@ -346,6 +346,7 @@ func (w *duckdbWorker) ensureStartedLocked() error {
 		for sc.Scan() {
 			lineCh <- strings.TrimRight(sc.Text(), "\r\n")
 		}
+		_ = sc.Err()
 		close(lineCh)
 	}()
 

@@ -531,20 +531,26 @@ func stripesPixelsEqual(pixA []byte, strideA int, pixB []byte, strideB int, w, y
 }
 
 func writeOpaqueNRGBAPNGDirect(outPath string, img *image.NRGBA, metaVal *StillMetadata, cache *fastPNGStripeCache) (bool, error) {
-	if img == nil {
-		return false, nil
-	}
-	b := img.Bounds()
-	off := img.PixOffset(b.Min.X, b.Min.Y)
-	_, _, ok, err := encodeOpaqueRGB24PNGInternal(img.Pix[off:], img.Stride, b.Dx(), b.Dy(), cache, false, outPath, metaVal)
+	_, ok, err := writeOpaqueNRGBAPNGDirectSized(outPath, img, metaVal, cache)
 	return ok, err
 }
 
-func encodeOpaqueRGB24PNGWithCache(pix []byte, stride, w, h int, cache *fastPNGStripeCache, saveCache bool) ([]byte, *fastPNGStripeCache, bool, error) {
-	return encodeOpaqueRGB24PNGInternal(pix, stride, w, h, cache, saveCache, "", nil)
+func writeOpaqueNRGBAPNGDirectSized(outPath string, img *image.NRGBA, metaVal *StillMetadata, cache *fastPNGStripeCache) (int64, bool, error) {
+	if img == nil {
+		return 0, false, nil
+	}
+	b := img.Bounds()
+	off := img.PixOffset(b.Min.X, b.Min.Y)
+	var written int64
+	_, _, ok, err := encodeOpaqueRGB24PNGInternal(img.Pix[off:], img.Stride, b.Dx(), b.Dy(), cache, false, outPath, metaVal, &written)
+	return written, ok, err
 }
 
-func encodeOpaqueRGB24PNGInternal(pix []byte, stride, w, h int, cache *fastPNGStripeCache, saveCache bool, directOutPath string, metaVal *StillMetadata) ([]byte, *fastPNGStripeCache, bool, error) {
+func encodeOpaqueRGB24PNGWithCache(pix []byte, stride, w, h int, cache *fastPNGStripeCache, saveCache bool) ([]byte, *fastPNGStripeCache, bool, error) {
+	return encodeOpaqueRGB24PNGInternal(pix, stride, w, h, cache, saveCache, "", nil, nil)
+}
+
+func encodeOpaqueRGB24PNGInternal(pix []byte, stride, w, h int, cache *fastPNGStripeCache, saveCache bool, directOutPath string, metaVal *StillMetadata, writtenOut *int64) ([]byte, *fastPNGStripeCache, bool, error) {
 	if w <= 0 || h <= 0 || stride < w*4 || len(pix) < (h-1)*stride+w*4 {
 		return nil, nil, false, nil
 	}
@@ -724,6 +730,13 @@ func encodeOpaqueRGB24PNGInternal(pix []byte, stride, w, h int, cache *fastPNGSt
 				chunks = append(chunks, trailer[:])
 				if wErr := atomicWriteFileChunks(directOutPath, 0644, chunks...); wErr != nil {
 					return nil, nil, true, wErr
+				}
+				if writtenOut != nil {
+					var total int64
+					for _, c := range chunks {
+						total += int64(len(c))
+					}
+					*writtenOut = total
 				}
 				if metaVal != nil {
 					_ = os.Chtimes(directOutPath, metaVal.DT, metaVal.DT)
@@ -1950,9 +1963,12 @@ func extractFrameToNRGBAYUVPipeInDirTrackedInto(
 	}
 	vSpec := ffmpegStreamSpec(probe, "video")
 	expectedBytes := srcW * srcH * 3 / 2
-	fastPreMargin := math.Min(preMargin, 0.5)
+	fastPreMargin := math.Min(preMargin, 0.25)
 	fastPreSS := math.Max(0, targetT-fastPreMargin)
 	fastRelSS := math.Max(0, targetT-fastPreSS)
+	medPreMargin := math.Min(preMargin, 0.5)
+	medPreSS := math.Max(0, targetT-medPreMargin)
+	medRelSS := math.Max(0, targetT-medPreSS)
 	preSS := math.Max(0, targetT-preMargin)
 	relSS := math.Max(0, targetT-preSS)
 	fallbackSS := math.Max(0, preSS-1.5)
@@ -1977,7 +1993,7 @@ func extractFrameToNRGBAYUVPipeInDirTrackedInto(
 
 	attempts := []frameExtractAttempt{
 		{analyzeUs: "50000", probeSz: "131072", preSS: fastPreSS, relSS: fastRelSS, discardCorrupt: true, strictErrDetect: true},
-		{analyzeUs: "250000", probeSz: "524288", preSS: fastPreSS, relSS: fastRelSS, discardCorrupt: true, strictErrDetect: true},
+		{analyzeUs: "250000", probeSz: "524288", preSS: medPreSS, relSS: medRelSS, discardCorrupt: true, strictErrDetect: true},
 		{analyzeUs: "2000000", probeSz: "3000000", preSS: preSS, relSS: relSS, discardCorrupt: true, strictErrDetect: true},
 		{analyzeUs: "8000000", probeSz: "10000000", preSS: preSS, relSS: relSS, discardCorrupt: true, strictErrDetect: false},
 		{analyzeUs: "8000000", probeSz: "10000000", preSS: fallbackSS, relSS: -1, discardCorrupt: false, strictErrDetect: false},
@@ -2438,11 +2454,23 @@ func captureFromTSBytesInternal(
 	scaledCrop := scaleCropBox(cropBox, dispW, dispH, targetW, targetH)
 	ext, encArgs := formatStillExtAndArgs(fmtName)
 
-	tmpWorkDir, err := os.MkdirTemp(cfg.TempDir, "tvtcap_")
-	if err != nil {
-		return nil, err
+	var tmpWorkDir string
+	defer func() {
+		if tmpWorkDir != "" {
+			_ = os.RemoveAll(tmpWorkDir)
+		}
+	}()
+	ensureTmpWorkDir := func() (string, error) {
+		if tmpWorkDir != "" {
+			return tmpWorkDir, nil
+		}
+		d, mkErr := os.MkdirTemp(cfg.TempDir, "tvtcap_")
+		if mkErr != nil {
+			return "", mkErr
+		}
+		tmpWorkDir = d
+		return tmpWorkDir, nil
 	}
-	defer os.RemoveAll(tmpWorkDir)
 
 	// Pre-fetch ARIB subtitles and live NicoJK comments in parallel with frame extraction.
 	var preWg sync.WaitGroup
@@ -2474,7 +2502,6 @@ func captureFromTSBytesInternal(
 		}(capT, probe.Duration)
 	}
 
-	basePNG := filepath.Join(tmpWorkDir, "base.png")
 	var workImg *image.NRGBA
 	var pooledPix *[]byte
 	var cleanWg sync.WaitGroup
@@ -2500,11 +2527,11 @@ func captureFromTSBytesInternal(
 			if !copyClipboard {
 				dstBuf, pooledPix = getPooledNRGBA(targetW, targetH)
 			}
-			if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTrackedInto(tmpWorkDir, probe, targetT, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, true, true, dstBuf); yErr == nil && yImg != nil {
+			if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTrackedInto("", probe, targetT, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, true, true, dstBuf); yErr == nil && yImg != nil {
 				workImg, rawPNG, modified, actualSubT, extractedT = yImg, nil, true, yT, yT
 				yuvOK = true
 				if isCorruptConcealedFrame(workImg) {
-					if cImg, cT, ok := retryCleanStillFrameYUVPipe(tmpWorkDir, probe, targetT, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, true); ok {
+					if cImg, cT, ok := retryCleanStillFrameYUVPipe("", probe, targetT, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, true); ok {
 						logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", actualSubT, cT)
 						workImg, rawPNG, modified, actualSubT, extractedT = cImg, nil, true, cT, cT
 					}
@@ -2515,6 +2542,12 @@ func captureFromTSBytesInternal(
 			}
 		}
 		if !yuvOK {
+			wd, wdErr := ensureTmpWorkDir()
+			if wdErr != nil {
+				preWg.Wait()
+				return nil, wdErr
+			}
+			basePNG := filepath.Join(wd, "base.png")
 			var exErr error
 			actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
 			if exErr != nil {
@@ -2535,7 +2568,7 @@ func captureFromTSBytesInternal(
 			workImg = toNRGBA(im)
 			rawPNG = rb
 			if isCorruptConcealedFrame(workImg) {
-				if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, targetT, chainCPU, true); ok {
+				if cImg, cPNG, cT, ok := retryCleanStillFrame(wd, probe, targetT, chainCPU, true); ok {
 					logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", actualSubT, cT)
 					workImg, rawPNG, actualSubT, extractedT = cImg, cPNG, cT, cT
 				}
@@ -2544,9 +2577,15 @@ func captureFromTSBytesInternal(
 	} else {
 		syncAI := useAI && !asyncEnhance && !needAutoFP
 		if syncAI {
+			wd, wdErr := ensureTmpWorkDir()
+			if wdErr != nil {
+				preWg.Wait()
+				return nil, wdErr
+			}
+			basePNG := filepath.Join(wd, "base.png")
 			// Decode at native src resolution for ESRGAN, then resize cleanly to targetW x targetH
 			chainAI := buildStillFilterChain(preset, deintMode, probe.SrcWidth, probe.SrcHeight, true)
-			gotT, exErr := extractFrameToPNGCoreInDir(tmpWorkDir, probe, targetT, 0.75, chainAI, basePNG, false)
+			gotT, exErr := extractFrameToPNGCoreInDir(wd, probe, targetT, 0.75, chainAI, basePNG, false)
 			if exErr != nil {
 				preWg.Wait()
 				return nil, exErr
@@ -2554,10 +2593,10 @@ func captureFromTSBytesInternal(
 			extractedT = gotT
 			if aiImg, ok := runVulkanESRGANImageWithMethod(baseDir, basePNG, preset, upscaleMethod, upscaleEnabled, targetW, targetH); ok && aiImg != nil {
 				if isCorruptConcealedFrame(aiImg) {
-					retryPNG := filepath.Join(tmpWorkDir, "retry_ai.png")
+					retryPNG := filepath.Join(wd, "retry_ai.png")
 					replaced := false
 					for _, rt := range buildCleanRetryOffsets(targetT, probe.Duration) {
-						rT, _, rErr := extractFrameToPNGCoreInDirTracked(tmpWorkDir, probe, rt, 1.25, chainAI, retryPNG, false, false)
+						rT, _, rErr := extractFrameToPNGCoreInDirTracked(wd, probe, rt, 1.25, chainAI, retryPNG, false, false)
 						if rErr != nil {
 							continue
 						}
@@ -2595,11 +2634,11 @@ func captureFromTSBytesInternal(
 				if !copyClipboard {
 					dstBuf, pooledPix = getPooledNRGBA(targetW, targetH)
 				}
-				if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTrackedInto(tmpWorkDir, probe, targetT, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, withPTS, true, dstBuf); yErr == nil && yImg != nil {
+				if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTrackedInto("", probe, targetT, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, withPTS, true, dstBuf); yErr == nil && yImg != nil {
 					workImg, rawPNG, modified, extractedT, actualSubT = yImg, nil, true, yT, yT
 					yuvOK = true
 					if isCorruptConcealedFrame(workImg) {
-						if cImg, cT, ok := retryCleanStillFrameYUVPipe(tmpWorkDir, probe, targetT, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, withPTS); ok {
+						if cImg, cT, ok := retryCleanStillFrameYUVPipe("", probe, targetT, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, withPTS); ok {
 							logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", extractedT, cT)
 							workImg, rawPNG, modified, extractedT, actualSubT = cImg, nil, true, cT, cT
 						}
@@ -2610,6 +2649,12 @@ func captureFromTSBytesInternal(
 				}
 			}
 			if !yuvOK {
+				wd, wdErr := ensureTmpWorkDir()
+				if wdErr != nil {
+					preWg.Wait()
+					return nil, wdErr
+				}
+				basePNG := filepath.Join(wd, "base.png")
 				chainCPU := buildStillFilterChainWithMethod(cpuPreset, deintMode, targetW, targetH, false, cpuScaleMethod)
 				if withPTS {
 					var exErr error
@@ -2620,7 +2665,7 @@ func captureFromTSBytesInternal(
 					}
 					extractedT = actualSubT
 				} else {
-					gotT, exErr := extractFrameToPNGCoreInDir(tmpWorkDir, probe, targetT, 0.75, chainCPU, basePNG, false)
+					gotT, exErr := extractFrameToPNGCoreInDir(wd, probe, targetT, 0.75, chainCPU, basePNG, false)
 					if exErr != nil {
 						preWg.Wait()
 						return nil, exErr
@@ -2649,7 +2694,7 @@ func captureFromTSBytesInternal(
 					}
 					workImg = toNRGBA(im)
 					if isCorruptConcealedFrame(workImg) {
-						if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, targetT, chainCPU, withPTS); ok {
+						if cImg, cPNG, cT, ok := retryCleanStillFrame(wd, probe, targetT, chainCPU, withPTS); ok {
 							logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", extractedT, cT)
 							workImg, rawPNG, extractedT, actualSubT, modified = cImg, cPNG, cT, cT, false
 						}
@@ -2743,7 +2788,13 @@ func captureFromTSBytesInternal(
 	if hasNico {
 		nicoASS = GenerateNicoASS(nicoComments, targetW, targetH, actualSubT, actualSubT+1.0, 0.85)
 	}
-	workImg, rawPNG, modified = burnActiveASSOrDrawtextOnStill(tmpWorkDir, workImg, rawPNG, modified, aribASS, nicoASS, burnSubtitles, targetH, cfg)
+	if aribASS != "" || nicoASS != "" {
+		wd, wdErr := ensureTmpWorkDir()
+		if wdErr != nil {
+			return nil, wdErr
+		}
+		workImg, rawPNG, modified = burnActiveASSOrDrawtextOnStill(wd, workImg, rawPNG, modified, aribASS, nicoASS, burnSubtitles, targetH, cfg)
+	}
 
 	if scaledCrop != nil && workImg != nil {
 		workImg = cropImageInMemory(workImg, scaledCrop)
@@ -2867,17 +2918,15 @@ func captureFromTSBytesInternal(
 	} else {
 		wroteDirect := false
 		if ext == "png" && workImg != nil && (modified || len(rawPNG) == 0) {
-			dOK, dErr := writeOpaqueNRGBAPNGDirect(diskPath, workImg, syncMeta, nil)
+			written, dOK, dErr := writeOpaqueNRGBAPNGDirectSized(diskPath, workImg, syncMeta, nil)
 			if dErr != nil {
 				return nil, dErr
 			}
 			if dOK {
 				wroteDirect = true
+				sz = written
 				if syncMeta == nil && useEmbed {
 					_ = os.Chtimes(diskPath, dtCap, dtCap)
-				}
-				if stOut, _ := os.Stat(diskPath); stOut != nil {
-					sz = stOut.Size()
 				}
 			}
 		}
@@ -2890,7 +2939,11 @@ func captureFromTSBytesInternal(
 			}
 			finalWorkPNG := ""
 			if ext != "png" {
-				finalWorkPNG = filepath.Join(tmpWorkDir, "final_src.png")
+				wd, wdErr := ensureTmpWorkDir()
+				if wdErr != nil {
+					return nil, wdErr
+				}
+				finalWorkPNG = filepath.Join(wd, "final_src.png")
 				if err := os.WriteFile(finalWorkPNG, rawPNG, 0644); err != nil {
 					return nil, err
 				}
@@ -2997,9 +3050,17 @@ func captureFromTSBytesInternal(
 		}
 	}
 	if wantExtraSub && baseCleanImg != nil {
+		varWd, varWdErr := ensureTmpWorkDir()
+		if varWdErr != nil {
+			if canOverlapClean {
+				cleanWg.Wait()
+				cleanStarted = false
+			}
+			return nil, varWdErr
+		}
 		writeInstantCaptureVariants(instantCaptureVariantReq{
 			baseDir:           baseDir,
-			tmpWorkDir:        tmpWorkDir,
+			tmpWorkDir:        varWd,
 			outPath:           outPath,
 			ext:               ext,
 			channel:           channel,
