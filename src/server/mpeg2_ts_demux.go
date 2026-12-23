@@ -1,5 +1,7 @@
 package main
 
+import "sync"
+
 type mpeg2PTSMark struct {
 	esOff  int
 	ptsSec float64
@@ -10,17 +12,38 @@ type mpeg2ExtractedStream struct {
 	ptsMarks []mpeg2PTSMark
 }
 
+var mpeg2ESPool sync.Pool
+
+func getMPEG2ESBuf(hint int) *[]byte {
+	if p := mpeg2ESPool.Get(); p != nil {
+		bp := p.(*[]byte)
+		*bp = (*bp)[:0]
+		return bp
+	}
+	if hint < 512*1024 {
+		hint = 512 * 1024
+	}
+	b := make([]byte, 0, hint)
+	return &b
+}
+
+func putMPEG2ESBuf(bp *[]byte) {
+	if bp != nil && cap(*bp) <= 6*1024*1024 {
+		mpeg2ESPool.Put(bp)
+	}
+}
+
 // extractMPEG2GOPForTarget demuxes videoPID from an in-memory MPEG-TS buffer without
 // touching disk or spawning ffmpeg.exe, returning a minimal contiguous elementary stream
 // starting at a sequence header covering targetSec (and the prior GOP when near a boundary
 // so open-GOP leading B-frames and bwdif's prev frame have valid references).
-func extractMPEG2GOPForTarget(tsBytes []byte, videoPID int, firstVidPTS int64, targetSec float64) (mpeg2ExtractedStream, bool) {
+func extractMPEG2GOPForTarget(tsBytes []byte, videoPID int, firstVidPTS int64, targetSec float64) (mpeg2ExtractedStream, func(), bool) {
 	if videoPID <= 0 || len(tsBytes) < 188*3 {
-		return mpeg2ExtractedStream{}, false
+		return mpeg2ExtractedStream{}, nil, false
 	}
 	syncOff := findTSSyncOffset(tsBytes)
 	if syncOff < 0 {
-		return mpeg2ExtractedStream{}, false
+		return mpeg2ExtractedStream{}, nil, false
 	}
 
 	// Estimate approximate byte offset for targetSec, starting scan comfortably earlier
@@ -32,14 +55,15 @@ func extractMPEG2GOPForTarget(tsBytes []byte, videoPID int, firstVidPTS int64, t
 		approxStart = syncOff + skipPkts*188
 	}
 
-	demux := func(startOff int) (mpeg2ExtractedStream, bool, bool) {
-		es := make([]byte, 0, min(len(tsBytes)-startOff, 3*1024*1024))
+	demux := func(startOff int) (mpeg2ExtractedStream, func(), bool, bool) {
+		esPtr := getMPEG2ESBuf(min(len(tsBytes)-startOff, 3*1024*1024))
+		es := *esPtr
 		var ptsMarks []mpeg2PTSMark
+		var errOffs []int
 		pesSkip := 0
 		pendingPTS := -1.0
 		hasPendingPTS := false
 		lastCC := -1
-		hadError := false
 		inPES := false
 
 		for off := startOff; off+188 <= len(tsBytes); off += 188 {
@@ -52,7 +76,7 @@ func extractMPEG2GOPForTarget(tsBytes []byte, videoPID int, firstVidPTS int64, t
 				continue
 			}
 			if (pkt[1] & 0x80) != 0 { // transport_error_indicator
-				hadError = true
+				errOffs = append(errOffs, len(es))
 				continue
 			}
 			cc := int(pkt[3] & 0x0F)
@@ -61,7 +85,7 @@ func extractMPEG2GOPForTarget(tsBytes []byte, videoPID int, firstVidPTS int64, t
 			if lastCC >= 0 && hasPayload {
 				want := (lastCC + 1) & 0x0F
 				if cc != want {
-					hadError = true
+					errOffs = append(errOffs, len(es))
 				}
 			}
 			if hasPayload {
@@ -121,6 +145,7 @@ func extractMPEG2GOPForTarget(tsBytes []byte, videoPID int, firstVidPTS int64, t
 			}
 			es = append(es, pay...)
 		}
+		*esPtr = es
 
 		// Find all sequence headers (00 00 01 B3) and pick the minimal slice covering targetSec.
 		type seqPos struct {
@@ -148,7 +173,9 @@ func extractMPEG2GOPForTarget(tsBytes []byte, videoPID int, firstVidPTS int64, t
 			pos = abs + 4
 		}
 		if len(seqs) == 0 {
-			return mpeg2ExtractedStream{}, false, hadError
+			hadErr := len(errOffs) > 0
+			putMPEG2ESBuf(esPtr)
+			return mpeg2ExtractedStream{}, nil, false, hadErr
 		}
 		// Find latest seq header with ptsSec <= targetSec - 0.12 (ensuring prev frame exists for bwdif).
 		chosenIdx := -1
@@ -161,28 +188,32 @@ func extractMPEG2GOPForTarget(tsBytes []byte, videoPID int, firstVidPTS int64, t
 			if seqs[0].hasPTS && seqs[0].ptsSec <= targetSec {
 				chosenIdx = 0
 			} else {
-				return mpeg2ExtractedStream{}, false, hadError
+				hadErr := len(errOffs) > 0
+				putMPEG2ESBuf(esPtr)
+				return mpeg2ExtractedStream{}, nil, false, hadErr
 			}
 		}
 		// Back up 1 GOP if targetSec is close to the start of chosenIdx (open-GOP B-frames / bwdif prev).
 		if chosenIdx > 0 && seqs[chosenIdx].hasPTS && targetSec-seqs[chosenIdx].ptsSec < 0.25 {
 			chosenIdx--
 		}
-		// If we hit a discontinuity in the selected region, abort so FFmpeg concealment guards handle it.
-		if hadError {
-			return mpeg2ExtractedStream{}, false, true
-		}
 		startES := seqs[chosenIdx].off
 		// Keep through at least targetSec + 0.35 (next frame for bwdif + B-frame reference).
 		endES := len(es)
 		for i := chosenIdx + 1; i < len(seqs); i++ {
 			if seqs[i].hasPTS && seqs[i].ptsSec >= targetSec+0.35 {
-				// Include the first I-frame header after boundary? Keeping up to seqs[i].off + next seq is safe;
-				// stopping at seqs[i+1] when available guarantees trailing open-GOP references exist.
 				if i+1 < len(seqs) {
 					endES = seqs[i+1].off
 				}
 				break
+			}
+		}
+		// Only abort on TEI/CC discontinuity if it falls inside (or just before) the selected GOP range.
+		guardStart := startES - 1024
+		for _, eo := range errOffs {
+			if eo >= guardStart && eo < endES {
+				putMPEG2ESBuf(esPtr)
+				return mpeg2ExtractedStream{}, nil, false, true
 			}
 		}
 		trimmed := es[startES:endES]
@@ -192,14 +223,15 @@ func extractMPEG2GOPForTarget(tsBytes []byte, videoPID int, firstVidPTS int64, t
 				trimmedMarks = append(trimmedMarks, mpeg2PTSMark{esOff: m.esOff - startES, ptsSec: m.ptsSec})
 			}
 		}
-		return mpeg2ExtractedStream{es: trimmed, ptsMarks: trimmedMarks}, true, false
+		release := func() { putMPEG2ESBuf(esPtr) }
+		return mpeg2ExtractedStream{es: trimmed, ptsMarks: trimmedMarks}, release, true, false
 	}
 
-	out, ok, hadErr := demux(approxStart)
+	out, release, ok, hadErr := demux(approxStart)
 	if !ok && !hadErr && approxStart > syncOff {
-		out, ok, _ = demux(syncOff)
+		out, release, ok, _ = demux(syncOff)
 	}
-	return out, ok
+	return out, release, ok
 }
 
 func indexStartCode(data []byte, code byte) int {

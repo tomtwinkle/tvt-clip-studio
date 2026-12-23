@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
@@ -59,7 +64,7 @@ func TestMPEG2VLCTables_RoundTrip(t *testing.T) {
 	checkAC("B14Next", &lutB14NextPrim, lutB14Sec, "0000000000011011", 31, 1)
 	checkAC("B15", &lutB15Prim, lutB15Sec, "0110", acRunEOB, 0)
 	checkAC("B15", &lutB15Prim, lutB15Sec, "10", 0, 1)
-	checkAC("B15", &lutB15Prim, lutB15Sec, "0000000000011111", 31, 1)
+	checkAC("B15", &lutB15Prim, lutB15Sec, "0000000000011011", 31, 1)
 }
 
 func refIDCT8x8Float64(in [64]int32) [64]int32 {
@@ -149,4 +154,124 @@ func TestMPEG2IDCT_IEEE1180Accuracy(t *testing.T) {
 		}
 	}
 	t.Logf("MPEG-2 IDCT verified across %d blocks: max_err=%d (SIMD==scalar bit-exact)", len(cases), maxErr)
+}
+
+func computeYUV420pPSNR(a, b []byte, w, h int) float64 {
+	if len(a) != len(b) || len(a) == 0 {
+		return 0
+	}
+	var mseSum float64
+	for i := range a {
+		d := float64(int(a[i]) - int(b[i]))
+		mseSum += d * d
+	}
+	mse := mseSum / float64(len(a))
+	if mse == 0 {
+		return 99.99
+	}
+	return 10.0 * math.Log10((255.0*255.0)/mse)
+}
+
+func flattenMPEG2Frame(f *mpeg2YUVFrame) []byte {
+	dw, dh := f.dispW, f.dispH
+	dcw, dch := dw/2, dh/2
+	out := make([]byte, 0, dw*dh+2*dcw*dch)
+	for r := 0; r < dh; r++ {
+		out = append(out, f.y[r*f.w:r*f.w+dw]...)
+	}
+	for r := 0; r < dch; r++ {
+		out = append(out, f.u[r*f.cw:r*f.cw+dcw]...)
+	}
+	for r := 0; r < dch; r++ {
+		out = append(out, f.v[r*f.cw:r*f.cw+dcw]...)
+	}
+	return out
+}
+
+func TestPureGoMPEG2Decode_MatchesFFmpeg(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "interlaced_IPPP",
+			args: []string{"-c:v", "mpeg2video", "-b:v", "10000k", "-flags", "+ilme+ildct", "-aspect", "16:9"},
+		},
+		{
+			name: "broadcast_B2_altscan_nlq_ivlc",
+			args: []string{"-c:v", "mpeg2video", "-b:v", "10000k", "-bf", "2", "-flags", "+ilme+ildct", "-alternate_scan", "1", "-non_linear_quant", "1", "-qmax", "28", "-intra_vlc", "1", "-aspect", "16:9"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tsPath := filepath.Join(dir, tc.name+".ts")
+			genArgs := []string{"-y", "-hide_banner", "-loglevel", "error",
+				"-f", "lavfi", "-i", "testsrc2=size=1440x1080:rate=29.97:duration=3"}
+			genArgs = append(genArgs, tc.args...)
+			genArgs = append(genArgs, "-f", "mpegts", tsPath)
+			mk := exec.Command(ffmpegExe(), genArgs...)
+			hideCmdWindow(mk)
+			if out, err := mk.CombinedOutput(); err != nil {
+				t.Fatalf("generate TS failed: %v %s", err, string(out))
+			}
+			tsBytes, err := os.ReadFile(tsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr, ok := ProbeTSBytesFast(tsBytes, tsPath, 0, 0, 0)
+			if !ok {
+				t.Fatalf("ProbeTSBytesFast failed")
+			}
+			firstVidPTS := int64(math.Round(pr.StartTime * 90000.0))
+
+			// Decode ALL frames via FFmpeg raw yuv420p so we can match exact target frame by best PSNR.
+			const w, h = 1440, 1080
+			const fsz = w * h * 3 / 2
+			refCmd := exec.Command(ffmpegExe(), "-y", "-hide_banner", "-loglevel", "error",
+				"-f", "mpegts", "-i", tsPath, "-map", "0:v:0",
+				"-f", "rawvideo", "-pix_fmt", "yuv420p", "-")
+			hideCmdWindow(refCmd)
+			refAll, err := refCmd.Output()
+			if err != nil || len(refAll) < fsz*10 {
+				t.Fatalf("ffmpeg raw decode failed: err=%v len=%d", err, len(refAll))
+			}
+			numRef := len(refAll) / fsz
+
+			// Test several timestamps covering I, P, and B pictures.
+			for _, target := range []float64{1.20, 1.30, 1.40, 2.00} {
+				_, curr, _, gotT, dErr := decodeMPEG2FrameSetFromTS(tsBytes, pr.VideoPID, firstVidPTS, target, false)
+				if dErr != nil {
+					t.Fatalf("target=%.2f decode failed: %v", target, dErr)
+				}
+				gotBuf := flattenMPEG2Frame(curr)
+				putMPEG2Frame(curr)
+				bestPSNR := 0.0
+				bestIdx := -1
+				for ri := 0; ri < numRef; ri++ {
+					psnr := computeYUV420pPSNR(gotBuf, refAll[ri*fsz:(ri+1)*fsz], w, h)
+					if psnr > bestPSNR {
+						bestPSNR = psnr
+						bestIdx = ri
+					}
+				}
+				t.Logf("%s target=%.2f gotT=%.3f matched frame=%d PSNR=%.2f dB", tc.name, target, gotT, bestIdx, bestPSNR)
+				if bestPSNR < 50.0 {
+					// Also log Y-only vs U/V PSNR for quick diagnosis if failed.
+					ref := refAll[bestIdx*fsz : (bestIdx+1)*fsz]
+					ySz := w * h
+					cSz := ySz / 4
+					yP := computeYUV420pPSNR(gotBuf[:ySz], ref[:ySz], w, h)
+					uP := computeYUV420pPSNR(gotBuf[ySz:ySz+cSz], ref[ySz:ySz+cSz], w/2, h/2)
+					vP := computeYUV420pPSNR(gotBuf[ySz+cSz:], ref[ySz+cSz:], w/2, h/2)
+					_ = bytes.Equal(nil, nil)
+					t.Fatalf("PSNR too low (%.2f dB < 50.0 dB): Y=%.2f U=%.2f V=%.2f", bestPSNR, yP, uP, vP)
+				}
+			}
+			_ = fmt.Sprintf("")
+		})
+	}
 }
