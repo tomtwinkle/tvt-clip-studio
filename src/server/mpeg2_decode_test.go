@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestMPEG2VLCTables_RoundTrip(t *testing.T) {
@@ -272,6 +273,109 @@ func TestPureGoMPEG2Decode_MatchesFFmpeg(t *testing.T) {
 				}
 			}
 			_ = fmt.Sprintf("")
+		})
+	}
+}
+
+func TestPureGoBWDIF_MatchesFFmpeg(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		top  string
+	}{
+		{name: "tff1", top: "1"},
+		{name: "tff0", top: "0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tsPath := filepath.Join(dir, "bwdif_"+tc.name+".ts")
+			mk := exec.Command(ffmpegExe(), "-y", "-hide_banner", "-loglevel", "error",
+				"-f", "lavfi", "-i", "testsrc2=size=1440x1080:rate=59.94:duration=2",
+				"-vf", "tinterlace=interleave_top",
+				"-c:v", "mpeg2video", "-b:v", "10000k", "-bf", "2",
+				"-flags", "+ilme+ildct", "-top", tc.top,
+				"-alternate_scan", "1", "-non_linear_quant", "1", "-qmax", "28", "-intra_vlc", "1",
+				"-aspect", "16:9", "-f", "mpegts", tsPath)
+			if tc.top == "0" {
+				mk = exec.Command(ffmpegExe(), "-y", "-hide_banner", "-loglevel", "error",
+					"-f", "lavfi", "-i", "testsrc2=size=1440x1080:rate=59.94:duration=2",
+					"-vf", "tinterlace=interleave_bottom",
+					"-c:v", "mpeg2video", "-b:v", "10000k", "-bf", "2",
+					"-flags", "+ilme+ildct", "-top", tc.top,
+					"-alternate_scan", "1", "-non_linear_quant", "1", "-qmax", "28", "-intra_vlc", "1",
+					"-aspect", "16:9", "-f", "mpegts", tsPath)
+			}
+			hideCmdWindow(mk)
+			if out, err := mk.CombinedOutput(); err != nil {
+				t.Fatalf("generate TS failed: %v %s", err, string(out))
+			}
+			tsBytes, err := os.ReadFile(tsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr, ok := ProbeTSBytesFast(tsBytes, tsPath, 0, 0, 0)
+			if !ok {
+				t.Fatalf("ProbeTSBytesFast failed")
+			}
+			firstVidPTS := int64(math.Round(pr.StartTime * 90000.0))
+
+			const w, h = 1440, 1080
+			const fsz = w * h * 3 / 2
+			refCmd := exec.Command(ffmpegExe(), "-y", "-hide_banner", "-loglevel", "error",
+				"-f", "mpegts", "-i", tsPath, "-map", "0:v:0",
+				"-vf", "bwdif=mode=send_frame:parity=auto:deint=all",
+				"-f", "rawvideo", "-pix_fmt", "yuv420p", "-")
+			hideCmdWindow(refCmd)
+			refAll, err := refCmd.Output()
+			if err != nil || len(refAll) < fsz*10 {
+				t.Fatalf("ffmpeg bwdif failed: err=%v len=%d", err, len(refAll))
+			}
+			numRef := len(refAll) / fsz
+
+			for _, target := range []float64{0.80, 1.00, 1.25, 1.50} {
+				prev, curr, next, gotT, dErr := decodeMPEG2FrameSetFromTS(tsBytes, pr.VideoPID, firstVidPTS, target, true)
+				if dErr != nil {
+					t.Fatalf("target=%.2f decode failed: %v", target, dErr)
+				}
+				bufPtr, gotBuf := getPooledYUV420p(w, h)
+				tb := time.Now()
+				bwdifDeinterlaceYUV420pInto(gotBuf, prev, curr, next)
+				bwdifDur := time.Since(tb)
+				tff := curr.tff
+				putMPEG2Frame(curr)
+				if prev != curr {
+					putMPEG2Frame(prev)
+				}
+				if next != curr && next != prev {
+					putMPEG2Frame(next)
+				}
+
+				bestPSNR := 0.0
+				bestIdx := -1
+				for ri := 0; ri < numRef; ri++ {
+					psnr := computeYUV420pPSNR(gotBuf, refAll[ri*fsz:(ri+1)*fsz], w, h)
+					if psnr > bestPSNR {
+						bestPSNR = psnr
+						bestIdx = ri
+					}
+				}
+				t.Logf("%s target=%.2f gotT=%.3f tff=%v matched=%d PSNR=%.2f dB bwdif=%s",
+					tc.name, target, gotT, tff, bestIdx, bestPSNR, bwdifDur)
+				if bestPSNR < 42.0 {
+					ref := refAll[bestIdx*fsz : (bestIdx+1)*fsz]
+					ySz := w * h
+					cSz := ySz / 4
+					yP := computeYUV420pPSNR(gotBuf[:ySz], ref[:ySz], w, h)
+					uP := computeYUV420pPSNR(gotBuf[ySz:ySz+cSz], ref[ySz:ySz+cSz], w/2, h/2)
+					vP := computeYUV420pPSNR(gotBuf[ySz+cSz:], ref[ySz+cSz:], w/2, h/2)
+					putPooledYUV420p(bufPtr)
+					t.Fatalf("bwdif PSNR too low (%.2f dB < 42.0 dB): Y=%.2f U=%.2f V=%.2f", bestPSNR, yP, uP, vP)
+				}
+				putPooledYUV420p(bufPtr)
+			}
 		})
 	}
 }
