@@ -1246,6 +1246,90 @@ func buildStillFilterChain(preset, deintMode string, dispW, dispH int, forAI boo
 	return buildStillFilterChainWithMethod(preset, deintMode, dispW, dispH, forAI, "lanczos")
 }
 
+func buildStillPreScaleFilterChain(preset, deintMode string) string {
+	var parts []string
+	switch deintMode {
+	case "ivtc24":
+		parts = append(parts, "fieldmatch=order=auto:combmatch=full")
+	case "estdif60":
+		parts = append(parts, "estdif=mode=field:parity=auto:deint=all")
+	case "estdif":
+		parts = append(parts, "estdif=mode=frame:parity=auto:deint=all")
+	case "bwdif60":
+		parts = append(parts, "bwdif=mode=send_field:parity=auto:deint=all")
+	case "none":
+		// none
+	default:
+		parts = append(parts, "bwdif=mode=send_frame:parity=auto:deint=all")
+	}
+	if preset != "pure" {
+		parts = append(parts,
+			"deblock=filter=strong:block=8:alpha=0.12:beta=0.07:gamma=0.06:delta=0.05",
+			"atadenoise=0a=0.02:0b=0.04:1a=0.02:1b=0.04:2a=0.02:2b=0.04:s=5",
+		)
+	}
+	return strings.Join(parts, ",")
+}
+
+func canUseNativeYUVPipe(preset string, probe MediaProbe, dstW, dstH int) bool {
+	return (preset == "pure" || preset == "fast_deblock") &&
+		probe.SrcWidth > 0 && probe.SrcHeight > 0 &&
+		probe.SrcWidth%2 == 0 && probe.SrcHeight%2 == 0 &&
+		dstW > 0 && dstH > 0
+}
+
+var errYUVPipeMismatch = errors.New("yuv420p raw pipe size mismatch")
+
+func runFFmpegRawPipeCaptureStderrInDir(dir, logLevel string, expectedBytes int, args ...string) ([]byte, string, error) {
+	if logLevel == "" {
+		logLevel = "warning"
+	}
+	full := append([]string{"-y", "-hide_banner", "-loglevel", logLevel}, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffmpeg", full...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	hideCmdWindow(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, "", err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, "", err
+	}
+	buf := make([]byte, expectedBytes)
+	_, readErr := io.ReadFull(stdout, buf)
+	var extra [1]byte
+	extraN := 0
+	if readErr == nil {
+		extraN, _ = stdout.Read(extra[:])
+		if extraN > 0 {
+			_, _ = io.Copy(io.Discard, stdout)
+		}
+	} else {
+		_, _ = io.Copy(io.Discard, stdout)
+	}
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, stderr.String(), fmt.Errorf("ffmpeg timed out after %v", defaultCmdTimeout)
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 350 {
+			msg = msg[:350]
+		}
+		return nil, stderr.String(), fmt.Errorf("ffmpeg failed (%w): %s", waitErr, msg)
+	}
+	if readErr != nil || extraN > 0 {
+		return nil, stderr.String(), errYUVPipeMismatch
+	}
+	return buf, stderr.String(), nil
+}
+
 var reShowinfoPTS = regexp.MustCompile(`\bpts_time:\s*(-?[0-9]+(?:\.[0-9]+)?)`)
 
 func parseShowinfoFramePTS(stderrText string, usedPreSS, relSS, targetT float64) float64 {
@@ -1621,6 +1705,158 @@ func extractFrameToPNGCoreInDirTracked(workDir string, probe MediaProbe, targetT
 func extractFrameToPNGCoreInDir(workDir string, probe MediaProbe, targetT, preMargin float64, filterChain, outPNG string, withPTS bool) (float64, error) {
 	gotT, _, err := extractFrameToPNGCoreInDirTracked(workDir, probe, targetT, preMargin, filterChain, outPNG, withPTS, true)
 	return gotT, err
+}
+
+func extractFrameToNRGBAYUVPipeInDirTracked(
+	workDir string,
+	probe MediaProbe,
+	targetT, preMargin float64,
+	preFilterChain string,
+	srcW, srcH, dstW, dstH int,
+	upscaleMethod string,
+	withPTS, allowConcealRetry bool,
+) (*image.NRGBA, float64, bool, error) {
+	if srcW <= 0 || srcH <= 0 || srcW%2 != 0 || srcH%2 != 0 || dstW <= 0 || dstH <= 0 {
+		return nil, targetT, false, errYUVPipeMismatch
+	}
+	vSpec := ffmpegStreamSpec(probe, "video")
+	expectedBytes := srcW * srcH * 3 / 2
+	fastPreMargin := math.Min(preMargin, 0.5)
+	fastPreSS := math.Max(0, targetT-fastPreMargin)
+	fastRelSS := math.Max(0, targetT-fastPreSS)
+	preSS := math.Max(0, targetT-preMargin)
+	relSS := math.Max(0, targetT-preSS)
+	fallbackSS := math.Max(0, preSS-1.5)
+	if fallbackSS == preSS && targetT > 0 {
+		fallbackSS = 0
+	}
+
+	vf := preFilterChain
+	if withPTS {
+		if vf != "" {
+			vf += ",showinfo"
+		} else {
+			vf = "showinfo"
+		}
+	}
+	logLevel := "warning"
+	if withPTS {
+		logLevel = "info"
+	}
+	extLow := strings.ToLower(filepath.Ext(probe.Path))
+	isTS := extLow == ".ts" || extLow == ".m2ts"
+
+	attempts := []frameExtractAttempt{
+		{analyzeUs: "250000", probeSz: "524288", preSS: fastPreSS, relSS: fastRelSS, discardCorrupt: true, strictErrDetect: true},
+		{analyzeUs: "2000000", probeSz: "3000000", preSS: preSS, relSS: relSS, discardCorrupt: true, strictErrDetect: true},
+		{analyzeUs: "8000000", probeSz: "10000000", preSS: preSS, relSS: relSS, discardCorrupt: true, strictErrDetect: false},
+		{analyzeUs: "8000000", probeSz: "10000000", preSS: fallbackSS, relSS: -1, discardCorrupt: false, strictErrDetect: false},
+	}
+	if fallbackSS > 0 {
+		fallbackSS2 := math.Max(0, preSS-4.5)
+		if fallbackSS2 == fallbackSS {
+			fallbackSS2 = 0
+		}
+		attempts = append(attempts, frameExtractAttempt{
+			analyzeUs: "8000000", probeSz: "10000000", preSS: fallbackSS2, relSS: -1, discardCorrupt: false, strictErrDetect: false,
+		})
+	}
+
+	var lastErr error
+	var backupImg *image.NRGBA
+	backupT := targetT
+	for _, att := range attempts {
+		var args []string
+		if att.discardCorrupt {
+			args = append(args, "-fflags", "+discardcorrupt")
+		}
+		if att.strictErrDetect {
+			args = append(args, "-err_detect", "+crccheck+bitstream+buffer+explode")
+		}
+		if isTS {
+			args = append(args, "-f", "mpegts")
+		}
+		args = append(args,
+			"-analyzeduration", att.analyzeUs, "-probesize", att.probeSz,
+			"-ss", fmt.Sprintf("%.3f", att.preSS), "-i", probe.Path,
+		)
+		relOffset := 0.0
+		if att.relSS >= 0 {
+			args = append(args, "-ss", fmt.Sprintf("%.3f", att.relSS))
+			relOffset = att.relSS
+		}
+		args = append(args, "-map", vSpec)
+		if vf != "" {
+			args = append(args, "-vf", vf)
+		}
+		args = append(args, "-frames:v", "1", "-an", "-sn", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-")
+
+		yuv, stderrText, err := runFFmpegRawPipeCaptureStderrInDir(workDir, logLevel, expectedBytes, args...)
+		if err != nil {
+			lastErr = err
+			if errors.Is(err, errYUVPipeMismatch) {
+				return nil, targetT, false, err
+			}
+			continue
+		}
+		img, scErr := convertYUV420pBT709ToNRGBAScaled(yuv, srcW, srcH, dstW, dstH, upscaleMethod)
+		if scErr != nil {
+			return nil, targetT, false, scErr
+		}
+		gotT := targetT
+		if withPTS {
+			gotT = parseShowinfoFramePTS(stderrText, att.preSS, relOffset, targetT)
+		}
+		if !ffmpegStderrHasVideoConcealment(stderrText) {
+			return img, gotT, false, nil
+		}
+		if !allowConcealRetry {
+			return img, gotT, true, nil
+		}
+		if backupImg == nil {
+			backupImg = img
+			backupT = gotT
+		}
+		logMsg("[extract-guard] Video decoder concealment detected at t=%.3fs; retrying cleaner offset", targetT)
+		retryMargin := math.Max(preMargin, 1.25)
+		for _, rt := range buildCleanRetryOffsets(targetT, probe.Duration) {
+			rImg, rT, rConcealed, rErr := extractFrameToNRGBAYUVPipeInDirTracked(workDir, probe, rt, retryMargin, preFilterChain, srcW, srcH, dstW, dstH, upscaleMethod, withPTS, false)
+			if rErr == nil && rImg != nil && !rConcealed {
+				return rImg, rT, false, nil
+			}
+		}
+		if backupImg != nil {
+			return backupImg, backupT, true, nil
+		}
+	}
+	if backupImg != nil {
+		return backupImg, backupT, true, nil
+	}
+	if lastErr != nil {
+		return nil, targetT, false, lastErr
+	}
+	return nil, targetT, false, fmt.Errorf("ffmpeg yuv pipe produced no frame for %s at %.3fs", filepath.Base(probe.Path), targetT)
+}
+
+func retryCleanStillFrameYUVPipe(
+	workDir string,
+	probe MediaProbe,
+	targetT float64,
+	preFilterChain string,
+	srcW, srcH, dstW, dstH int,
+	upscaleMethod string,
+	withPTS bool,
+) (*image.NRGBA, float64, bool) {
+	for _, rt := range buildCleanRetryOffsets(targetT, probe.Duration) {
+		cand, rT, _, rErr := extractFrameToNRGBAYUVPipeInDirTracked(workDir, probe, rt, 1.25, preFilterChain, srcW, srcH, dstW, dstH, upscaleMethod, withPTS, false)
+		if rErr != nil || cand == nil {
+			continue
+		}
+		if !isCorruptConcealedFrame(cand) {
+			return cand, rT, true
+		}
+	}
+	return nil, targetT, false
 }
 
 func retryCleanStillFrame(workDir string, probe MediaProbe, targetT float64, filterChain string, withPTS bool) (*image.NRGBA, []byte, float64, bool) {
@@ -2016,29 +2252,45 @@ func captureFromTSBytesInternal(
 	extractedT := targetT
 	if burnSubtitles && sSpec != "" {
 		chainCPU := buildStillFilterChainWithMethod(preset, deintMode, targetW, targetH, false, cpuScaleMethod)
-		var exErr error
-		actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
-		if exErr != nil {
-			preWg.Wait()
-			return nil, exErr
+		yuvOK := false
+		if canUseNativeYUVPipe(preset, probe, targetW, targetH) {
+			preChain := buildStillPreScaleFilterChain(preset, deintMode)
+			if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTracked(tmpWorkDir, probe, targetT, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, true, true); yErr == nil && yImg != nil {
+				workImg, rawPNG, modified, actualSubT, extractedT = yImg, nil, true, yT, yT
+				yuvOK = true
+				if isCorruptConcealedFrame(workImg) {
+					if cImg, cT, ok := retryCleanStillFrameYUVPipe(tmpWorkDir, probe, targetT, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, true); ok {
+						logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", actualSubT, cT)
+						workImg, rawPNG, modified, actualSubT, extractedT = cImg, nil, true, cT, cT
+					}
+				}
+			}
 		}
-		extractedT = actualSubT
-		rb, rErr := os.ReadFile(basePNG)
-		if rErr != nil {
-			preWg.Wait()
-			return nil, rErr
-		}
-		im, _, dErr := image.Decode(bytes.NewReader(rb))
-		if dErr != nil {
-			preWg.Wait()
-			return nil, dErr
-		}
-		workImg = toNRGBA(im)
-		rawPNG = rb
-		if isCorruptConcealedFrame(workImg) {
-			if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, targetT, chainCPU, true); ok {
-				logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", actualSubT, cT)
-				workImg, rawPNG, actualSubT, extractedT = cImg, cPNG, cT, cT
+		if !yuvOK {
+			var exErr error
+			actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
+			if exErr != nil {
+				preWg.Wait()
+				return nil, exErr
+			}
+			extractedT = actualSubT
+			rb, rErr := os.ReadFile(basePNG)
+			if rErr != nil {
+				preWg.Wait()
+				return nil, rErr
+			}
+			im, _, dErr := image.Decode(bytes.NewReader(rb))
+			if dErr != nil {
+				preWg.Wait()
+				return nil, dErr
+			}
+			workImg = toNRGBA(im)
+			rawPNG = rb
+			if isCorruptConcealedFrame(workImg) {
+				if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, targetT, chainCPU, true); ok {
+					logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", actualSubT, cT)
+					workImg, rawPNG, actualSubT, extractedT = cImg, cPNG, cT, cT
+				}
 			}
 		}
 	} else {
@@ -2087,48 +2339,65 @@ func captureFromTSBytesInternal(
 			if asyncEnhance {
 				cpuPreset = "pure"
 			}
-			chainCPU := buildStillFilterChainWithMethod(cpuPreset, deintMode, targetW, targetH, false, cpuScaleMethod)
-			if wantExtraSub && sSpec != "" {
-				var exErr error
-				actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
-				if exErr != nil {
-					preWg.Wait()
-					return nil, exErr
-				}
-				extractedT = actualSubT
-			} else {
-				gotT, exErr := extractFrameToPNGCoreInDir(tmpWorkDir, probe, targetT, 0.75, chainCPU, basePNG, false)
-				if exErr != nil {
-					preWg.Wait()
-					return nil, exErr
-				}
-				extractedT = gotT
-				actualSubT = gotT
-			}
-			rb, rErr := os.ReadFile(basePNG)
-			if rErr != nil {
-				preWg.Wait()
-				return nil, rErr
-			}
-			rawPNG = rb
-			needDecode := needAutoFP || burnSubtitles || wantExtraSub || hasNico || cropBox != nil || copyClipboard || ext != "png" ||
-				!deferMeta || cfg.IncludeSceneInFilename || customTemplateUsesScene(&cfg, folderStructure, organizePtr)
-			if !needDecode && suppressLogos {
-				if regs, ok := GetCachedLogoRegions(channel, dispW, dispH); ok && len(regs) > 0 {
-					needDecode = true
+			withPTS := wantExtraSub && sSpec != ""
+			yuvOK := false
+			if canUseNativeYUVPipe(cpuPreset, probe, targetW, targetH) {
+				preChain := buildStillPreScaleFilterChain(cpuPreset, deintMode)
+				if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTracked(tmpWorkDir, probe, targetT, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, withPTS, true); yErr == nil && yImg != nil {
+					workImg, rawPNG, modified, extractedT, actualSubT = yImg, nil, true, yT, yT
+					yuvOK = true
+					if isCorruptConcealedFrame(workImg) {
+						if cImg, cT, ok := retryCleanStillFrameYUVPipe(tmpWorkDir, probe, targetT, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, withPTS); ok {
+							logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", extractedT, cT)
+							workImg, rawPNG, modified, extractedT, actualSubT = cImg, nil, true, cT, cT
+						}
+					}
 				}
 			}
-			if needDecode {
-				im, _, dErr := image.Decode(bytes.NewReader(rb))
-				if dErr != nil {
-					preWg.Wait()
-					return nil, dErr
+			if !yuvOK {
+				chainCPU := buildStillFilterChainWithMethod(cpuPreset, deintMode, targetW, targetH, false, cpuScaleMethod)
+				if withPTS {
+					var exErr error
+					actualSubT, exErr = extractFrameToPNGWithPTS(probe, targetT, 0.75, chainCPU, basePNG)
+					if exErr != nil {
+						preWg.Wait()
+						return nil, exErr
+					}
+					extractedT = actualSubT
+				} else {
+					gotT, exErr := extractFrameToPNGCoreInDir(tmpWorkDir, probe, targetT, 0.75, chainCPU, basePNG, false)
+					if exErr != nil {
+						preWg.Wait()
+						return nil, exErr
+					}
+					extractedT = gotT
+					actualSubT = gotT
 				}
-				workImg = toNRGBA(im)
-				if isCorruptConcealedFrame(workImg) {
-					if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, targetT, chainCPU, wantExtraSub && sSpec != ""); ok {
-						logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", extractedT, cT)
-						workImg, rawPNG, extractedT, actualSubT, modified = cImg, cPNG, cT, cT, false
+				rb, rErr := os.ReadFile(basePNG)
+				if rErr != nil {
+					preWg.Wait()
+					return nil, rErr
+				}
+				rawPNG = rb
+				needDecode := needAutoFP || burnSubtitles || wantExtraSub || hasNico || cropBox != nil || copyClipboard || ext != "png" ||
+					!deferMeta || cfg.IncludeSceneInFilename || customTemplateUsesScene(&cfg, folderStructure, organizePtr)
+				if !needDecode && suppressLogos {
+					if regs, ok := GetCachedLogoRegions(channel, dispW, dispH); ok && len(regs) > 0 {
+						needDecode = true
+					}
+				}
+				if needDecode {
+					im, _, dErr := image.Decode(bytes.NewReader(rb))
+					if dErr != nil {
+						preWg.Wait()
+						return nil, dErr
+					}
+					workImg = toNRGBA(im)
+					if isCorruptConcealedFrame(workImg) {
+						if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, targetT, chainCPU, withPTS); ok {
+							logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", extractedT, cT)
+							workImg, rawPNG, extractedT, actualSubT, modified = cImg, cPNG, cT, cT, false
+						}
 					}
 				}
 			}
@@ -2950,50 +3219,66 @@ func exportStillInternal(
 					}
 				}
 			}
-			if !burnedAndCroppedSinglePass {
-				if burnSubtitles {
-					var exErr error
-					actualSubT, exErr = extractFrameToPNGWithPTS(probe, t, 0.75, chainCPU, basePNG)
-					if exErr != nil {
-						return nil, exErr
+			yuvOK := false
+			if !burnedAndCroppedSinglePass && canUseNativeYUVPipe(cpuPreset, probe, targetW, targetH) {
+				preChain := buildStillPreScaleFilterChain(cpuPreset, deint)
+				if yImg, yT, _, yErr := extractFrameToNRGBAYUVPipeInDirTracked(tmpWorkDir, probe, t, 0.75, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, burnSubtitles, true); yErr == nil && yImg != nil {
+					workImg, rawPNG, actualSubT = yImg, nil, yT
+					yuvOK = true
+					if isCorruptConcealedFrame(workImg) {
+						if cImg, cT, ok := retryCleanStillFrameYUVPipe(tmpWorkDir, probe, t, preChain, probe.SrcWidth, probe.SrcHeight, targetW, targetH, cpuScaleMethod, burnSubtitles); ok {
+							logMsg("[export-guard] Replaced concealed still frame (t=%.3fs -> %.3fs)", actualSubT, cT)
+							workImg, rawPNG, actualSubT = cImg, nil, cT
+						}
 					}
-				} else if err := extractFrameToPNG(probe, t, 0.75, chainCPU, basePNG); err != nil {
-					return nil, err
 				}
 			}
-			rb, rErr := os.ReadFile(basePNG)
-			if rErr != nil {
-				return nil, rErr
-			}
-			rawPNG = rb
-			needDecode := (!burnedAndCroppedSinglePass && (burnSubtitles || hasNico || cropBox != nil)) || copyClipboard || ext != "png" ||
-				!deferMeta || useSceneFn || customTemplateUsesScene(&cfg, folderStructure, nil) || hasCachedLogo
-			if needDecode {
-				im, _, dErr := image.Decode(bytes.NewReader(rb))
-				if dErr != nil {
-					return nil, dErr
+			if !yuvOK {
+				if !burnedAndCroppedSinglePass {
+					if burnSubtitles {
+						var exErr error
+						actualSubT, exErr = extractFrameToPNGWithPTS(probe, t, 0.75, chainCPU, basePNG)
+						if exErr != nil {
+							return nil, exErr
+						}
+					} else if err := extractFrameToPNG(probe, t, 0.75, chainCPU, basePNG); err != nil {
+						return nil, err
+					}
 				}
-				workImg = toNRGBA(im)
-				if isCorruptConcealedFrame(workImg) {
-					retryChain := chainCPU
-					if burnedAndCroppedSinglePass {
-						var spFilters []string
-						if aribASS != "" {
-							spFilters = append(spFilters, "ass=sp_arib.ass")
-						}
-						if nicoASS != "" {
-							spFilters = append(spFilters, "ass=sp_nico.ass")
-						}
-						if len(spFilters) > 0 {
-							retryChain = chainCPU + "," + strings.Join(spFilters, ",")
-							if scaledCrop != nil {
-								retryChain += fmt.Sprintf(",crop=%d:%d:%d:%d", scaledCrop.W, scaledCrop.H, scaledCrop.X, scaledCrop.Y)
+				rb, rErr := os.ReadFile(basePNG)
+				if rErr != nil {
+					return nil, rErr
+				}
+				rawPNG = rb
+				needDecode := (!burnedAndCroppedSinglePass && (burnSubtitles || hasNico || cropBox != nil)) || copyClipboard || ext != "png" ||
+					!deferMeta || useSceneFn || customTemplateUsesScene(&cfg, folderStructure, nil) || hasCachedLogo
+				if needDecode {
+					im, _, dErr := image.Decode(bytes.NewReader(rb))
+					if dErr != nil {
+						return nil, dErr
+					}
+					workImg = toNRGBA(im)
+					if isCorruptConcealedFrame(workImg) {
+						retryChain := chainCPU
+						if burnedAndCroppedSinglePass {
+							var spFilters []string
+							if aribASS != "" {
+								spFilters = append(spFilters, "ass=sp_arib.ass")
+							}
+							if nicoASS != "" {
+								spFilters = append(spFilters, "ass=sp_nico.ass")
+							}
+							if len(spFilters) > 0 {
+								retryChain = chainCPU + "," + strings.Join(spFilters, ",")
+								if scaledCrop != nil {
+									retryChain += fmt.Sprintf(",crop=%d:%d:%d:%d", scaledCrop.W, scaledCrop.H, scaledCrop.X, scaledCrop.Y)
+								}
 							}
 						}
-					}
-					if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, t, retryChain, burnSubtitles && !burnedAndCroppedSinglePass); ok {
-						logMsg("[export-guard] Replaced concealed still frame (t=%.3fs -> %.3fs)", actualSubT, cT)
-						workImg, rawPNG, actualSubT = cImg, cPNG, cT
+						if cImg, cPNG, cT, ok := retryCleanStillFrame(tmpWorkDir, probe, t, retryChain, burnSubtitles && !burnedAndCroppedSinglePass); ok {
+							logMsg("[export-guard] Replaced concealed still frame (t=%.3fs -> %.3fs)", actualSubT, cT)
+							workImg, rawPNG, actualSubT = cImg, cPNG, cT
+						}
 					}
 				}
 			}

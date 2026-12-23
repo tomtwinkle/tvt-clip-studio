@@ -1,0 +1,157 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/png"
+	"math"
+	"os/exec"
+	"testing"
+)
+
+func TestYUV420pBT709_FlatPrimariesAndValidation(t *testing.T) {
+	if _, err := convertYUV420pBT709ToNRGBAScaled(make([]byte, 10), 4, 4, 8, 8, "lanczos"); err == nil {
+		t.Fatalf("expected error on truncated yuv420p input")
+	}
+	if _, err := convertYUV420pBT709ToNRGBAScaled(make([]byte, 9), 3, 2, 6, 4, "lanczos"); err == nil {
+		t.Fatalf("expected error on odd source width")
+	}
+
+	makeSolid := func(y, u, v uint8, w, h int) []byte {
+		cw, ch := w/2, h/2
+		buf := make([]byte, w*h+2*cw*ch)
+		for i := 0; i < w*h; i++ {
+			buf[i] = y
+		}
+		for i := w * h; i < w*h+cw*ch; i++ {
+			buf[i] = u
+		}
+		for i := w*h + cw*ch; i < len(buf); i++ {
+			buf[i] = v
+		}
+		return buf
+	}
+
+	cases := []struct {
+		name         string
+		y, u, v      uint8
+		wantR, wantG uint8
+		wantB        uint8
+	}{
+		{"black", 16, 128, 128, 0, 0, 0},
+		{"white", 235, 128, 128, 255, 255, 255},
+		{"bt709_red", 63, 102, 240, 255, 0, 0},
+		{"bt709_green", 173, 42, 26, 0, 255, 0},
+		{"bt709_blue", 32, 240, 118, 0, 0, 255},
+	}
+
+	for _, tc := range cases {
+		yuv := makeSolid(tc.y, tc.u, tc.v, 16, 16)
+		for _, dims := range [][2]int{{16, 16}, {32, 24}} {
+			img, err := convertYUV420pBT709ToNRGBAScaled(yuv, 16, 16, dims[0], dims[1], "lanczos")
+			if err != nil {
+				t.Fatalf("%s %dx%d: %v", tc.name, dims[0], dims[1], err)
+			}
+			off := img.PixOffset(dims[0]/2, dims[1]/2)
+			r, g, b, a := img.Pix[off], img.Pix[off+1], img.Pix[off+2], img.Pix[off+3]
+			if a != 255 {
+				t.Fatalf("%s %dx%d: alpha=%d want 255", tc.name, dims[0], dims[1], a)
+			}
+			if absInt(int(r)-int(tc.wantR)) > 2 || absInt(int(g)-int(tc.wantG)) > 2 || absInt(int(b)-int(tc.wantB)) > 2 {
+				t.Fatalf("%s %dx%d: got rgb=(%d,%d,%d), want (%d,%d,%d)", tc.name, dims[0], dims[1], r, g, b, tc.wantR, tc.wantG, tc.wantB)
+			}
+		}
+	}
+}
+
+func computeNRGBAPSNR(a, b *image.NRGBA) float64 {
+	w, h := a.Bounds().Dx(), a.Bounds().Dy()
+	var sumSq float64
+	for y := 0; y < h; y++ {
+		ao := y * a.Stride
+		bo := y * b.Stride
+		for x := 0; x < w; x++ {
+			dr := float64(a.Pix[ao+x*4]) - float64(b.Pix[bo+x*4])
+			dg := float64(a.Pix[ao+x*4+1]) - float64(b.Pix[bo+x*4+1])
+			db := float64(a.Pix[ao+x*4+2]) - float64(b.Pix[bo+x*4+2])
+			sumSq += dr*dr + dg*dg + db*db
+		}
+	}
+	mse := sumSq / float64(w*h*3)
+	if mse <= 0 {
+		return 99.0
+	}
+	return 10.0 * math.Log10((255.0*255.0)/mse)
+}
+
+func TestYUV420pBT709Scaled_PSNRVsFFmpeg(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	const srcW, srcH = 1440, 1080
+	cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=%dx%d:rate=30:duration=1", srcW, srcH),
+		"-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+	)
+	hideCmdWindow(cmd)
+	yuv, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("generate testsrc2 yuv420p: %v", err)
+	}
+
+	cases := []struct {
+		dstW, dstH int
+		method     string
+	}{
+		{3840, 2160, "lanczos"},
+		{1920, 1080, "lanczos"},
+		{3840, 2160, "bicubic"},
+		{3840, 2160, "spline"},
+	}
+
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%s_%dx%d", tc.method, tc.dstW, tc.dstH), func(t *testing.T) {
+			got, cErr := convertYUV420pBT709ToNRGBAScaled(yuv, srcW, srcH, tc.dstW, tc.dstH, tc.method)
+			if cErr != nil {
+				t.Fatalf("convertYUV420pBT709ToNRGBAScaled: %v", cErr)
+			}
+			flags := ffmpegScaleFlagsForMethod(tc.method)
+			vf := fmt.Sprintf("scale=w=%d:h=%d:flags=%s:in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb24", tc.dstW, tc.dstH, flags)
+			refCmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error",
+				"-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", fmt.Sprintf("%dx%d", srcW, srcH), "-i", "pipe:0",
+				"-vf", vf, "-frames:v", "1", "-c:v", "png", "-compression_level", "1", "-f", "image2pipe", "-",
+			)
+			hideCmdWindow(refCmd)
+			refCmd.Stdin = bytes.NewReader(yuv)
+			refPNG, rErr := refCmd.Output()
+			if rErr != nil {
+				t.Fatalf("ffmpeg ref scale: %v", rErr)
+			}
+			refIm, decErr := png.Decode(bytes.NewReader(refPNG))
+			if decErr != nil {
+				t.Fatalf("decode ref PNG: %v", decErr)
+			}
+			psnr := computeNRGBAPSNR(got, toNRGBA(refIm))
+			t.Logf("%s %dx%d PSNR=%.2f dB", tc.method, tc.dstW, tc.dstH, psnr)
+			if psnr < 36.0 {
+				t.Fatalf("PSNR too low for %s %dx%d: %.2f dB (< 36.0 dB)", tc.method, tc.dstW, tc.dstH, psnr)
+			}
+		})
+	}
+}
+
+func BenchmarkConvertYUV420pTo4K_Lanczos(b *testing.B) {
+	const srcW, srcH = 1440, 1080
+	yuv := make([]byte, srcW*srcH*3/2)
+	for i := range yuv {
+		yuv[i] = byte((i*13 + i/7) & 0xFF)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		img, err := convertYUV420pBT709ToNRGBAScaled(yuv, srcW, srcH, 3840, 2160, "lanczos")
+		if err != nil || img.Bounds().Dx() != 3840 {
+			b.Fatalf("unexpected result: %v", err)
+		}
+	}
+}
