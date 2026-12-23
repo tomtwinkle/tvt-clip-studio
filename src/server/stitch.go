@@ -1727,17 +1727,27 @@ func DetectScrollScenes(probe MediaProbe, startSec, endSec float64, suppressLogo
 
 	n := len(frames)
 	steps := make([]stepMotion, n)
-	prepareFFTWindowedGrayInto(frames[0], fftW, fftH, fftWeights, prevFFT, colScratch)
+	prevFFTValid := false
 	var hintShiftX, hintShiftY int
 	hasHint := false
 
 	for i := 1; i < n; i++ {
+		rawZeroMAD := interiorPixelMAD(frames[i-1], frames[i])
+		if rawZeroMAD < 0.75 {
+			steps[i] = stepMotion{rigid: true, isDup: true, mad: rawZeroMAD}
+			prevFFTValid = false
+			continue
+		}
+		if !prevFFTValid {
+			prepareFFTWindowedGrayInto(frames[i-1], fftW, fftH, fftWeights, prevFFT, colScratch)
+		}
 		prepareFFTWindowedGrayInto(frames[i], fftW, fftH, fftWeights, currFFT, colScratch)
 		sdx, sdy, mad, rigid := estimateShiftPhaseCorrWithScratch(
 			frames[i-1], frames[i], prevFFT, currFFT, fftW, fftH,
 			suppressLogos, hintShiftX, hintShiftY, hasHint, colScratch, surfScratch, peakScratch,
 		)
 		prevFFT, currFFT = currFFT, prevFFT
+		prevFFTValid = true
 
 		moveDist := math.Hypot(sdx, sdy)
 		if !rigid {
