@@ -864,8 +864,91 @@ func burnActiveASSOrDrawtextOnStill(
 	return workImg, rawPNG, modified
 }
 
+func nrgbaContiguousPix(img *image.NRGBA) ([]byte, int, int) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	rowBytes := w * 4
+	if img.Stride == rowBytes && b.Min.X == img.Rect.Min.X && b.Min.Y == img.Rect.Min.Y && len(img.Pix) >= rowBytes*h {
+		return img.Pix[:rowBytes*h], w, h
+	}
+	out := make([]byte, rowBytes*h)
+	for y := 0; y < h; y++ {
+		srcOff := img.PixOffset(b.Min.X, b.Min.Y+y)
+		copy(out[y*rowBytes:(y+1)*rowBytes], img.Pix[srcOff:srcOff+rowBytes])
+	}
+	return out, w, h
+}
+
+func runFFmpegRawRGBAPipeInDir(dir string, stdinData []byte, outFrames, outW, outH int, extraArgs []string) ([][]byte, error) {
+	frameBytes := outW * outH * 4
+	if outFrames <= 0 || frameBytes <= 0 {
+		return nil, fmt.Errorf("invalid rawvideo output dimensions (%dx%d x%d)", outW, outH, outFrames)
+	}
+	full := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, extraArgs...)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffmpeg", full...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	hideCmdWindow(cmd)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		_, _ = stdin.Write(stdinData)
+		_ = stdin.Close()
+	}()
+
+	frames := make([][]byte, outFrames)
+	var readErr error
+	for i := 0; i < outFrames; i++ {
+		buf := make([]byte, frameBytes)
+		if _, rErr := io.ReadFull(stdout, buf); rErr != nil {
+			readErr = rErr
+			break
+		}
+		frames[i] = buf
+	}
+	if readErr != nil {
+		_, _ = io.Copy(io.Discard, stdout)
+	}
+	<-writeDone
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("ffmpeg timed out after %v", defaultCmdTimeout)
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 350 {
+			msg = msg[:350]
+		}
+		return nil, fmt.Errorf("ffmpeg failed (%w): %s", waitErr, msg)
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("ffmpeg rawvideo read failed: %w", readErr)
+	}
+	return frames, nil
+}
+
 // burnASSOverlaysOnStill burns ARIB and/or Nico ASS subtitle filters onto a still image
-// in a single FFmpeg invocation to avoid redundant PNG encode/decode/process round-trips.
+// in a single FFmpeg invocation using raw RGBA pipes (no intermediate PNG encode/decode).
 func burnASSOverlaysOnStill(
 	tmpWorkDir string,
 	workImg *image.NRGBA,
@@ -874,19 +957,6 @@ func burnASSOverlaysOnStill(
 	aribASS, nicoASS string,
 ) (*image.NRGBA, []byte, bool, bool, bool) {
 	if workImg == nil || (aribASS == "" && nicoASS == "") {
-		return workImg, rawPNG, modified, false, false
-	}
-	inBytes := rawPNG
-	if modified || len(inBytes) == 0 {
-		var err error
-		inBytes, err = encodePNGFast(workImg)
-		if err != nil {
-			return workImg, rawPNG, modified, false, false
-		}
-	}
-	inPath := filepath.Join(tmpWorkDir, "overlay_in.png")
-	outPath := filepath.Join(tmpWorkDir, "overlay_out.png")
-	if os.WriteFile(inPath, inBytes, 0644) != nil {
 		return workImg, rawPNG, modified, false, false
 	}
 	var filters []string
@@ -905,23 +975,25 @@ func burnASSOverlaysOnStill(
 	if len(filters) == 0 {
 		return workImg, rawPNG, modified, false, false
 	}
-	if err := runFFmpegInDir(tmpWorkDir, "-i", inPath, "-vf", strings.Join(filters, ","), "-frames:v", "1", "-update", "1", "-c:v", "png", "-compression_level", "1", outPath); err != nil {
+	inPix, w, h := nrgbaContiguousPix(workImg)
+	outFrames, err := runFFmpegRawRGBAPipeInDir(
+		tmpWorkDir, inPix, 1, w, h,
+		[]string{
+			"-f", "rawvideo", "-pix_fmt", "rgba", "-s", fmt.Sprintf("%dx%d", w, h), "-i", "pipe:0",
+			"-vf", strings.Join(filters, ","),
+			"-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+		},
+	)
+	if err != nil {
 		logMsg("[ass-burn] still overlay burn failed (%s): %v", strings.Join(filters, ","), err)
 		return workImg, rawPNG, modified, false, false
 	}
-	sb, rErr := os.ReadFile(outPath)
-	if rErr != nil {
-		return workImg, rawPNG, modified, false, false
-	}
-	sim, _, dErr := image.Decode(bytes.NewReader(sb))
-	if dErr != nil {
-		return workImg, rawPNG, modified, false, false
-	}
+	sim := &image.NRGBA{Pix: outFrames[0], Stride: w * 4, Rect: image.Rect(0, 0, w, h)}
 	changed := imagesVisiblyDiffer(workImg, sim)
 	if !changed && !hasNico {
 		return workImg, rawPNG, modified, false, false
 	}
-	return toNRGBA(sim), sb, false, aribASS != "" && changed, hasNico
+	return sim, nil, true, aribASS != "" && changed, hasNico
 }
 
 func resolveESRGANModelAndScale(preset, upscaleMethod string, upscaleEnabled bool) (modelName, scale string, useTile bool) {
@@ -2465,52 +2537,48 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 	hasNicoVar := false
 	cropAlreadyApplied := false
 
-	// Fast path: burn ARIB + Nico variants in a single FFmpeg split=2 pass (no double encode/decode).
+	// Fast path: burn ARIB + Nico variants in a single FFmpeg split=2 + concat=n=2 raw RGBA pipe
+	// (no intermediate PNG encode, disk write, or single-threaded PNG decode).
 	if req.multiMode == "with_sub_nico" && vAribASS != "" && vNicoASS != "" && req.baseCleanImg != nil {
 		vBothDir := filepath.Join(req.tmpWorkDir, "v_both")
-		if os.MkdirAll(vBothDir, 0755) == nil {
-			inBytes := req.baseCleanPNG
-			if req.baseCleanMod || len(inBytes) == 0 {
-				inBytes, _ = encodePNGFast(req.baseCleanImg)
+		if os.MkdirAll(vBothDir, 0755) == nil &&
+			os.WriteFile(filepath.Join(vBothDir, "arib.ass"), []byte(vAribASS), 0644) == nil &&
+			os.WriteFile(filepath.Join(vBothDir, "nico.ass"), []byte(vNicoASS), 0644) == nil {
+			inPix, inW, inH := nrgbaContiguousPix(req.baseCleanImg)
+			outW, outH := inW, inH
+			fc := "[0:v]ass=arib.ass,split=2[sub][tmp];[tmp]ass=nico.ass[sn];[sub][sn]concat=n=2:v=1:a=0[out]"
+			if req.cropBox != nil {
+				cb := req.cropBox
+				outW, outH = cb.W, cb.H
+				fc = fmt.Sprintf("[0:v]ass=arib.ass,split=2[sub0][tmp];[sub0]crop=%d:%d:%d:%d[sub];[tmp]ass=nico.ass,crop=%d:%d:%d:%d[sn];[sub][sn]concat=n=2:v=1:a=0[out]",
+					cb.W, cb.H, cb.X, cb.Y, cb.W, cb.H, cb.X, cb.Y)
 			}
-			if len(inBytes) > 0 &&
-				os.WriteFile(filepath.Join(vBothDir, "in.png"), inBytes, 0644) == nil &&
-				os.WriteFile(filepath.Join(vBothDir, "arib.ass"), []byte(vAribASS), 0644) == nil &&
-				os.WriteFile(filepath.Join(vBothDir, "nico.ass"), []byte(vNicoASS), 0644) == nil {
-				fc := "[0:v]ass=arib.ass,split=2[sub][tmp];[tmp]ass=nico.ass[sn]"
-				if req.cropBox != nil {
-					cb := req.cropBox
-					fc = fmt.Sprintf("[0:v]ass=arib.ass,split=2[sub0][tmp];[sub0]crop=%d:%d:%d:%d[sub];[tmp]ass=nico.ass,crop=%d:%d:%d:%d[sn]",
-						cb.W, cb.H, cb.X, cb.Y, cb.W, cb.H, cb.X, cb.Y)
-				}
-				if fErr := runFFmpegInDir(vBothDir,
-					"-i", "in.png",
+			outFrames, fErr := runFFmpegRawRGBAPipeInDir(
+				vBothDir, inPix, 2, outW, outH,
+				[]string{
+					"-f", "rawvideo", "-pix_fmt", "rgba", "-s", fmt.Sprintf("%dx%d", inW, inH), "-i", "pipe:0",
 					"-filter_complex", fc,
-					"-map", "[sub]", "-frames:v", "1", "-update", "1", "-c:v", "png", "-compression_level", "1", "sub_out.png",
-					"-map", "[sn]", "-frames:v", "1", "-update", "1", "-c:v", "png", "-compression_level", "1", "subnico_out.png",
-				); fErr == nil {
-					sbBytes, err1 := os.ReadFile(filepath.Join(vBothDir, "sub_out.png"))
-					snBytes, err2 := os.ReadFile(filepath.Join(vBothDir, "subnico_out.png"))
-					if err1 == nil && err2 == nil {
-						sIm, _, dErr1 := image.Decode(bytes.NewReader(sbBytes))
-						snIm, _, dErr2 := image.Decode(bytes.NewReader(snBytes))
-						if dErr1 == nil && dErr2 == nil {
-							baseCmp := req.baseCleanImg
-							if req.cropBox != nil {
-								baseCmp = cropImageInMemory(req.baseCleanImg, req.cropBox)
-							}
-							if imagesVisiblyDiffer(baseCmp, sIm) {
-								hasSub = true
-								subImg, subPNG, subMod = toNRGBA(sIm), sbBytes, false
-								cropAlreadyApplied = req.cropBox != nil
-								if imagesVisiblyDiffer(sIm, snIm) {
-									hasNicoVar = true
-									nicoImg, nicoPNG, nicoMod = toNRGBA(snIm), snBytes, false
-								}
-							}
-						}
+					"-map", "[out]", "-frames:v", "2", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+				},
+			)
+			if fErr == nil && len(outFrames) == 2 {
+				sIm := &image.NRGBA{Pix: outFrames[0], Stride: outW * 4, Rect: image.Rect(0, 0, outW, outH)}
+				snIm := &image.NRGBA{Pix: outFrames[1], Stride: outW * 4, Rect: image.Rect(0, 0, outW, outH)}
+				baseCmp := req.baseCleanImg
+				if req.cropBox != nil {
+					baseCmp = cropImageInMemory(req.baseCleanImg, req.cropBox)
+				}
+				if imagesVisiblyDiffer(baseCmp, sIm) {
+					hasSub = true
+					subImg, subPNG, subMod = sIm, nil, true
+					cropAlreadyApplied = req.cropBox != nil
+					if imagesVisiblyDiffer(sIm, snIm) {
+						hasNicoVar = true
+						nicoImg, nicoPNG, nicoMod = snIm, nil, true
 					}
 				}
+			} else if fErr != nil {
+				logMsg("[multi-cap] rawvideo split burn failed: %v", fErr)
 			}
 		}
 	}
@@ -2541,8 +2609,14 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 	}
 
 	planned := planInstantCaptureVariants(req.multiMode, hasSub, hasNicoVar)
-	savedPaths := []string{req.outPath}
-	savedVariants := []string{"clean"}
+	type preparedVar struct {
+		name string
+		img  *image.NRGBA
+		png  []byte
+		mod  bool
+		err  error
+	}
+	var preps []preparedVar
 	for _, vName := range planned {
 		if vName == "clean" {
 			continue
@@ -2558,13 +2632,36 @@ func writeInstantCaptureVariants(req instantCaptureVariantReq) {
 			vImg = cropImageInMemory(vImg, req.cropBox)
 			vMod = true
 		}
-		if vMod || len(vPNG) == 0 {
-			var encErr error
-			vPNG, encErr = encodePNGFast(vImg)
-			if encErr != nil {
-				logMsg("[multi-cap] encode PNG failed for %s: %v", vName, encErr)
-				continue
-			}
+		preps = append(preps, preparedVar{name: vName, img: vImg, png: vPNG, mod: vMod})
+	}
+	var encIdxs []int
+	for i := range preps {
+		if preps[i].mod || len(preps[i].png) == 0 {
+			encIdxs = append(encIdxs, i)
+		}
+	}
+	if len(encIdxs) >= 2 {
+		var encWg sync.WaitGroup
+		for _, idx := range encIdxs {
+			encWg.Add(1)
+			go func(pi int) {
+				defer encWg.Done()
+				preps[pi].png, preps[pi].err = encodePNGFast(preps[pi].img)
+			}(idx)
+		}
+		encWg.Wait()
+	} else if len(encIdxs) == 1 {
+		pi := encIdxs[0]
+		preps[pi].png, preps[pi].err = encodePNGFast(preps[pi].img)
+	}
+
+	savedPaths := []string{req.outPath}
+	savedVariants := []string{"clean"}
+	for _, pv := range preps {
+		vName, vImg, vPNG := pv.name, pv.img, pv.png
+		if pv.err != nil {
+			logMsg("[multi-cap] encode PNG failed for %s: %v", vName, pv.err)
+			continue
 		}
 		vFinalPNG := ""
 		if req.ext != "png" {
