@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"runtime"
 	"sync"
 )
 
@@ -91,10 +92,27 @@ func normalizeYUVScaleMethod(method string) string {
 	}
 }
 
-// buildResampleTaps precomputes fixed-point 12-bit separable resampling taps (sum == 4096).
+type resampleTapKey struct {
+	srcSize, dstSize int
+	method           string
+	chromaLeftSited  bool
+}
+
+var resampleTapCache sync.Map
+
+// buildResampleTaps returns cached fixed-point 12-bit separable resampling taps (sum == 4096).
 // When chromaLeftSited is true (MPEG-2 / BT.709 4:2:0 horizontal siting), the mapping
 // preserves left-aligned chroma sample positions relative to luma.
 func buildResampleTaps(srcSize, dstSize int, method string, chromaLeftSited bool) []resampleTap {
+	key := resampleTapKey{
+		srcSize:         srcSize,
+		dstSize:         dstSize,
+		method:          method,
+		chromaLeftSited: chromaLeftSited,
+	}
+	if cached, ok := resampleTapCache.Load(key); ok {
+		return cached.([]resampleTap)
+	}
 	numTaps := kernelTaps(method)
 	radius := numTaps / 2
 	ratio := float64(srcSize) / float64(dstSize)
@@ -147,6 +165,7 @@ func buildResampleTaps(srcSize, dstSize int, method string, chromaLeftSited bool
 		rt.weights[bestK] += int32(one - wSum)
 		taps[i] = rt
 	}
+	resampleTapCache.Store(key, taps)
 	return taps
 }
 
@@ -189,7 +208,7 @@ func convertYUV420pBT709SameSize(yuv []byte, w, h int) *image.NRGBA {
 		cBU = 138438 // 2.11240179 * 65536
 	)
 
-	parallelRows(h, 64, func(yStart, yEnd int) {
+	parallelYUVRows(h, 64, func(yStart, yEnd int) {
 		for y := yStart; y < yEnd; y++ {
 			yRow := yPlane[y*w : (y+1)*w]
 			dRow := pix[y*stride : y*stride+w*4]
@@ -254,7 +273,7 @@ func convertYUV420pBT709SameSize(yuv []byte, w, h int) *image.NRGBA {
 
 func horizResamplePlaneToI16(src []byte, srcW, srcH int, taps []resampleTap, numTaps int, dst []int16, dstW int) {
 	maxX := srcW - 1
-	parallelRows(srcH, 64, func(yStart, yEnd int) {
+	parallelYUVRows(srcH, 64, func(yStart, yEnd int) {
 		for y := yStart; y < yEnd; y++ {
 			sRow := src[y*srcW : (y+1)*srcW]
 			dRow := dst[y*dstW : (y+1)*dstW]
@@ -385,7 +404,7 @@ func convertYUV420pBT709ToNRGBAScaled(yuv []byte, srcW, srcH, dstW, dstH int, me
 	maxCY := ch - 1
 
 	// Pass 2: Vertical separable resampling + BT.709 TV->PC conversion directly into dst.Pix.
-	parallelRows(dstH, 64, func(yStart, yEnd int) {
+	parallelYUVRows(dstH, 64, func(yStart, yEnd int) {
 		for y := yStart; y < yEnd; y++ {
 			yt := yYTaps[y]
 			ct := cYTaps[y]
@@ -473,4 +492,31 @@ func convertYUV420pBT709ToNRGBAScaled(yuv []byte, srcW, srcH, dstW, dstH int, me
 		}
 	})
 	return dst, nil
+}
+
+
+func parallelYUVRows(h, minParallelH int, fn func(yStart, yEnd int)) {
+	workers := 1
+	if h >= minParallelH {
+		workers = min(12, runtime.GOMAXPROCS(0))
+	}
+	if workers <= 1 {
+		fn(0, h)
+		return
+	}
+	chunk := (h + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		ys := w * chunk
+		if ys >= h {
+			break
+		}
+		ye := min(h, ys+chunk)
+		wg.Add(1)
+		go func(sY, eY int) {
+			defer wg.Done()
+			fn(sY, eY)
+		}(ys, ye)
+	}
+	wg.Wait()
 }
