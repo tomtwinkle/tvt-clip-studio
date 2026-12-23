@@ -653,6 +653,284 @@ func evaluateShiftMAD(prev, curr grayFrame, dx, dy int, suppressLogos bool) shif
 	return res
 }
 
+// evaluateShiftMADMasked evaluates shift error while excluding static overlay pixels
+// (ovlMask[y*w+x] != 0) symmetrically in both prev and shifted curr coordinates.
+// Quadrants are partitioned over the bounding box of active valid pixels.
+func evaluateShiftMADMasked(prev, curr grayFrame, dx, dy int, suppressLogos bool, ovlMask []uint8) shiftEval {
+	if len(ovlMask) != prev.W*prev.H {
+		return evaluateShiftMAD(prev, curr, dx, dy, suppressLogos)
+	}
+	w, h := prev.W, prev.H
+	res := shiftEval{mad: 255.0}
+	mrgX := max(2, w*5/100)
+	mrgY := max(2, h*5/100)
+
+	xStart := max(mrgX, mrgX-dx)
+	xEnd := min(w-mrgX, w-mrgX-dx)
+	yStart := max(mrgY, mrgY-dy)
+	yEnd := min(h-mrgY, h-mrgY-dy)
+	if xEnd-xStart < w*35/100 || yEnd-yStart < h*35/100 {
+		return res
+	}
+
+	lx := w * 18 / 100
+	ly := h * 13 / 100
+	pData := prev.Data
+	cData := curr.Data
+
+	rowRange := func(y int) (int, int) {
+		rx0, rx1 := xStart, xEnd
+		if suppressLogos {
+			cy := y + dy
+			if y < ly || y >= h-ly {
+				if lx > rx0 {
+					rx0 = lx
+				}
+				if w-lx < rx1 {
+					rx1 = w - lx
+				}
+			}
+			if cy < ly || cy >= h-ly {
+				lo := lx - dx
+				hi := w - lx - dx
+				if lo > rx0 {
+					rx0 = lo
+				}
+				if hi < rx1 {
+					rx1 = hi
+				}
+			}
+		}
+		return rx0, rx1
+	}
+
+	// Pass 1: locate bounding box of valid active pixels and check coverage.
+	vx0, vy0 := xEnd, yEnd
+	vx1, vy1 := xStart, yStart
+	var validCnt int64
+	for y := yStart; y < yEnd; y++ {
+		rx0, rx1 := rowRange(y)
+		if rx0 >= rx1 {
+			continue
+		}
+		pRow := y * w
+		cRow := (y + dy) * w
+		for x := rx0; x < rx1; x++ {
+			if ovlMask[pRow+x] != 0 || ovlMask[cRow+x+dx] != 0 {
+				continue
+			}
+			validCnt++
+			if x < vx0 {
+				vx0 = x
+			}
+			if x+1 > vx1 {
+				vx1 = x + 1
+			}
+			if y < vy0 {
+				vy0 = y
+			}
+			if y+1 > vy1 {
+				vy1 = y + 1
+			}
+		}
+	}
+	overlapArea := int64(xEnd-xStart) * int64(yEnd-yStart)
+	if validCnt == 0 || validCnt*100 < overlapArea*40 {
+		return res
+	}
+	res.overlapFrac = float64(validCnt) / float64(w*h)
+
+	midX := (vx0 + vx1) / 2
+	midY := (vy0 + vy1) / 2
+	var totalDiff int64
+	var qDiff [4]int64
+	var qGrad [4]int64
+
+	// Pass 2: accumulate MAD and horizontal texture across the active bounding-box quadrants.
+	for y := vy0; y < vy1; y++ {
+		rx0, rx1 := rowRange(y)
+		if rx0 < vx0 {
+			rx0 = vx0
+		}
+		if rx1 > vx1 {
+			rx1 = vx1
+		}
+		if rx0 >= rx1 {
+			continue
+		}
+		pRow := y * w
+		cRow := (y + dy) * w
+		qTop := 0
+		if y >= midY {
+			qTop = 2
+		}
+		for x := rx0; x < rx1; x++ {
+			if ovlMask[pRow+x] != 0 || ovlMask[cRow+x+dx] != 0 {
+				continue
+			}
+			pv := int(pData[pRow+x])
+			cv := int(cData[cRow+x+dx])
+			d := pv - cv
+			if d < 0 {
+				d = -d
+			}
+			qi := qTop
+			if x >= midX {
+				qi++
+			}
+			totalDiff += int64(d)
+			qDiff[qi] += int64(d)
+			res.quadCount[qi]++
+			if x+1 < xEnd {
+				gx := int(pData[pRow+x+1]) - pv
+				if gx < 0 {
+					gx = -gx
+				}
+				qGrad[qi] += int64(gx)
+			}
+		}
+	}
+	res.mad = float64(totalDiff) / float64(validCnt)
+	for q := 0; q < 4; q++ {
+		if res.quadCount[q] > 0 {
+			res.quadMAD[q] = float64(qDiff[q]) / float64(res.quadCount[q])
+			res.quadTextured[q] = (float64(qGrad[q]) / float64(res.quadCount[q])) >= 1.6
+		} else {
+			res.quadMAD[q] = 255.0
+		}
+	}
+	return res
+}
+
+// buildPairStaticOverlayMask detects stationary high-contrast overlay blocks (such as
+// framed banners, telops, or hardcoded captions) that stay fixed at zero shift while
+// disagreeing sharply under a candidate global camera shift (dx, dy).
+// Returns mask where 1 marks excluded static overlay pixels and 0 marks active scene pixels.
+func buildPairStaticOverlayMask(prev, curr grayFrame, dx, dy int) ([]uint8, float64) {
+	w, h := prev.W, prev.H
+	mrgX := max(2, w*5/100)
+	mrgY := max(2, h*5/100)
+	x0 := max(mrgX, mrgX-dx)
+	x1 := min(w-mrgX, w-mrgX-dx)
+	y0 := max(mrgY, mrgY-dy)
+	y1 := min(h-mrgY, h-mrgY-dy)
+	if x1-x0 < w*35/100 || y1-y0 < h*35/100 {
+		return nil, 1.0
+	}
+
+	pData := prev.Data
+	cData := curr.Data
+	flags := make([]uint8, w*h) // bit 1: shifted diff >= 8, bit 2: shifted diff <= 5
+	for y := y0; y < y1; y++ {
+		pRow := y * w
+		cRow := (y + dy) * w
+		for x := x0; x < x1; x++ {
+			pIdx := pRow + x
+			cIdx := cRow + x + dx
+			ov := int(pData[pIdx]) - int(cData[cIdx])
+			if ov < 0 {
+				ov = -ov
+			}
+			if ov >= 8 {
+				flags[pIdx] |= 1
+				flags[cIdx] |= 1
+			} else if ov <= 5 {
+				flags[pIdx] |= 2
+				flags[cIdx] |= 2
+			}
+		}
+	}
+
+	bh := max(8, h/18)
+	bw := max(16, w/16)
+	ny := (h + bh - 1) / bh
+	nx := (w + bw - 1) / bw
+	sb := make([]bool, ny*nx)
+	blkMove := make([]int, ny*nx)
+	blkArea := make([]int, ny*nx)
+
+	for by := 0; by < ny; by++ {
+		ya := by * bh
+		yb := min(h, ya+bh)
+		for bx := 0; bx < nx; bx++ {
+			xa := bx * bw
+			xb := min(w, xa+bw)
+			var ns, nm int
+			for y := ya; y < yb; y++ {
+				row := y * w
+				for x := xa; x < xb; x++ {
+					idx := row + x
+					fl := flags[idx]
+					if fl == 0 {
+						continue
+					}
+					d0 := int(pData[idx]) - int(cData[idx])
+					if d0 < 0 {
+						d0 = -d0
+					}
+					if d0 <= 3 && (fl&1) != 0 {
+						ns++
+					}
+					if d0 >= 8 && (fl&2) != 0 {
+						nm++
+					}
+				}
+			}
+			area := (yb - ya) * (xb - xa)
+			bIdx := by*nx + bx
+			blkMove[bIdx] = nm
+			blkArea[bIdx] = area
+			if ns >= max(6, area/12) && ns > nm*2 {
+				sb[bIdx] = true
+			}
+		}
+	}
+
+	// Bridge 1-block horizontal gaps inside static caption boxes.
+	for by := 0; by < ny; by++ {
+		row := by * nx
+		for bx := 1; bx < nx-1; bx++ {
+			bIdx := row + bx
+			if !sb[bIdx] && sb[bIdx-1] && sb[bIdx+1] && blkMove[bIdx] <= max(4, blkArea[bIdx]/40) {
+				sb[bIdx] = true
+			}
+		}
+	}
+
+	staticBlocks := 0
+	for _, v := range sb {
+		if v {
+			staticBlocks++
+		}
+	}
+	sfrac := float64(staticBlocks) / float64(ny*nx)
+	if staticBlocks == 0 || sfrac > 0.35 {
+		return nil, sfrac
+	}
+
+	ovlMask := make([]uint8, w*h)
+	pad := max(2, h/90)
+	for by := 0; by < ny; by++ {
+		ya := max(0, by*bh-pad)
+		yb := min(h, (by+1)*bh+pad)
+		row := by * nx
+		for bx := 0; bx < nx; bx++ {
+			if !sb[row+bx] {
+				continue
+			}
+			xa := max(0, bx*bw-pad)
+			xb := min(w, (bx+1)*bw+pad)
+			for y := ya; y < yb; y++ {
+				mRow := y * w
+				for x := xa; x < xb; x++ {
+					ovlMask[mRow+x] = 1
+				}
+			}
+		}
+	}
+	return ovlMask, sfrac
+}
+
 func sampleBilinearGray(img grayFrame, fx, fy float64) float64 {
 	x0 := int(math.Floor(fx))
 	y0 := int(math.Floor(fy))
@@ -751,6 +1029,120 @@ func refineShiftSubpixel(prev, curr grayFrame, initDX, initDY int, suppressLogos
 	}
 
 	// Stage 1: +-1.0 px at 0.5 px step, then +-0.5 px at 0.25 px step
+	for stageIdx, step := range []float64{0.5, 0.25} {
+		centerX, centerY := bestDX, bestDY
+		for oy := -2; oy <= 2; oy++ {
+			for ox := -2; ox <= 2; ox++ {
+				if stageIdx > 0 && ox == 0 && oy == 0 {
+					continue
+				}
+				candX := centerX + float64(ox)*step
+				candY := centerY + float64(oy)*step
+				m := evalSub(candX, candY)
+				if m < bestMAD {
+					bestMAD = m
+					bestDX = candX
+					bestDY = candY
+				}
+			}
+		}
+	}
+	return bestDX, bestDY, bestMAD
+}
+
+func refineShiftSubpixelMasked(prev, curr grayFrame, initDX, initDY int, suppressLogos bool, ovlMask []uint8) (float64, float64, float64) {
+	if len(ovlMask) != prev.W*prev.H {
+		return refineShiftSubpixel(prev, curr, initDX, initDY, suppressLogos)
+	}
+	w, h := prev.W, prev.H
+	mrgX := max(4, w*6/100)
+	mrgY := max(4, h*6/100)
+	lx := w * 18 / 100
+	ly := h * 13 / 100
+
+	bestDX := float64(initDX)
+	bestDY := float64(initDY)
+	bestMAD := 1e9
+
+	evalSub := func(sdx, sdy float64) float64 {
+		dxFloor := int(math.Floor(sdx))
+		dyFloor := int(math.Floor(sdy))
+		x0 := max(mrgX, mrgX-dxFloor)
+		x1 := min(w-mrgX, w-mrgX-int(math.Ceil(sdx)))
+		y0 := max(mrgY, mrgY-dyFloor)
+		y1 := min(h-mrgY, h-mrgY-int(math.Ceil(sdy)))
+		if x1-x0 < w*35/100 || y1-y0 < h*35/100 {
+			return 1e9
+		}
+		dxRound := int(math.Floor(sdx + 0.5))
+		dyRound := int(math.Floor(sdy + 0.5))
+		tx := sdx - float64(dxFloor)
+		ty := sdy - float64(dyFloor)
+		w00 := int(math.Round((1.0 - tx) * (1.0 - ty) * 1024.0))
+		w10 := int(math.Round(tx * (1.0 - ty) * 1024.0))
+		w01 := int(math.Round((1.0 - tx) * ty * 1024.0))
+		w11 := 1024 - w00 - w10 - w01
+
+		var sumInt int64
+		var cnt int
+		pData := prev.Data
+		cData := curr.Data
+		for y := y0; y < y1; y += 2 {
+			cy := y + dyRound
+			if cy < 0 || cy >= h {
+				continue
+			}
+			rx0, rx1 := x0, x1
+			if suppressLogos {
+				if y < ly || y >= h-ly {
+					if lx > rx0 {
+						rx0 += (lx - rx0 + 1) &^ 1
+					}
+					if w-lx < rx1 {
+						rx1 = w - lx
+					}
+				}
+				if cy < ly || cy >= h-ly {
+					lo := lx - dxRound
+					hi := w - lx - dxRound
+					if lo > rx0 {
+						rx0 += (lo - rx0 + 1) &^ 1
+					}
+					if hi < rx1 {
+						rx1 = hi
+					}
+				}
+				if rx0 >= rx1 {
+					continue
+				}
+			}
+			pRow := y * w
+			cmRow := cy * w
+			cRow := (y + dyFloor) * w
+			for x := rx0; x < rx1; x += 2 {
+				cx := x + dxRound
+				if cx < 0 || cx >= w {
+					continue
+				}
+				if ovlMask[pRow+x] != 0 || ovlMask[cmRow+cx] != 0 {
+					continue
+				}
+				off := cRow + x + dxFloor
+				sample := w00*int(cData[off]) + w10*int(cData[off+1]) + w01*int(cData[off+w]) + w11*int(cData[off+w+1])
+				d := (int(pData[pRow+x]) << 10) - sample
+				if d < 0 {
+					d = -d
+				}
+				sumInt += int64(d)
+				cnt++
+			}
+		}
+		if cnt == 0 || cnt < (x1-x0)*(y1-y0)/16 {
+			return 1e9
+		}
+		return float64(sumInt) / (1024.0 * float64(cnt))
+	}
+
 	for stageIdx, step := range []float64{0.5, 0.25} {
 		centerX, centerY := bestDX, bestDY
 		for oy := -2; oy <= 2; oy++ {
@@ -939,30 +1331,49 @@ func estimateShiftPhaseCorrWithScratch(
 		return allPeaks[i].dx < allPeaks[j].dx
 	})
 
-	var candidates [][2]int
-	addCand := func(cx, cy int) {
+	type shiftCand struct {
+		dx, dy int
+		score  float64
+		isHint bool
+	}
+	var candArr [5]shiftCand
+	candidates := candArr[:0]
+	addCand := func(cx, cy int, score float64, isHint bool) {
+		if cx == 0 && cy == 0 {
+			return
+		}
 		if cx < -maxDX || cx > maxDX || cy < -maxDY || cy > maxDY {
 			return
 		}
 		for _, ex := range candidates {
-			if ex[0] == cx && ex[1] == cy {
+			if ex.dx == cx && ex.dy == cy {
 				return
 			}
 		}
-		candidates = append(candidates, [2]int{cx, cy})
+		candidates = append(candidates, shiftCand{dx: cx, dy: cy, score: score, isHint: isHint})
 	}
-	addCand(0, 0)
-	if hasHint && (hintDX != 0 || hintDY != 0) {
-		addCand(hintDX, hintDY)
+	if hasHint && (hintDX != 0 || hintDY != 0) && hintDX >= -maxDX && hintDX <= maxDX && hintDY >= -maxDY && hintDY <= maxDY {
+		wx := hintDX
+		if wx < 0 {
+			wx += fftW
+		}
+		wy := hintDY
+		if wy < 0 {
+			wy += fftH
+		}
+		addCand(hintDX, hintDY, real(surf[wy*fftW+wx]), true)
 	}
 	pickedPeaks := 0
 	for _, p := range allPeaks {
 		if pickedPeaks >= 4 {
 			break
 		}
+		if p.dx == 0 && p.dy == 0 {
+			continue
+		}
 		tooClose := false
-		for _, ex := range candidates[1:] {
-			if absInt(p.dx-ex[0]) <= 3 && absInt(p.dy-ex[1]) <= 3 {
+		for _, ex := range candidates {
+			if absInt(p.dx-ex.dx) <= 3 && absInt(p.dy-ex.dy) <= 3 {
 				tooClose = true
 				break
 			}
@@ -970,52 +1381,84 @@ func estimateShiftPhaseCorrWithScratch(
 		if tooClose {
 			continue
 		}
-		addCand(p.dx, p.dy)
+		addCand(p.dx, p.dy, p.score, false)
 		pickedPeaks++
 	}
 
 	zeroEval := evaluateShiftMAD(prev, curr, 0, 0, suppressLogos)
 	bestDX, bestDY := 0, 0
 	bestEval := zeroEval
+	var bestMask []uint8
 	foundShift := false
 
 	for _, c := range candidates {
-		cx, cy := c[0], c[1]
-		if cx == 0 && cy == 0 {
-			continue
-		}
+		cx, cy := c.dx, c.dy
 		ev := evaluateShiftMAD(prev, curr, cx, cy, suppressLogos)
-		// Must substantially outperform stationary zero-shift and stay sharp globally
-		if ev.mad >= 16.0 || ev.mad >= 0.72*zeroEval.mad {
-			continue
+		var candMask []uint8
+		passed := false
+
+		// Standard unmasked check: must substantially outperform zero-shift and stay sharp globally.
+		if ev.mad < 16.0 && ev.mad < 0.72*zeroEval.mad {
+			// 4-quadrant rigidity test (rejects zoom, cut, or partial foreground object)
+			contradict := 0
+			improvedTextured := 0
+			validQuads := 0
+			for q := 0; q < 4; q++ {
+				if ev.quadCount[q] < 40 {
+					continue
+				}
+				validQuads++
+				if ev.quadMAD[q] > 18.0 || (ev.quadTextured[q] && ev.quadMAD[q] > zeroEval.quadMAD[q]*1.15+1.5) {
+					contradict++
+				}
+				if ev.quadTextured[q] && ev.quadMAD[q] < 14.0 && ev.quadMAD[q] < 0.78*zeroEval.quadMAD[q] {
+					improvedTextured++
+				}
+			}
+			if (validQuads >= 3 && contradict == 0 && improvedTextured >= 2) ||
+				(validQuads == 4 && contradict <= 1 && improvedTextured >= 3 && ev.mad < 11.0) {
+				passed = true
+			}
 		}
-		// 4-quadrant rigidity test (rejects zoom, cut, or partial foreground object)
-		contradict := 0
-		improvedTextured := 0
-		validQuads := 0
-		for q := 0; q < 4; q++ {
-			if ev.quadCount[q] < 40 {
-				continue
-			}
-			validQuads++
-			if ev.quadMAD[q] > 18.0 || (ev.quadTextured[q] && ev.quadMAD[q] > zeroEval.quadMAD[q]*1.15+1.5) {
-				contradict++
-			}
-			if ev.quadTextured[q] && ev.quadMAD[q] < 14.0 && ev.quadMAD[q] < 0.78*zeroEval.quadMAD[q] {
-				improvedTextured++
+
+		// Static-overlay fallback: retry with stationary overlay blocks masked out when
+		// phase correlation strongly supports this shift.
+		if !passed && !(foundShift && bestMask == nil && bestEval.mad < 3.0) && (c.score >= 0.14 || c.isHint) {
+			ovlMask, staticFrac := buildPairStaticOverlayMask(prev, curr, cx, cy)
+			if ovlMask != nil && staticFrac > 0 && staticFrac <= 0.35 {
+				zm := evaluateShiftMADMasked(prev, curr, 0, 0, suppressLogos, ovlMask)
+				evm := evaluateShiftMADMasked(prev, curr, cx, cy, suppressLogos, ovlMask)
+				if zm.overlapFrac > 0 && evm.overlapFrac > 0 && zm.mad >= 3.0 && evm.mad < 9.0 && evm.mad < 0.55*zm.mad {
+					contradict := 0
+					improvedTextured := 0
+					validQuads := 0
+					for q := 0; q < 4; q++ {
+						if evm.quadCount[q] < 40 {
+							continue
+						}
+						validQuads++
+						if evm.quadMAD[q] > 14.0 || (evm.quadTextured[q] && evm.quadMAD[q] > zm.quadMAD[q]*1.15+1.5) {
+							contradict++
+						}
+						if evm.quadTextured[q] && evm.quadMAD[q] < 11.0 && evm.quadMAD[q] < 0.72*zm.quadMAD[q] {
+							improvedTextured++
+						}
+					}
+					if validQuads >= 3 && contradict == 0 && improvedTextured >= 2 {
+						passed = true
+						ev = evm
+						candMask = ovlMask
+					}
+				}
 			}
 		}
-		if validQuads < 3 || contradict > 0 || improvedTextured < 2 {
-			// Fallback check: if at least 3 of 4 quads improved significantly and no quad is huge
-			if !(validQuads == 4 && contradict <= 1 && improvedTextured >= 3 && ev.mad < 11.0) {
-				continue
-			}
-		}
-		if !foundShift || ev.mad < bestEval.mad {
+
+		if passed && (!foundShift || ev.mad < bestEval.mad) {
 			foundShift = true
 			bestDX = cx
 			bestDY = cy
 			bestEval = ev
+			bestMask = candMask
 		}
 	}
 
@@ -1028,7 +1471,12 @@ func estimateShiftPhaseCorrWithScratch(
 		return 0, 0, zeroEval.mad, false
 	}
 
-	sdx, sdy, subMAD := refineShiftSubpixel(prev, curr, bestDX, bestDY, suppressLogos)
+	var sdx, sdy, subMAD float64
+	if bestMask != nil {
+		sdx, sdy, subMAD = refineShiftSubpixelMasked(prev, curr, bestDX, bestDY, suppressLogos, bestMask)
+	} else {
+		sdx, sdy, subMAD = refineShiftSubpixel(prev, curr, bestDX, bestDY, suppressLogos)
+	}
 	if subMAD > bestEval.mad+1.0 {
 		return float64(bestDX), float64(bestDY), bestEval.mad, true
 	}
@@ -1602,12 +2050,368 @@ func rgbToDownsampledGray(f rgbFrame, step int) grayFrame {
 	return grayFrame{W: gw, H: gh, Data: out}
 }
 
+// detectShotStaticOverlayMaskHalf builds a shot-wide half-resolution mask (1 = static overlay,
+// 0 = active scene) from RGB keyframes and their predicted world displacements.
+// Near-edge wide bands are extended to the frame border so thin residual strips do not carve
+// stripes through framed caption banners during fallback compositing.
+func detectShotStaticOverlayMaskHalf(keyFrames []rgbFrame, predRelX, predRelY []int) []uint8 {
+	mCount := len(keyFrames)
+	if mCount < 2 || len(predRelX) < mCount || len(predRelY) < mCount {
+		return nil
+	}
+	fw, fh := keyFrames[0].W, keyFrames[0].H
+	hw, hh := fw/2, fh/2
+	if hw < 16 || hh < 16 {
+		return nil
+	}
+	nHalf := hw * hh
+	staticCnt := make([]uint16, nHalf)
+	gradCnt := make([]uint16, nHalf)
+	valCnt := make([]uint16, nHalf)
+	disagreeCnt := make([]uint16, nHalf)
+	validPairs := 0
+
+	for j := 1; j < mCount; j++ {
+		if math.Hypot(float64(predRelX[j]), float64(predRelY[j])) < 24.0 {
+			continue
+		}
+		dx := -int(math.Round(float64(predRelX[j]) / 2.0))
+		dy := -int(math.Round(float64(predRelY[j]) / 2.0))
+		x0 := max(0, -dx)
+		x1 := min(hw, hw-dx)
+		y0 := max(0, -dy)
+		y1 := min(hh, hh-dy)
+		if x1 <= x0 || y1 <= y0 {
+			continue
+		}
+		validPairs++
+		pData := keyFrames[j-1].Data
+		cData := keyFrames[j].Data
+
+		for y := 0; y < hh; y++ {
+			fRow := (y * 2) * fw
+			hRow := y * hw
+			hasBot := y+1 < hh
+			fRowBot := ((y + 1) * 2) * fw
+			for x := 0; x < hw; x++ {
+				off := (fRow + x*2) * 3
+				pr := int(pData[off])
+				pg := int(pData[off+1])
+				pb := int(pData[off+2])
+				dr := absInt(pr - int(cData[off]))
+				dg := absInt(pg - int(cData[off+1]))
+				db := absInt(pb - int(cData[off+2]))
+				if max(dr, max(dg, db)) <= 5 {
+					staticCnt[hRow+x]++
+				}
+				g := 0
+				if x+1 < hw {
+					rOff := (fRow + (x+1)*2) * 3
+					gr := absInt(pr - int(pData[rOff]))
+					gg := absInt(pg - int(pData[rOff+1]))
+					gb := absInt(pb - int(pData[rOff+2]))
+					g = max(g, max(gr, max(gg, gb)))
+				}
+				if hasBot {
+					bOff := (fRowBot + x*2) * 3
+					br := absInt(pr - int(pData[bOff]))
+					bg := absInt(pg - int(pData[bOff+1]))
+					bb := absInt(pb - int(pData[bOff+2]))
+					g = max(g, max(br, max(bg, bb)))
+				}
+				if g >= 10 {
+					gradCnt[hRow+x]++
+				}
+			}
+		}
+
+		for y := y0; y < y1; y++ {
+			pfRow := (y * 2) * fw
+			cfRow := ((y + dy) * 2) * fw
+			phRow := y * hw
+			chRow := (y + dy) * hw
+			for x := x0; x < x1; x++ {
+				valCnt[phRow+x]++
+				valCnt[chRow+x+dx]++
+				pOff := (pfRow + x*2) * 3
+				cOff := (cfRow + (x+dx)*2) * 3
+				dr := absInt(int(pData[pOff]) - int(cData[cOff]))
+				dg := absInt(int(pData[pOff+1]) - int(cData[cOff+1]))
+				db := absInt(int(pData[pOff+2]) - int(cData[cOff+2]))
+				if max(dr, max(dg, db)) >= 16 {
+					disagreeCnt[phRow+x]++
+					disagreeCnt[chRow+x+dx]++
+				}
+			}
+		}
+	}
+	if validPairs == 0 {
+		return nil
+	}
+
+	minStatic := uint16(max(1, int(math.Ceil(0.75*float64(validPairs)))))
+	minGrad := minStatic
+	core := make([]uint8, nHalf)
+	for i := 0; i < nHalf; i++ {
+		vc := valCnt[i]
+		if vc > 0 && staticCnt[i] >= minStatic && gradCnt[i] >= minGrad {
+			minDis := uint16(max(1, int(math.Ceil(0.35*float64(vc)))))
+			if disagreeCnt[i] >= minDis {
+				core[i] = 1
+			}
+		}
+	}
+
+	// Fill static horizontal interiors inside framed banners, requiring >=75% frozen span
+	// so scattered edge anchors never bridge across a moving scene.
+	filled := make([]uint8, nHalf)
+	copy(filled, core)
+	filledCnt := 0
+	for i := 0; i < nHalf; i++ {
+		if filled[i] != 0 {
+			filledCnt++
+		}
+	}
+	for y := 0; y < hh; y++ {
+		row := y * hw
+		xLo, xHi := -1, -1
+		for x := 0; x < hw; x++ {
+			if core[row+x] != 0 {
+				if xLo < 0 {
+					xLo = x
+				}
+				xHi = x
+			}
+		}
+		if xLo >= 0 && xHi > xLo {
+			spanStatic := 0
+			for x := xLo; x <= xHi; x++ {
+				if staticCnt[row+x] >= minStatic {
+					spanStatic++
+				}
+			}
+			spanLen := xHi - xLo + 1
+			if spanStatic*4 >= spanLen*3 {
+				for x := xLo; x <= xHi; x++ {
+					if staticCnt[row+x] >= minStatic && filled[row+x] == 0 {
+						filled[row+x] = 1
+						filledCnt++
+					}
+				}
+			}
+		}
+	}
+	if filledCnt < nHalf/500 || filledCnt > nHalf*35/100 {
+		return nil
+	}
+
+	// Separable 2D dilation of radius pad (4px at 540p -> 8px at 1080p).
+	pad := max(3, hh/135)
+	tmpH := make([]uint8, nHalf)
+	for y := 0; y < hh; y++ {
+		row := y * hw
+		acc := 0
+		for x := 0; x <= min(hw-1, pad); x++ {
+			if filled[row+x] != 0 {
+				acc++
+			}
+		}
+		for x := 0; x < hw; x++ {
+			if acc > 0 {
+				tmpH[row+x] = 1
+			}
+			if x-pad >= 0 && filled[row+x-pad] != 0 {
+				acc--
+			}
+			if x+pad+1 < hw && filled[row+x+pad+1] != 0 {
+				acc++
+			}
+		}
+	}
+	dil := make([]uint8, nHalf)
+	for x := 0; x < hw; x++ {
+		acc := 0
+		for y := 0; y <= min(hh-1, pad); y++ {
+			if tmpH[y*hw+x] != 0 {
+				acc++
+			}
+		}
+		for y := 0; y < hh; y++ {
+			if acc > 0 {
+				dil[y*hw+x] = 1
+			}
+			if y-pad >= 0 && tmpH[(y-pad)*hw+x] != 0 {
+				acc--
+			}
+			if y+pad+1 < hh && tmpH[(y+pad+1)*hw+x] != 0 {
+				acc++
+			}
+		}
+	}
+
+	// Compute row and column coverage before edge extensions.
+	rowSum := make([]int, hh)
+	colSum := make([]int, hw)
+	for y := 0; y < hh; y++ {
+		row := y * hw
+		rs := 0
+		for x := 0; x < hw; x++ {
+			if dil[row+x] != 0 {
+				rs++
+				colSum[x]++
+			}
+		}
+		rowSum[y] = rs
+	}
+
+	// Near-edge wide-band extensions (bottom, top, left, right).
+	botMax := -1
+	for y := hh - 1; y >= 0; y-- {
+		if rowSum[y] >= hw*35/100 {
+			botMax = y
+			break
+		}
+	}
+	if botMax >= 0 && botMax >= hh*86/100 {
+		botMin := botMax
+		gap := 0
+		for y := botMax - 1; y >= 0; y-- {
+			if rowSum[y] >= hw*35/100 {
+				botMin = y
+				gap = 0
+			} else {
+				gap++
+				if gap > 4 {
+					break
+				}
+			}
+		}
+		botMin = max(0, botMin-pad)
+		if hh-botMin <= hh*35/100 {
+			for y := botMin; y < hh; y++ {
+				row := y * hw
+				for x := 0; x < hw; x++ {
+					dil[row+x] = 1
+				}
+			}
+		}
+	}
+
+	topMin := -1
+	for y := 0; y < hh; y++ {
+		if rowSum[y] >= hw*35/100 {
+			topMin = y
+			break
+		}
+	}
+	if topMin >= 0 && topMin <= hh*14/100 {
+		topMax := topMin
+		gap := 0
+		for y := topMin + 1; y < hh; y++ {
+			if rowSum[y] >= hw*35/100 {
+				topMax = y
+				gap = 0
+			} else {
+				gap++
+				if gap > 4 {
+					break
+				}
+			}
+		}
+		topMax = min(hh-1, topMax+pad)
+		if topMax+1 <= hh*35/100 {
+			for y := 0; y <= topMax; y++ {
+				row := y * hw
+				for x := 0; x < hw; x++ {
+					dil[row+x] = 1
+				}
+			}
+		}
+	}
+
+	leftMin := -1
+	for x := 0; x < hw; x++ {
+		if colSum[x] >= hh*35/100 {
+			leftMin = x
+			break
+		}
+	}
+	if leftMin >= 0 && leftMin <= hw*14/100 {
+		leftMax := leftMin
+		gap := 0
+		for x := leftMin + 1; x < hw; x++ {
+			if colSum[x] >= hh*35/100 {
+				leftMax = x
+				gap = 0
+			} else {
+				gap++
+				if gap > 4 {
+					break
+				}
+			}
+		}
+		leftMax = min(hw-1, leftMax+pad)
+		if leftMax+1 <= hw*35/100 {
+			for y := 0; y < hh; y++ {
+				row := y * hw
+				for x := 0; x <= leftMax; x++ {
+					dil[row+x] = 1
+				}
+			}
+		}
+	}
+
+	rightMax := -1
+	for x := hw - 1; x >= 0; x-- {
+		if colSum[x] >= hh*35/100 {
+			rightMax = x
+			break
+		}
+	}
+	if rightMax >= 0 && rightMax >= hw*86/100 {
+		rightMin := rightMax
+		gap := 0
+		for x := rightMax - 1; x >= 0; x-- {
+			if colSum[x] >= hh*35/100 {
+				rightMin = x
+				gap = 0
+			} else {
+				gap++
+				if gap > 4 {
+					break
+				}
+			}
+		}
+		rightMin = max(0, rightMin-pad)
+		if hw-rightMin <= hw*35/100 {
+			for y := 0; y < hh; y++ {
+				row := y * hw
+				for x := rightMin; x < hw; x++ {
+					dil[row+x] = 1
+				}
+			}
+		}
+	}
+
+	totalMasked := 0
+	for _, v := range dil {
+		if v != 0 {
+			totalMasked++
+		}
+	}
+	if totalMasked == 0 || totalMasked > nHalf*38/100 {
+		return nil
+	}
+	return dil
+}
+
 // refinePairOffset searches around predicted world displacement (predRelX, predRelY),
 // where curr's world origin relative to prev is (relX, relY), so prev[x, y] aligns with curr[x - relX, y - relY].
-func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRelX, predRelY int, suppressLogos bool) (int, int) {
+func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRelX, predRelY int, suppressLogos bool, ovlMaskHalf []uint8) (int, int) {
 	w, h := prev.W, prev.H
 	// Stage 1: Half-res +-10 full-res px => +-5 half-res px
 	hw, hh := prevHalf.W, prevHalf.H
+	useMask := len(ovlMaskHalf) == hw*hh && hw > 0 && hh > 0
 	initHalfX := int(math.Round(float64(predRelX) / 2.0))
 	initHalfY := int(math.Round(float64(predRelY) / 2.0))
 	bestHalfX := initHalfX
@@ -1619,7 +2423,12 @@ func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRel
 			candRelX := initHalfX + ox
 			candRelY := initHalfY + oy
 			// In evaluateShiftMAD: prev[x, y] vs curr[x + dx, y + dy]. Here curr[x - relX, y - relY] => dx = -relX
-			ev := evaluateShiftMAD(prevHalf, currHalf, -candRelX, -candRelY, suppressLogos)
+			var ev shiftEval
+			if useMask {
+				ev = evaluateShiftMADMasked(prevHalf, currHalf, -candRelX, -candRelY, suppressLogos, ovlMaskHalf)
+			} else {
+				ev = evaluateShiftMAD(prevHalf, currHalf, -candRelX, -candRelY, suppressLogos)
+			}
 			if ev.overlapFrac >= 0.15 && ev.mad < bestHalfMAD {
 				bestHalfMAD = ev.mad
 				bestHalfX = candRelX
@@ -1628,7 +2437,7 @@ func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRel
 		}
 	}
 
-	//Wait: update base center from half-res winner
+	// Update base center from half-res winner
 	centerX := bestHalfX * 2
 	centerY := bestHalfY * 2
 	// Stage 2: Full-res +-4 px on strided interior pixels (step 3x3 for speed & precision)
@@ -1660,6 +2469,8 @@ func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRel
 				inCornerCY := suppressLogos && (cy < ly || cy >= h-ly)
 				pRow := y * w * 3
 				cRow := cy * w * 3
+				my := min(hh-1, y/2)
+				cmy := min(hh-1, cy/2)
 				for x := x0; x < x1; x += 3 {
 					cx := x + dx
 					if inCornerPY && (x < lx || x >= w-lx) {
@@ -1667,6 +2478,13 @@ func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRel
 					}
 					if inCornerCY && (cx < lx || cx >= w-lx) {
 						continue
+					}
+					if useMask {
+						mx := min(hw-1, x/2)
+						cmx := min(hw-1, cx/2)
+						if ovlMaskHalf[my*hw+mx] != 0 || ovlMaskHalf[cmy*hw+cmx] != 0 {
+							continue
+						}
 					}
 					pOff := pRow + x*3
 					cOff := cRow + cx*3
@@ -1700,6 +2518,208 @@ func refinePairOffset(prev, curr rgbFrame, prevHalf, currHalf grayFrame, predRel
 		return predRelX, predRelY
 	}
 	return bestX, bestY
+}
+
+// blendStitchKeyframes feather-blends keyframes onto a panorama canvas, suppressing
+// static overlay pixels whenever clean overlapping frames exist and falling back to
+// the single best-interior frame otherwise.
+func blendStitchKeyframes(
+	keyFrames []rgbFrame,
+	posX, posY []int,
+	suppressLogos, autoCrop bool,
+	ovlMaskHalf []uint8,
+) (*image.NRGBA, int, int, int, int) {
+	mCount := len(keyFrames)
+	fw, fh := keyFrames[0].W, keyFrames[0].H
+	minX, minY := posX[0], posY[0]
+	maxX, maxY := posX[0]+fw, posY[0]+fh
+	for j := 1; j < mCount; j++ {
+		if posX[j] < minX {
+			minX = posX[j]
+		}
+		if posY[j] < minY {
+			minY = posY[j]
+		}
+		if posX[j]+fw > maxX {
+			maxX = posX[j] + fw
+		}
+		if posY[j]+fh > maxY {
+			maxY = posY[j] + fh
+		}
+	}
+	canvasW := maxX - minX
+	canvasH := maxY - minY
+
+	hw, hh := fw/2, fh/2
+	var ovlMaskFull []uint8
+	if len(ovlMaskHalf) == hw*hh && hw > 0 && hh > 0 {
+		ovlMaskFull = make([]uint8, fw*fh)
+		for y := 0; y < fh; y++ {
+			my := min(hh-1, y/2)
+			mRow := my * hw
+			dRow := y * fw
+			for x := 0; x < fw; x++ {
+				ovlMaskFull[dRow+x] = ovlMaskHalf[mRow+min(hw-1, x/2)]
+			}
+		}
+	}
+
+	// Feather-blend frames onto float32 canvas in disjoint horizontal row stripes (race-free, deterministic order)
+	accR := make([]float32, canvasW*canvasH)
+	accG := make([]float32, canvasW*canvasH)
+	accB := make([]float32, canvasW*canvasH)
+	accW := make([]float32, canvasW*canvasH)
+	var fbScore []int32
+	var fbRGB []uint8
+	if ovlMaskFull != nil {
+		fbScore = make([]int32, canvasW*canvasH)
+		fbRGB = make([]uint8, canvasW*canvasH*3)
+	}
+	blendMask := buildBlendWeightMask(fw, fh, suppressLogos)
+
+	parallelRows(canvasH, 256, func(yStart, yEnd int) {
+		for j := 0; j < mCount; j++ {
+			ox := posX[j] - minX
+			oy := posY[j] - minY
+			ry0 := max(yStart, oy)
+			ry1 := min(yEnd, oy+fh)
+			if ry0 >= ry1 {
+				continue
+			}
+			fData := keyFrames[j].Data
+			for cy := ry0; cy < ry1; cy++ {
+				fy := cy - oy
+				cRow := cy*canvasW + ox
+				fRow := fy * fw
+				edgeY := min(fy+1, fh-fy)
+				for x := 0; x < fw; x++ {
+					fIdx := fRow + x
+					fOff := fIdx * 3
+					cIdx := cRow + x
+					if ovlMaskFull == nil || ovlMaskFull[fIdx] == 0 {
+						wVal := blendMask[fIdx]
+						accR[cIdx] += float32(fData[fOff]) * wVal
+						accG[cIdx] += float32(fData[fOff+1]) * wVal
+						accB[cIdx] += float32(fData[fOff+2]) * wVal
+						accW[cIdx] += wVal
+					} else {
+						sc := int32(min(min(x+1, fw-x), edgeY))
+						if sc > fbScore[cIdx] {
+							fbScore[cIdx] = sc
+							dst := cIdx * 3
+							fbRGB[dst] = fData[fOff]
+							fbRGB[dst+1] = fData[fOff+1]
+							fbRGB[dst+2] = fData[fOff+2]
+						}
+					}
+				}
+			}
+		}
+	})
+
+	cropL, cropT, cropR, cropB := 0, 0, canvasW, canvasH
+	if autoCrop {
+		// Trim minor-axis frame jitter first so outer empty triangles don't eat major-axis span.
+		spanX := absInt(posX[mCount-1] - posX[0])
+		spanY := absInt(posY[mCount-1] - posY[0])
+		if spanY >= spanX {
+			safeL, safeR := 0, canvasW
+			for j := 0; j < mCount; j++ {
+				ox := posX[j] - minX
+				if ox > safeL {
+					safeL = ox
+				}
+				if ox+fw < safeR {
+					safeR = ox + fw
+				}
+			}
+			if safeR-safeL >= 64 && safeL < canvasW/3 && canvasW-safeR < canvasW/3 {
+				cropL, cropR = safeL, safeR
+			}
+		} else {
+			safeT, safeB := 0, canvasH
+			for j := 0; j < mCount; j++ {
+				oy := posY[j] - minY
+				if oy > safeT {
+					safeT = oy
+				}
+				if oy+fh < safeB {
+					safeB = oy + fh
+				}
+			}
+			if safeB-safeT >= 64 && safeT < canvasH/3 && canvasH-safeB < canvasH/3 {
+				cropT, cropB = safeT, safeB
+			}
+		}
+
+		rowValid := func(y int) bool {
+			row := y * canvasW
+			for x := cropL; x < cropR; x++ {
+				idx := row + x
+				if accW[idx] <= 0 && (fbScore == nil || fbScore[idx] <= 0) {
+					return false
+				}
+			}
+			return true
+		}
+		colValid := func(x int) bool {
+			for y := cropT; y < cropB; y++ {
+				idx := y*canvasW + x
+				if accW[idx] <= 0 && (fbScore == nil || fbScore[idx] <= 0) {
+					return false
+				}
+			}
+			return true
+		}
+		maxTrimY := canvasH / 3
+		maxTrimX := canvasW / 3
+		for cropT < maxTrimY && cropB-cropT > 64 && !rowValid(cropT) {
+			cropT++
+		}
+		for canvasH-cropB < maxTrimY && cropB-cropT > 64 && !rowValid(cropB-1) {
+			cropB--
+		}
+		for cropL < maxTrimX && cropR-cropL > 64 && !colValid(cropL) {
+			cropL++
+		}
+		for canvasW-cropR < maxTrimX && cropR-cropL > 64 && !colValid(cropR-1) {
+			cropR--
+		}
+	}
+
+	outW := cropR - cropL
+	outH := cropB - cropT
+	stitched := image.NewNRGBA(image.Rect(0, 0, outW, outH))
+	parallelRows(outH, 256, func(yStart, yEnd int) {
+		for y := yStart; y < yEnd; y++ {
+			srcRow := (cropT + y) * canvasW
+			dstRow := y * stitched.Stride
+			for x := 0; x < outW; x++ {
+				idx := srcRow + cropL + x
+				wVal := accW[idx]
+				dOff := dstRow + x*4
+				if wVal > 0 {
+					invW := float32(1.0) / wVal
+					r := int(accR[idx]*invW + 0.5)
+					g := int(accG[idx]*invW + 0.5)
+					b := int(accB[idx]*invW + 0.5)
+					stitched.Pix[dOff] = uint8(min(255, max(0, r)))
+					stitched.Pix[dOff+1] = uint8(min(255, max(0, g)))
+					stitched.Pix[dOff+2] = uint8(min(255, max(0, b)))
+					stitched.Pix[dOff+3] = 255
+				} else if fbScore != nil && fbScore[idx] > 0 {
+					sOff := idx * 3
+					stitched.Pix[dOff] = fbRGB[sOff]
+					stitched.Pix[dOff+1] = fbRGB[sOff+1]
+					stitched.Pix[dOff+2] = fbRGB[sOff+2]
+					stitched.Pix[dOff+3] = 255
+				} else {
+					stitched.Pix[dOff+3] = 255
+				}
+			}
+		}
+	})
+	return stitched, canvasW, canvasH, outW, outH
 }
 
 func buildBlendWeightMask(w, h int, suppressLogos bool) []float32 {
@@ -2034,15 +3054,21 @@ func exportStitchInternal(
 			halfFrames[j] = rgbToDownsampledGray(keyFrames[j], 2)
 		}
 	})
+	predRelX := make([]int, mCount)
+	predRelY := make([]int, mCount)
+	for j := 1; j < mCount; j++ {
+		predRelX[j] = int(math.Round(worldX[keyIndices[j]] - worldX[keyIndices[j-1]]))
+		predRelY[j] = int(math.Round(worldY[keyIndices[j]] - worldY[keyIndices[j-1]]))
+	}
+	ovlMaskHalf := detectShotStaticOverlayMaskHalf(keyFrames, predRelX, predRelY)
+
 	relDX := make([]int, mCount)
 	relDY := make([]int, mCount)
 	if mCount > 1 {
 		parallelRows(mCount-1, 2, func(s, e int) {
 			for k := s; k < e; k++ {
 				j := k + 1
-				predRelX := int(math.Round(worldX[keyIndices[j]] - worldX[keyIndices[j-1]]))
-				predRelY := int(math.Round(worldY[keyIndices[j]] - worldY[keyIndices[j-1]]))
-				relDX[j], relDY[j] = refinePairOffset(keyFrames[j-1], keyFrames[j], halfFrames[j-1], halfFrames[j], predRelX, predRelY, suppressLogos)
+				relDX[j], relDY[j] = refinePairOffset(keyFrames[j-1], keyFrames[j], halfFrames[j-1], halfFrames[j], predRelX[j], predRelY[j], suppressLogos, ovlMaskHalf)
 			}
 		})
 	}
@@ -2075,137 +3101,10 @@ func exportStitchInternal(
 		return nil, fmt.Errorf("パノラマサイズが大きすぎます (%dx%d, 上限 %dpx)", canvasW, canvasH, maxCanvasDim)
 	}
 
-	logMsg("[stitch] start=%.2f end=%.2f nP1=%d comps=%v keyIdx=%v gotPPM=%d posX=%v posY=%v canvas=%dx%d",
-		startSec, endSec, nP1, comps, keyIndices, len(keyFrames), posX, posY, canvasW, canvasH)
+	logMsg("[stitch] start=%.2f end=%.2f nP1=%d comps=%v keyIdx=%v gotPPM=%d posX=%v posY=%v canvas=%dx%d ovlMasked=%v",
+		startSec, endSec, nP1, comps, keyIndices, len(keyFrames), posX, posY, canvasW, canvasH, ovlMaskHalf != nil)
 
-	// Feather-blend frames onto float32 canvas in disjoint horizontal row stripes (race-free, deterministic order)
-	accR := make([]float32, canvasW*canvasH)
-	accG := make([]float32, canvasW*canvasH)
-	accB := make([]float32, canvasW*canvasH)
-	accW := make([]float32, canvasW*canvasH)
-	blendMask := buildBlendWeightMask(fw, fh, suppressLogos)
-
-	parallelRows(canvasH, 256, func(yStart, yEnd int) {
-		for j := 0; j < mCount; j++ {
-			ox := posX[j] - minX
-			oy := posY[j] - minY
-			ry0 := max(yStart, oy)
-			ry1 := min(yEnd, oy+fh)
-			if ry0 >= ry1 {
-				continue
-			}
-			fData := keyFrames[j].Data
-			for cy := ry0; cy < ry1; cy++ {
-				fy := cy - oy
-				cRow := cy*canvasW + ox
-				fRow := fy * fw
-				for x := 0; x < fw; x++ {
-					wVal := blendMask[fRow+x]
-					fOff := (fRow + x) * 3
-					cIdx := cRow + x
-					accR[cIdx] += float32(fData[fOff]) * wVal
-					accG[cIdx] += float32(fData[fOff+1]) * wVal
-					accB[cIdx] += float32(fData[fOff+2]) * wVal
-					accW[cIdx] += wVal
-				}
-			}
-		}
-	})
-
-	cropL, cropT, cropR, cropB := 0, 0, canvasW, canvasH
-	if autoCrop {
-		// Trim minor-axis frame jitter first so outer empty triangles don't eat major-axis span.
-		spanX := absInt(posX[mCount-1] - posX[0])
-		spanY := absInt(posY[mCount-1] - posY[0])
-		if spanY >= spanX {
-			safeL, safeR := 0, canvasW
-			for j := 0; j < mCount; j++ {
-				ox := posX[j] - minX
-				if ox > safeL {
-					safeL = ox
-				}
-				if ox+fw < safeR {
-					safeR = ox + fw
-				}
-			}
-			if safeR-safeL >= 64 && safeL < canvasW/3 && canvasW-safeR < canvasW/3 {
-				cropL, cropR = safeL, safeR
-			}
-		} else {
-			safeT, safeB := 0, canvasH
-			for j := 0; j < mCount; j++ {
-				oy := posY[j] - minY
-				if oy > safeT {
-					safeT = oy
-				}
-				if oy+fh < safeB {
-					safeB = oy + fh
-				}
-			}
-			if safeB-safeT >= 64 && safeT < canvasH/3 && canvasH-safeB < canvasH/3 {
-				cropT, cropB = safeT, safeB
-			}
-		}
-
-		rowValid := func(y int) bool {
-			row := y * canvasW
-			for x := cropL; x < cropR; x++ {
-				if accW[row+x] <= 0 {
-					return false
-				}
-			}
-			return true
-		}
-		colValid := func(x int) bool {
-			for y := cropT; y < cropB; y++ {
-				if accW[y*canvasW+x] <= 0 {
-					return false
-				}
-			}
-			return true
-		}
-		maxTrimY := canvasH / 3
-		maxTrimX := canvasW / 3
-		for cropT < maxTrimY && cropB-cropT > 64 && !rowValid(cropT) {
-			cropT++
-		}
-		for canvasH-cropB < maxTrimY && cropB-cropT > 64 && !rowValid(cropB-1) {
-			cropB--
-		}
-		for cropL < maxTrimX && cropR-cropL > 64 && !colValid(cropL) {
-			cropL++
-		}
-		for canvasW-cropR < maxTrimX && cropR-cropL > 64 && !colValid(cropR-1) {
-			cropR--
-		}
-	}
-
-	outW := cropR - cropL
-	outH := cropB - cropT
-	stitched := image.NewNRGBA(image.Rect(0, 0, outW, outH))
-	parallelRows(outH, 256, func(yStart, yEnd int) {
-		for y := yStart; y < yEnd; y++ {
-			srcRow := (cropT + y) * canvasW
-			dstRow := y * stitched.Stride
-			for x := 0; x < outW; x++ {
-				idx := srcRow + cropL + x
-				wVal := accW[idx]
-				dOff := dstRow + x*4
-				if wVal > 0 {
-					invW := float32(1.0) / wVal
-					r := int(accR[idx]*invW + 0.5)
-					g := int(accG[idx]*invW + 0.5)
-					b := int(accB[idx]*invW + 0.5)
-					stitched.Pix[dOff] = uint8(min(255, max(0, r)))
-					stitched.Pix[dOff+1] = uint8(min(255, max(0, g)))
-					stitched.Pix[dOff+2] = uint8(min(255, max(0, b)))
-					stitched.Pix[dOff+3] = 255
-				} else {
-					stitched.Pix[dOff+3] = 255
-				}
-			}
-		}
-	})
+	stitched, _, _, outW, outH := blendStitchKeyframes(keyFrames, posX, posY, suppressLogos, autoCrop, ovlMaskHalf)
 
 	ext, encArgs := formatStillExtAndArgs(fmtName)
 	upscaleEnabled := cfg.StitchUpscale

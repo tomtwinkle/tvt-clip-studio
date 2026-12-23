@@ -1925,16 +1925,22 @@
       const payload = { instanceId: INSTANCE_ID, path: state.path, suppressLogos };
       if (state.probe && state.probe.duration > 120) {
         ensureActiveSegments();
+        const dur = state.probe.duration;
         const active = state.segments[state.activeSegIdx];
         const span = active ? (active.end - active.start) : 0;
+        const isDefaultTail = active && Math.abs(active.end - dur) < 0.6 && span <= 6.5;
         let s = 0;
         let e = 0;
-        if (active && span >= 4 && span <= 300) {
+        if (active && !isDefaultTail && span >= 15 && span <= 300) {
           s = active.start;
           e = active.end;
         } else {
-          s = Math.max(0, state.t - 60);
-          e = Math.min(state.probe.duration, state.t + 60);
+          const center = (active && !isDefaultTail && span >= 0.5)
+            ? (active.start + active.end) * 0.5
+            : state.t;
+          s = Math.max(0, center - 60);
+          e = Math.min(dur, s + 120);
+          s = Math.max(0, e - 120);
         }
         payload.start = s;
         payload.end = e;
@@ -1956,9 +1962,22 @@
         showToast("スクロールカットは検出されませんでした");
         return;
       }
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      cands.forEach((c, idx) => {
+        const cs = Number(c.start) || 0;
+        const ce = Number(c.end) || cs;
+        const dist = (state.t >= cs - 1 && state.t <= ce + 1)
+          ? 0
+          : Math.min(Math.abs(state.t - cs), Math.abs(state.t - ce));
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = idx;
+        }
+      });
       cands.forEach((c, idx) => {
         const card = document.createElement("div");
-        card.className = "stitch-item" + (idx === 0 ? " active" : "");
+        card.className = "stitch-item" + (idx === bestIdx ? " active" : "");
 
         const head = document.createElement("div");
         head.className = "stitch-item-head";
@@ -1981,7 +2000,7 @@
         goBtn.className = "btn btn-xs btn-primary";
         goBtn.textContent = "結合";
 
-        const applyCand = () => {
+        const applyCand = (doSeek = true) => {
           listEl.querySelectorAll(".stitch-item").forEach((n) => n.classList.remove("active"));
           card.classList.add("active");
           const dur = state.probe ? Math.max(0.05, state.probe.duration) : (Number(c.end) || 1);
@@ -1990,13 +2009,13 @@
           state.segments = [{ start: sClamped, end: eClamped }];
           state.activeSegIdx = 0;
           updateRangeUI();
-          seekTo(c.start, { pausePlayback: true });
+          if (doSeek) seekTo(c.start, { pausePlayback: true });
         };
 
-        card.addEventListener("click", applyCand);
+        card.addEventListener("click", () => applyCand(true));
         goBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          applyCand();
+          applyCand(true);
           exportStitch({ start: c.start, end: c.end });
         });
 
@@ -2005,6 +2024,9 @@
         card.appendChild(head);
         card.appendChild(foot);
         listEl.appendChild(card);
+        if (idx === bestIdx) {
+          applyCand(false);
+        }
       });
       showToast(`${cands.length}件のスクロールカットを検知しました`);
     } catch (e) {
