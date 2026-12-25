@@ -183,10 +183,12 @@ func (s *StudioServer) registerCaptureRoutes(mux *http.ServeMux) {
 		vidPID := jsonInt(body, "videoPid", 0)
 		subPID := jsonInt(body, "subtitlePid", 0)
 		evName = enrichEventNameWithEpisode(evName, evText, tsPath, tsBytes, svcID)
+		deintMode := NormalizeStillDeint(jsonStr(body, "deint", cfg.StillDeint))
+		fmtName := NormalizeStillFormat(jsonStr(body, "format", cfg.StillFormat))
 		res, err := captureFromTSBytesInternal(
 			baseDir, tsBytes, cfg,
 			chName, evName,
-			svcID, vidPID, subPID, preset, "bwdif", "png", nil,
+			svcID, vidPID, subPID, preset, deintMode, fmtName, nil,
 			burnSub, suppressLogos, copyClip, false, "interval",
 			jsonStr(body, "outputDir", ""), orgPtr, jsonStr(body, "folderStructure", ""),
 			nicoList, true, liveNicoAt, multiMode,
@@ -634,6 +636,28 @@ func formatVariantSummaryLabel(variants []string) string {
 	return strings.Join(labels, "/")
 }
 
+func resolveCaptureStillOptions(cfg StudioConfig, meta map[string]any, isAuto, burnSub, burnNico bool) (preset, deintMode, fmtName, multiMode string, upscaleEnabled bool) {
+	preset = strings.TrimSpace(jsonStr(meta, "preset", ""))
+	if preset == "" {
+		if isAuto && cfg.AutoCapturePreset != "" && cfg.AutoCapturePreset != "inherit" {
+			preset = cfg.AutoCapturePreset
+		} else {
+			preset = cfg.CapturePreset
+		}
+	}
+	if preset == "" {
+		preset = "anime_ai"
+	}
+	deintMode = NormalizeStillDeint(jsonStr(meta, "deint", cfg.StillDeint))
+	fmtName = NormalizeStillFormat(jsonStr(meta, "format", cfg.StillFormat))
+	multiMode = "single"
+	if !burnSub && !burnNico {
+		multiMode = NormalizeInstantCaptureMode(cfg.InstantCaptureMode)
+	}
+	upscaleEnabled = cfg.Upscale4K || (isAuto && cfg.AutoCaptureUpscale)
+	return preset, deintMode, fmtName, multiMode, upscaleEnabled
+}
+
 func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request) {
 	if s.captureGate != nil {
 		doneCap := s.captureGate.BeginForeground()
@@ -666,14 +690,6 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 
 	isAuto := jsonBool(meta, "isAuto", false)
 	autoMode := jsonStr(meta, "autoMode", cfg.AutoCaptureMode)
-	preset := jsonStr(meta, "preset", "")
-	if preset == "" {
-		if isAuto {
-			preset = cfg.AutoCapturePreset
-		} else {
-			preset = cfg.CapturePreset
-		}
-	}
 	// Pressing instant capture alone must NOT copy to clipboard; require explicitClipboard=true
 	copyClip := false
 	if !isAuto {
@@ -693,23 +709,17 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 	svcID := jsonInt(meta, "serviceId", 0)
 	vidPID := jsonInt(meta, "videoPid", 0)
 	subPID := jsonInt(meta, "subtitlePid", 0)
-	multiMode := "single"
+	preset, deintMode, fmtName, multiMode, _ := resolveCaptureStillOptions(cfg, meta, isAuto, burnSub, burnNico)
 	var liveNicoAt *time.Time
-	if burnNico {
+	if burnNico || multiMode == "with_sub_nico" {
 		t := captureAt
 		liveNicoAt = &t
-	} else if !isAuto && !burnSub {
-		multiMode = NormalizeInstantCaptureMode(cfg.InstantCaptureMode)
-		if multiMode == "with_sub_nico" {
-			t := captureAt
-			liveNicoAt = &t
-		}
 	}
 	evName = enrichEventNameWithEpisode(evName, evText, "", tsBytes, svcID)
 	res, err := captureFromTSBytesInternal(
 		baseDir, tsBytes, cfg,
 		chName, evName,
-		svcID, vidPID, subPID, preset, "bwdif", "png", nil,
+		svcID, vidPID, subPID, preset, deintMode, fmtName, nil,
 		burnSub, suppressLogos, copyClip, isAuto, autoMode,
 		jsonStr(meta, "outputDir", ""), orgPtr, jsonStr(meta, "folderStructure", ""),
 		nil, true, liveNicoAt, multiMode,
@@ -744,7 +754,7 @@ func (s *StudioServer) handleCaptureBytes(w http.ResponseWriter, r *http.Request
 			"source":     "auto",
 			"autoStatus": autoCopy,
 			"result":     res,
-			"message":    fmt.Sprintf("自動連写保存: %s", res["path"]),
+			"message":    formatCaptureToast("自動連写保存", res, savedPaths),
 		})
 		writeJSON(w, 200, res)
 		return

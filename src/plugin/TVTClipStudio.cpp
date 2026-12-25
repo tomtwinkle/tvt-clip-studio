@@ -130,6 +130,9 @@ std::atomic<bool> g_autoSceneOnly{false};
 std::atomic<bool> g_autoInFlight{false};
 std::atomic<int> g_autoIntervalMs{2000};
 std::atomic<bool> g_instantCaptureMulti{false};
+std::atomic<int> g_effectiveCaptureSeconds{2};
+std::mutex g_cfgMutex;
+ULONGLONG g_iniLastWriteTime = 0;
 
 std::mutex g_metaMutex;
 DumpMetadata g_cachedMeta;
@@ -342,6 +345,25 @@ int EffectiveInstantCaptureSeconds(const PluginConfig& cfg) {
     return cfg.instantCaptureSeconds;
 }
 
+int EffectiveAutoCaptureSeconds(const PluginConfig& cfg) {
+    return EffectiveInstantCaptureSeconds(cfg);
+}
+
+DWORD EffectiveCaptureTimeoutMs(bool /*isAuto*/) {
+    return g_instantCaptureMulti.load() ? 25000 : 15000;
+}
+
+ULONGLONG QueryIniLastWriteTime(const std::wstring& iniPath) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(iniPath.c_str(), GetFileExInfoStandard, &fad)) {
+        return 0;
+    }
+    ULARGE_INTEGER uli{};
+    uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+    uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    return uli.QuadPart;
+}
+
 void ApplyConfigToAtomics() {
     uint64_t mb = static_cast<uint64_t>(std::clamp(g_cfg.ringBufferMB, 64, 8192));
     uint64_t minBytes = static_cast<uint64_t>(CHUNK_BYTES) * 2ULL;
@@ -349,9 +371,11 @@ void ApplyConfigToAtomics() {
     g_maxRewindMs.store(static_cast<ULONGLONG>(std::clamp(g_cfg.maxRewindMinutes, 1, 30)) * 60ULL * 1000ULL);
     g_autoIntervalMs.store(std::clamp(g_cfg.autoCaptureIntervalMs, 500, 60000));
     g_instantCaptureMulti.store(InstantCaptureNeedsSubtitles(g_cfg.instantCaptureMode));
+    g_effectiveCaptureSeconds.store(EffectiveAutoCaptureSeconds(g_cfg));
 }
 
 void ReloadDynamicConfig() {
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
     if (g_dllDir.empty()) return;
     std::wstring iniPath = g_dllDir + L"\\TVTClipStudio.ini";
     g_cfg.ringBufferMB = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"RingBufferMB", 6144, iniPath.c_str()), 64, 8192);
@@ -366,7 +390,24 @@ void ReloadDynamicConfig() {
     wchar_t icBuf[64]{};
     GetPrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"single", icBuf, 64, iniPath.c_str());
     g_cfg.instantCaptureMode = icBuf;
+    g_iniLastWriteTime = QueryIniLastWriteTime(iniPath);
     ApplyConfigToAtomics();
+}
+
+void ReloadDynamicConfigIfChanged() {
+    std::wstring dllDir;
+    ULONGLONG lastWrite = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_cfgMutex);
+        dllDir = g_dllDir;
+        lastWrite = g_iniLastWriteTime;
+    }
+    if (dllDir.empty()) return;
+    std::wstring iniPath = dllDir + L"\\TVTClipStudio.ini";
+    ULONGLONG curWrite = QueryIniLastWriteTime(iniPath);
+    if (curWrite == 0 || curWrite != lastWrite) {
+        ReloadDynamicConfig();
+    }
 }
 
 void LoadConfig() {
@@ -1224,7 +1265,7 @@ void CaptureWorkerMain() {
         std::vector<uint8_t> flatData = FlattenSlice(job.tsSlice);
         job.tsSlice = RingSlice{};
         std::string metaJson = BuildMetaJson(job.meta, isAuto, job.autoMode);
-        DWORD timeoutMs = (!isAuto && g_instantCaptureMulti.load()) ? 25000 : 15000;
+        DWORD timeoutMs = EffectiveCaptureTimeoutMs(isAuto);
         bool ok = http.PostBinary(L"/api/capture_bytes", flatData, metaJson, timeoutMs);
         if (!ok && !g_shuttingDown.load()) {
             g_lastServerHealthyMs.store(0);
@@ -1280,7 +1321,7 @@ void WorkerMain() {
             }
             std::vector<uint8_t> flatData = FlattenSlice(job.tsSlice);
             std::string metaJson = BuildMetaJson(job.meta, isAuto, job.autoMode);
-            DWORD timeoutMs = (!isAuto && g_instantCaptureMulti.load()) ? 25000 : 15000;
+            DWORD timeoutMs = EffectiveCaptureTimeoutMs(isAuto);
             bool ok = HttpPostBinary(L"/api/capture_bytes", flatData, metaJson, timeoutMs);
             if (isAuto) {
                 g_autoInFlight.store(false);
@@ -1360,7 +1401,8 @@ void AutoCaptureMain() {
         if (!g_enabled.load() || !g_autoActive.load()) continue;
         if (g_autoInFlight.exchange(true)) continue;
 
-        RingSlice slice = ExtractRingSliceByDuration(g_cfg.instantCaptureSeconds);
+        ReloadDynamicConfigIfChanged();
+        RingSlice slice = ExtractRingSliceByDuration(g_effectiveCaptureSeconds.load());
         if (slice.totalBytes < TS_PACKET_SIZE * 50) {
             g_autoInFlight.store(false);
             continue;
@@ -1392,9 +1434,8 @@ void ToggleAutoCapture(bool sceneOnly) {
     bool wasScene = g_autoSceneOnly.load();
     bool newActive = !(wasActive && (wasScene == sceneOnly));
     if (newActive) {
-        std::wstring iniPath = g_dllDir + L"\\TVTClipStudio.ini";
-        int ms = std::clamp<int>(GetPrivateProfileIntW(L"Settings", L"AutoCaptureIntervalMs", g_cfg.autoCaptureIntervalMs, iniPath.c_str()), 500, 60000);
-        g_autoIntervalMs.store(ms);
+        ReloadDynamicConfig();
+        int ms = g_autoIntervalMs.load();
         RefreshCachedMetadata();
         g_autoSceneOnly.store(sceneOnly);
         g_autoActive.store(true);

@@ -25,7 +25,7 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	if def.StillCopyClipboard {
 		t.Errorf("StillCopyClipboard default must be false so instant capture never overwrites clipboard unexpectedly")
 	}
-	if !def.SuppressLogos || def.Upscale4K || def.UpscaleScale != "4k" || def.UpscaleMethod != "lanczos" || def.AutoCaptureUpscale || def.StitchUpscale || !def.EnableWebCharacterSearch || !def.AutoFetchNicoComments || def.SubtitleFontSize != 64 || def.SubtitleBgOpacity != 0.68 || def.InstantCaptureMode != "single" {
+	if !def.SuppressLogos || def.Upscale4K || def.UpscaleScale != "4k" || def.UpscaleMethod != "lanczos" || def.AutoCaptureUpscale || def.StitchUpscale || !def.EnableWebCharacterSearch || !def.AutoFetchNicoComments || def.SubtitleFontSize != 64 || def.SubtitleBgOpacity != 0.68 || def.InstantCaptureMode != "single" || def.StillFormat != "png" || def.StillDeint != "bwdif" {
 		t.Errorf("unexpected new default settings: %+v", def)
 	}
 
@@ -56,6 +56,8 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 		"SubtitleFontColor=#FFCC00",
 		"SubtitleBgOpacity=-0.5",
 		"InstantCaptureMode=invalid_instant_mode",
+		"StillFormat=jpg_q98",
+		"StillDeint=ivtc24",
 	}, "\r\n")
 	if err := os.WriteFile(iniFile, []byte(rawIni), 0644); err != nil {
 		t.Fatalf("write ini: %v", err)
@@ -91,7 +93,7 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	if clamped.SuppressLogos || clamped.EnableWebCharacterSearch || clamped.AutoFetchNicoComments {
 		t.Errorf("new bools should be 0/false: %+v", clamped)
 	}
-	if clamped.SubtitleFontName != "Meiryo UI" || clamped.SubtitleFontSize != 140 || clamped.SubtitleFontColor != "#FFCC00" || clamped.SubtitleBgOpacity != 0 || clamped.InstantCaptureMode != "single" {
+	if clamped.SubtitleFontName != "Meiryo UI" || clamped.SubtitleFontSize != 140 || clamped.SubtitleFontColor != "#FFCC00" || clamped.SubtitleBgOpacity != 0 || clamped.InstantCaptureMode != "single" || clamped.StillFormat != "jpg_q98" || clamped.StillDeint != "ivtc24" {
 		t.Errorf("subtitle clamp/parse mismatch: %+v", clamped)
 	}
 	if clamped.AutoCaptureIntervalMs != 500 || clamped.AutoCaptureDuplicateThresh != 50.0 || clamped.AutoCaptureSceneThresh != 1.0 || clamped.CaptureDelayMs != 3000 {
@@ -116,6 +118,9 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	clamped.UpscaleMethod = "realesrgan-x4plus-anime"
 	clamped.AutoCaptureUpscale = true
 	clamped.StitchUpscale = true
+	clamped.StillFormat = "webp_q95"
+	clamped.StillDeint = "bwdif60"
+	clamped.AutoCapturePreset = "inherit"
 	if err := SaveIniConfig(baseDir, iniFile, clamped); err != nil {
 		t.Fatalf("SaveIniConfig: %v", err)
 	}
@@ -123,6 +128,7 @@ func TestLoadSaveIniConfig_RoundTripAndClamps(t *testing.T) {
 	if reloaded.RingBufferMB != 8192 || reloaded.LocalAIMode != "openai_api" || reloaded.LocalAIEndpoint != "http://127.0.0.1:8080" || !reloaded.IncludeSceneInFilename ||
 		reloaded.AutoCaptureIntervalMs != 1500 || reloaded.AutoCaptureDuplicateThresh != 4.25 || reloaded.AutoCaptureSceneThresh != 15.5 || reloaded.CaptureDelayMs != 250 ||
 		reloaded.InstantCaptureMode != "with_sub_nico" ||
+		reloaded.StillFormat != "webp_q95" || reloaded.StillDeint != "bwdif60" || reloaded.AutoCapturePreset != "inherit" ||
 		!reloaded.Upscale4K || reloaded.UpscaleScale != "2x" || reloaded.UpscaleMethod != "realesrgan_x4plus_anime" || !reloaded.AutoCaptureUpscale || !reloaded.StitchUpscale {
 		t.Fatalf("round-trip mismatch: %+v", reloaded)
 	}

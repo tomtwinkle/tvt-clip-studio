@@ -31,6 +31,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 		`id="cfgUpscaleScale"`,
 		`id="cfgUpscaleMethod"`,
 		`id="cfgAutoCaptureUpscale"`,
+		`value="inherit"`,
 		`id="cfgStitchUpscale"`,
 		`id="btnSaveStill"`,
 		`id="btnSaveStillSub"`,
@@ -93,7 +94,7 @@ func TestEmbeddedStaticFS(t *testing.T) {
 
 	jsBytes, _ := fs.ReadFile(sub, "app.js")
 	js := string(jsBytes)
-	for _, wantJS := range []string{"previewSub: true", "previewNico: true", "syncPreviewNicoBounds", "getPreviewSubTime", "getPreviewNicoTime", "translateX(-", "getInstantCaptureMode", "instantCaptureMode", "handleFrameWheel", "/api/preview_stream", "attachMSEPreviewStream", "MediaSource", "PageUp", "PageDown", "nicoDomPool", "cfgUpscale4K", "upscale4K", "cfgUpscaleScale", "cfgUpscaleMethod", "cfgAutoCaptureUpscale", "cfgStitchUpscale", "upscaleScale", "upscaleMethod", "autoCaptureUpscale", "stitchUpscale", "allowConcurrent", "origLabel", "createImageBitmap", "previewCacheFps", "scheduleClientPrefetch", "AbortController"} {
+	for _, wantJS := range []string{"previewSub: true", "previewNico: true", "syncPreviewNicoBounds", "getPreviewSubTime", "getPreviewNicoTime", "translateX(-", "getInstantCaptureMode", "instantCaptureMode", "stillFormat", "stillDeint", "handleFrameWheel", "/api/preview_stream", "attachMSEPreviewStream", "MediaSource", "PageUp", "PageDown", "nicoDomPool", "cfgUpscale4K", "upscale4K", "cfgUpscaleScale", "cfgUpscaleMethod", "cfgAutoCaptureUpscale", "cfgStitchUpscale", "upscaleScale", "upscaleMethod", "autoCaptureUpscale", "stitchUpscale", "allowConcurrent", "origLabel", "createImageBitmap", "previewCacheFps", "scheduleClientPrefetch", "AbortController"} {
 		if !strings.Contains(js, wantJS) {
 			t.Errorf("embedded app.js missing expected token %q", wantJS)
 		}

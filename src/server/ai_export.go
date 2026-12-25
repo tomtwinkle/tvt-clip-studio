@@ -2427,6 +2427,8 @@ func customTemplateUsesScene(cfg *StudioConfig, folderStructure string, organize
 	return strings.Contains(cfg.CustomSubdirTemplate+cfg.CustomFilenameTemplate, "{scene}")
 }
 
+var extractARIBSubtitlesASSFn = ExtractARIBSubtitlesASS
+
 func captureFromTSBytesInternal(
 	baseDir string,
 	tsBytes []byte,
@@ -2445,7 +2447,7 @@ func captureFromTSBytesInternal(
 	extraVariantsMode string,
 ) (map[string]any, error) {
 	multiMode := NormalizeInstantCaptureMode(extraVariantsMode)
-	if isAuto || burnSubtitles || len(nicoComments) > 0 {
+	if burnSubtitles || len(nicoComments) > 0 {
 		multiMode = "single"
 	}
 	wantExtraSub := multiMode == "with_sub" || multiMode == "with_sub_nico"
@@ -2526,10 +2528,7 @@ func captureFromTSBytesInternal(
 		nicoComments = loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, *liveNicoCaptureAt, probe.Duration)
 	}
 	hasNico := len(nicoComments) > 0
-	upscaleEnabled := cfg.Upscale4K
-	if isAuto {
-		upscaleEnabled = cfg.AutoCaptureUpscale
-	}
+	upscaleEnabled := cfg.Upscale4K || (isAuto && cfg.AutoCaptureUpscale)
 	upscaleScale := NormalizeUpscaleScale(cfg.UpscaleScale)
 	upscaleMethod := NormalizeUpscaleMethod(cfg.UpscaleMethod)
 	cpuScaleMethod := "lanczos"
@@ -2568,36 +2567,40 @@ func captureFromTSBytesInternal(
 	}
 
 	// Pre-fetch ARIB subtitles and live NicoJK comments in parallel with frame extraction.
+	// For auto-capture with black/duplicate/scene fingerprinting, defer extraction until after
+	// the frame passes skip checks so skipped frames stay zero-disk and sub-50ms.
 	var preWg sync.WaitGroup
 	var preRawASS string
 	var preRawASSChecked bool
 	var preLiveNico []NicoComment
 	var preLiveNicoReady bool
-	if (burnSubtitles || wantExtraSub) && sSpec != "" {
-		if probe.SubtitlePID > 0 && !tsHasPacketsForPID(tsBytes, probe.SubtitlePID) {
-			preRawASSChecked = true
-		} else {
-			if _, tsErr := ensureTmpTS(); tsErr != nil {
-				return nil, tsErr
-			}
-			preRawASSChecked = true
-			preWg.Add(1)
-			go func(pr MediaProbe) {
-				defer preWg.Done()
-				if ex, aErr := ExtractARIBSubtitlesASS(pr); aErr == nil {
-					preRawASS = ex
+	if !needAutoFP {
+		if (burnSubtitles || wantExtraSub) && sSpec != "" {
+			if probe.SubtitlePID > 0 && !tsHasPacketsForPID(tsBytes, probe.SubtitlePID) {
+				preRawASSChecked = true
+			} else {
+				if _, tsErr := ensureTmpTS(); tsErr != nil {
+					return nil, tsErr
 				}
-			}(probe)
+				preRawASSChecked = true
+				preWg.Add(1)
+				go func(pr MediaProbe) {
+					defer preWg.Done()
+					if ex, aErr := extractARIBSubtitlesASSFn(pr); aErr == nil {
+						preRawASS = ex
+					}
+				}(probe)
+			}
 		}
-	}
-	if multiMode == "with_sub_nico" && liveNicoCaptureAt != nil {
-		capT := *liveNicoCaptureAt
-		preWg.Add(1)
-		go func(ct time.Time, dur float64) {
-			defer preWg.Done()
-			preLiveNico = loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, ct, dur)
-			preLiveNicoReady = true
-		}(capT, probe.Duration)
+		if multiMode == "with_sub_nico" && liveNicoCaptureAt != nil {
+			capT := *liveNicoCaptureAt
+			preWg.Add(1)
+			go func(ct time.Time, dur float64) {
+				defer preWg.Done()
+				preLiveNico = loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, ct, dur)
+				preLiveNicoReady = true
+			}(capT, probe.Duration)
+		}
 	}
 
 	var workImg *image.NRGBA
@@ -2929,6 +2932,37 @@ func captureFromTSBytesInternal(
 				"elapsedSec": math.Round(time.Since(t0).Seconds()*1000) / 1000,
 			}, nil
 		}
+	}
+
+	if needAutoFP {
+		var postWg sync.WaitGroup
+		if (burnSubtitles || wantExtraSub) && sSpec != "" && !preRawASSChecked {
+			if probe.SubtitlePID > 0 && !tsHasPacketsForPID(tsBytes, probe.SubtitlePID) {
+				preRawASSChecked = true
+			} else {
+				if _, tsErr := ensureTmpTS(); tsErr != nil {
+					return nil, tsErr
+				}
+				preRawASSChecked = true
+				postWg.Add(1)
+				go func(pr MediaProbe) {
+					defer postWg.Done()
+					if ex, aErr := extractARIBSubtitlesASSFn(pr); aErr == nil {
+						preRawASS = ex
+					}
+				}(probe)
+			}
+		}
+		if multiMode == "with_sub_nico" && liveNicoCaptureAt != nil && !preLiveNicoReady {
+			capT := *liveNicoCaptureAt
+			postWg.Add(1)
+			go func(ct time.Time, dur float64) {
+				defer postWg.Done()
+				preLiveNico = loadLiveLocalNicoCommentsAt(baseDir, cfg, channel, event, ct, dur)
+				preLiveNicoReady = true
+			}(capT, probe.Duration)
+		}
+		postWg.Wait()
 	}
 
 	if suppressLogos && workImg != nil {

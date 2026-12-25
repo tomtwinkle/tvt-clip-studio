@@ -29,6 +29,8 @@ type StudioConfig struct {
 	TempDir                    string  `json:"tempDir"`
 	CapturePreset              string  `json:"capturePreset"`
 	AutoCapturePreset          string  `json:"autoCapturePreset"`
+	StillFormat                string  `json:"stillFormat"`
+	StillDeint                 string  `json:"stillDeint"`
 	AutoCaptureIntervalMs      int     `json:"autoCaptureIntervalMs"`
 	AutoCaptureMode            string  `json:"autoCaptureMode"`
 	AutoCaptureSkipDuplicate   bool    `json:"autoCaptureSkipDuplicate"`
@@ -78,6 +80,38 @@ func NormalizeInstantCaptureMode(mode string) string {
 		return m
 	}
 	return "single"
+}
+
+func NormalizeStillFormat(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "webp_lossless":
+		return "webp_lossless"
+	case "webp_q95":
+		return "webp_q95"
+	case "jpg_q98", "jpeg_q98", "jpg", "jpeg":
+		return "jpg_q98"
+	default:
+		return "png"
+	}
+}
+
+func NormalizeStillDeint(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "bwdif30":
+		return "bwdif30"
+	case "bwdif60":
+		return "bwdif60"
+	case "ivtc24":
+		return "ivtc24"
+	case "estdif":
+		return "estdif"
+	case "estdif60":
+		return "estdif60"
+	case "none":
+		return "none"
+	default:
+		return "bwdif"
+	}
 }
 
 func NormalizeUpscaleScale(raw string) string {
@@ -166,6 +200,8 @@ func defaultConfig(baseDir string) StudioConfig {
 		TempDir:                    filepath.Join(baseDir, "Temp"),
 		CapturePreset:              "anime_ai",
 		AutoCapturePreset:          "anime_ai",
+		StillFormat:                "png",
+		StillDeint:                 "bwdif",
 		AutoCaptureIntervalMs:      2000,
 		AutoCaptureMode:            "interval",
 		AutoCaptureSkipDuplicate:   true,
@@ -283,6 +319,12 @@ func LoadIniConfig(baseDir, iniPath string) StudioConfig {
 	}
 	if v := kv["AutoCapturePreset"]; v != "" {
 		cfg.AutoCapturePreset = v
+	}
+	if v, ok := kv["StillFormat"]; ok {
+		cfg.StillFormat = NormalizeStillFormat(v)
+	}
+	if v, ok := kv["StillDeint"]; ok {
+		cfg.StillDeint = NormalizeStillDeint(v)
 	}
 	if v, ok := kv["AutoCaptureIntervalMs"]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -480,7 +522,7 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 	orderedKeys := []string{
 		"RingBufferMB", "MaxRewindMinutes", "DefaultDumpSeconds", "QuickClipSeconds",
 		"StillOutputDir", "GifOutputDir", "ClipOutputDir", "TempDir",
-		"StillCopyClipboard", "CapturePreset", "AutoCapturePreset",
+		"StillCopyClipboard", "CapturePreset", "AutoCapturePreset", "StillFormat", "StillDeint",
 		"AutoCaptureIntervalMs", "AutoCaptureMode",
 		"AutoCaptureSkipDuplicate", "AutoCaptureSkipBlack",
 		"AutoCaptureDuplicateThreshold", "AutoCaptureSceneThreshold", "CaptureDelayMs",
@@ -505,6 +547,8 @@ func SaveIniConfig(baseDir, iniPath string, cfg StudioConfig) error {
 		"StillCopyClipboard":            bool01(cfg.StillCopyClipboard),
 		"CapturePreset":                 cfg.CapturePreset,
 		"AutoCapturePreset":             cfg.AutoCapturePreset,
+		"StillFormat":                   NormalizeStillFormat(cfg.StillFormat),
+		"StillDeint":                    NormalizeStillDeint(cfg.StillDeint),
 		"AutoCaptureIntervalMs":         strconv.Itoa(max(500, min(60000, cfg.AutoCaptureIntervalMs))),
 		"AutoCaptureMode":               cfg.AutoCaptureMode,
 		"AutoCaptureSkipDuplicate":      bool01(cfg.AutoCaptureSkipDuplicate),

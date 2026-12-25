@@ -160,24 +160,60 @@ void test_reload_dynamic_config_clamps() {
     TEST_ASSERT_TRUE(!InstantCaptureNeedsSubtitles(g_cfg.instantCaptureMode));
     TEST_ASSERT_TRUE(!g_instantCaptureMulti.load());
     TEST_ASSERT_EQ(EffectiveInstantCaptureSeconds(g_cfg), 2);
+    TEST_ASSERT_EQ(EffectiveAutoCaptureSeconds(g_cfg), 2);
+    TEST_ASSERT_EQ(g_effectiveCaptureSeconds.load(), 2);
+    TEST_ASSERT_EQ(EffectiveCaptureTimeoutMs(true), static_cast<DWORD>(15000));
+    TEST_ASSERT_EQ(EffectiveCaptureTimeoutMs(false), static_cast<DWORD>(15000));
+
+    auto bumpIniWriteTime = [&](int secOffset) {
+        HANDLE hIni = CreateFileW(ini.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        TEST_ASSERT_TRUE(hIni != INVALID_HANDLE_VALUE);
+        if (hIni != INVALID_HANDLE_VALUE) {
+            FILETIME ft{};
+            GetFileTime(hIni, nullptr, nullptr, &ft);
+            ULARGE_INTEGER uli{};
+            uli.LowPart = ft.dwLowDateTime;
+            uli.HighPart = ft.dwHighDateTime;
+            uli.QuadPart += static_cast<ULONGLONG>(secOffset) * 10000000ULL;
+            ft.dwLowDateTime = uli.LowPart;
+            ft.dwHighDateTime = uli.HighPart;
+            SetFileTime(hIni, nullptr, nullptr, &ft);
+            CloseHandle(hIni);
+        }
+    };
 
     WritePrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"with_sub", ini.c_str());
-    ReloadDynamicConfig();
+    bumpIniWriteTime(2);
+    ReloadDynamicConfigIfChanged();
     TEST_ASSERT_TRUE(InstantCaptureNeedsSubtitles(g_cfg.instantCaptureMode));
     TEST_ASSERT_TRUE(g_instantCaptureMulti.load());
     TEST_ASSERT_EQ(EffectiveInstantCaptureSeconds(g_cfg), 12);
+    TEST_ASSERT_EQ(EffectiveAutoCaptureSeconds(g_cfg), 12);
+    TEST_ASSERT_EQ(g_effectiveCaptureSeconds.load(), 12);
+    TEST_ASSERT_EQ(EffectiveCaptureTimeoutMs(true), static_cast<DWORD>(25000));
+    TEST_ASSERT_EQ(EffectiveCaptureTimeoutMs(false), static_cast<DWORD>(25000));
 
     WritePrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"  WITH_SUB_NICO  ", ini.c_str());
-    ReloadDynamicConfig();
+    WritePrivateProfileStringW(L"Settings", L"AutoCaptureIntervalMs", L"1500", ini.c_str());
+    bumpIniWriteTime(4);
+    ReloadDynamicConfigIfChanged();
     TEST_ASSERT_TRUE(InstantCaptureNeedsSubtitles(g_cfg.instantCaptureMode));
     TEST_ASSERT_TRUE(g_instantCaptureMulti.load());
     TEST_ASSERT_EQ(EffectiveInstantCaptureSeconds(g_cfg), 12);
+    TEST_ASSERT_EQ(EffectiveAutoCaptureSeconds(g_cfg), 12);
+    TEST_ASSERT_EQ(g_effectiveCaptureSeconds.load(), 12);
+    TEST_ASSERT_EQ(g_autoIntervalMs.load(), 1500);
+    TEST_ASSERT_EQ(EffectiveCaptureTimeoutMs(true), static_cast<DWORD>(25000));
 
     WritePrivateProfileStringW(L"Settings", L"InstantCaptureMode", L"bogus", ini.c_str());
-    ReloadDynamicConfig();
+    bumpIniWriteTime(6);
+    ReloadDynamicConfigIfChanged();
     TEST_ASSERT_TRUE(!InstantCaptureNeedsSubtitles(g_cfg.instantCaptureMode));
     TEST_ASSERT_TRUE(!g_instantCaptureMulti.load());
     TEST_ASSERT_EQ(EffectiveInstantCaptureSeconds(g_cfg), 2);
+    TEST_ASSERT_EQ(EffectiveAutoCaptureSeconds(g_cfg), 2);
+    TEST_ASSERT_EQ(g_effectiveCaptureSeconds.load(), 2);
+    TEST_ASSERT_EQ(EffectiveCaptureTimeoutMs(true), static_cast<DWORD>(15000));
 
     RemoveDirRecursive(dir);
 }

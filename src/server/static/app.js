@@ -2308,6 +2308,7 @@
     state.deint = el("deintSelect").value;
     clearClientFrameCache(true);
     saveUiPrefs();
+    setOptionsDirty(true);
     updateOptionSummaries();
     if (state.playing && state.videoStreamActive) {
       startStreamPlay(state.t);
@@ -3069,6 +3070,17 @@
     if (el("cfgCustomSubdirTemplate")) el("cfgCustomSubdirTemplate").value = settings.customSubdirTemplate ?? "{program}\\{episode}";
     if (el("cfgCustomFilenameTemplate")) el("cfgCustomFilenameTemplate").value = settings.customFilenameTemplate || "{date}_{time}_{ms}";
     if (el("cfgCapturePreset")) el("cfgCapturePreset").value = settings.capturePreset || "anime_ai";
+    if (el("stillFormat") && settings.stillFormat) {
+      el("stillFormat").value = normalizeEnum(settings.stillFormat, ["png", "webp_lossless", "webp_q95", "jpg_q98"], "png");
+    }
+    if (el("deintSelect") && settings.stillDeint) {
+      const mappedDeint = settings.stillDeint === "bwdif" ? "bwdif30" : settings.stillDeint;
+      const deintNode = el("deintSelect");
+      if (Array.from(deintNode.options).some((o) => o.value === mappedDeint)) {
+        deintNode.value = mappedDeint;
+        state.deint = mappedDeint;
+      }
+    }
     if (el("cfgCaptureDelayMs")) el("cfgCaptureDelayMs").value = String(settings.captureDelayMs ?? 300);
     if (el("cfgQuickClipSec")) el("cfgQuickClipSec").value = String(settings.quickClipSeconds ?? 30);
     if (el("cfgAutoPreset")) el("cfgAutoPreset").value = settings.autoCapturePreset || "anime_ai";
@@ -3394,6 +3406,7 @@
   ["stillFormat", "stitchSampleFps", "stitchAutoCrop", "gifEncoder", "gifFps", "gifWidth", "gifSpeed", "gifBoomerang", "gifMaxSizeMB", "gifCompressLevel", "gifXCompat", "clipPreset"].forEach((id) => {
     el(id)?.addEventListener("change", () => {
       saveUiPrefs();
+      if (id === "stillFormat") setOptionsDirty(true);
       updateOptionSummaries();
       refreshPathPreview();
     });
@@ -4702,6 +4715,8 @@
         customSubdirTemplate: el("cfgCustomSubdirTemplate").value,
         customFilenameTemplate: el("cfgCustomFilenameTemplate").value,
         capturePreset: capPreset,
+        stillFormat: el("stillFormat")?.value || "png",
+        stillDeint: el("deintSelect")?.value || "bwdif",
         instantCaptureMode: getInstantCaptureMode(),
         captureDelayMs: Number(el("cfgCaptureDelayMs")?.value || 300),
         quickClipSeconds: Number(el("cfgQuickClipSec")?.value || 30),

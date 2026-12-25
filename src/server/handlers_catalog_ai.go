@@ -495,11 +495,24 @@ func (s *StudioServer) registerCatalogAndAIRoutes(mux *http.ServeMux) {
 				}
 			}
 		}
+		prevCapPreset := s.cfg.CapturePreset
+		presetUpdated := false
 		if preset := strings.TrimSpace(jsonStr(body, "capturePreset", "")); preset != "" {
 			s.cfg.CapturePreset = preset
+			presetUpdated = true
 		}
-		if autoPreset := strings.TrimSpace(jsonStr(body, "autoCapturePreset", "")); autoPreset != "" {
-			s.cfg.AutoCapturePreset = autoPreset
+		autoPresetRaw := strings.TrimSpace(jsonStr(body, "autoCapturePreset", ""))
+		if autoPresetRaw != "" {
+			s.cfg.AutoCapturePreset = autoPresetRaw
+		}
+		if presetUpdated && (autoPresetRaw == "" || (autoPresetRaw == prevCapPreset && autoPresetRaw != "inherit")) {
+			s.cfg.AutoCapturePreset = s.cfg.CapturePreset
+		}
+		if _, has := body["stillFormat"]; has {
+			s.cfg.StillFormat = NormalizeStillFormat(jsonStr(body, "stillFormat", s.cfg.StillFormat))
+		}
+		if _, has := body["stillDeint"]; has {
+			s.cfg.StillDeint = NormalizeStillDeint(jsonStr(body, "stillDeint", s.cfg.StillDeint))
 		}
 		if autoMode := strings.TrimSpace(jsonStr(body, "autoCaptureMode", "")); autoMode != "" {
 			s.cfg.AutoCaptureMode = autoMode

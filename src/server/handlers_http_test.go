@@ -327,6 +327,8 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 		"subtitleFontSize":              999,
 		"subtitleBgOpacity":             2.5,
 		"instantCaptureMode":            "with_sub",
+		"stillFormat":                   "webp_q95",
+		"stillDeint":                    "bwdif60",
 		"captureDelayMs":                9999,
 		"quickClipSeconds":              9999,
 		"autoCaptureDuplicateThreshold": 99.0,
@@ -369,6 +371,7 @@ func TestHTTPRoutes_SettingsPersistAndClamp(t *testing.T) {
 
 	reloaded := LoadIniConfig(tmp, iniPath)
 	if reloaded.SubtitleFontSize != 140 || reloaded.SuppressLogos || !reloaded.Upscale4K || reloaded.UpscaleScale != "2x" || reloaded.UpscaleMethod != "realesrgan_x4plus_anime" || !reloaded.AutoCaptureUpscale || !reloaded.StitchUpscale || reloaded.EnableWebCharacterSearch || !reloaded.StillCopyClipboard || reloaded.FolderStructure != "date_program" ||
+		reloaded.StillFormat != "webp_q95" || reloaded.StillDeint != "bwdif60" ||
 		reloaded.CaptureDelayMs != 3000 || reloaded.QuickClipSeconds != 1800 || reloaded.AutoCaptureDuplicateThresh != 50.0 || reloaded.AutoCaptureSceneThresh != 1.0 ||
 		reloaded.SubtitlesDir != filepath.Clean(subDir) || reloaded.NicoCommentsDir != filepath.Clean(nicoDir) || reloaded.AutoFetchNicoComments {
 		t.Errorf("INI reload mismatch: %+v", reloaded)

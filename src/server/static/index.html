@@ -593,7 +593,7 @@
                 <label><input type="checkbox" id="cfgSuppressLogos" checked /> 画面四隅の放送局ロゴ・透かしを自動軽減 (静止画・パノラマ・GIF・動画に適用)</label>
               </div>
               <div class="check-row">
-                <label><input type="checkbox" id="cfgUpscale4K" /> 保存時に静止画をアップスケールする (スタジオ・即座に画像保存 [V] に適用)</label>
+                <label><input type="checkbox" id="cfgUpscale4K" /> 保存時に静止画をアップスケールする (スタジオ・即座に画像保存 [V]・自動連写 [F8]/[F9] に適用)</label>
               </div>
               <div class="form-2col">
                 <div class="form-row">
@@ -649,7 +649,7 @@
               </div>
               <div class="form-2col">
                 <div class="form-row">
-                  <label for="cfgInstantCaptureMode">即座に画像保存の動作 (TVTest64 [V])</label>
+                  <label for="cfgInstantCaptureMode">即座に画像保存・自動連写の動作 ([V] / [F8] / [F9])</label>
                   <select id="cfgInstantCaptureMode">
                     <option value="single" selected>通常のみ (1枚)</option>
                     <option value="with_sub">通常 + 字幕付き (最大2枚 / 字幕なしは1枚)</option>
@@ -870,6 +870,7 @@
               <div class="form-row">
                 <label for="cfgAutoPreset">自動連写の画質補正プリセット</label>
                 <select id="cfgAutoPreset">
+                  <option value="inherit">静止画オプションと同じ (共通設定)</option>
                   <option value="anime_ai">AI アニメ高画質 (Real-ESRGAN)</option>
                   <option value="live_ai">AI 実写高画質 (Real-ESRGAN)</option>
                   <option value="fast_deblock">高速デブロック＋ノイズ除去</option>
@@ -897,7 +898,7 @@
                 <label><input type="checkbox" id="cfgAutoSkipBlack" checked /> 暗転 (黒画面) を自動スキップ</label>
               </div>
               <div class="check-row">
-                <label><input type="checkbox" id="cfgAutoCaptureUpscale" /> 自動連続キャプチャにもアップスケールを適用 (倍率/方式は共通設定を使用)</label>
+                <label><input type="checkbox" id="cfgAutoCaptureUpscale" /> 自動連続キャプチャにもアップスケールを適用 (静止画オプションのアップスケールON時も自動適用)</label>
               </div>
               <div class="form-2col">
                 <div class="form-row">
