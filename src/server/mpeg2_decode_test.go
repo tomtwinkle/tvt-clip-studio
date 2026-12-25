@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"image/png"
 	"math"
 	"os"
 	"os/exec"
@@ -375,6 +376,90 @@ func TestPureGoBWDIF_MatchesFFmpeg(t *testing.T) {
 					t.Fatalf("bwdif PSNR too low (%.2f dB < 42.0 dB): Y=%.2f U=%.2f V=%.2f", bestPSNR, yP, uP, vP)
 				}
 				putPooledYUV420p(bufPtr)
+			}
+		})
+	}
+}
+
+func TestCaptureFromTSBytes_PureGoNoFFmpeg(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	tsPath := filepath.Join(dir, "sample.ts")
+	mk := exec.Command(ffmpegExe(), "-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=1440x1080:rate=29.97:duration=4",
+		"-c:v", "mpeg2video", "-b:v", "10000k", "-bf", "2",
+		"-flags", "+ilme+ildct", "-top", "1",
+		"-alternate_scan", "1", "-non_linear_quant", "1", "-qmax", "28", "-intra_vlc", "1",
+		"-aspect", "16:9", "-f", "mpegts", tsPath)
+	hideCmdWindow(mk)
+	if out, err := mk.CombinedOutput(); err != nil {
+		t.Fatalf("generate TS failed: %v %s", err, string(out))
+	}
+	tsBytes, err := os.ReadFile(tsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hide ffmpeg from PATH so captureFromTSBytesInternal MUST succeed purely in Go
+	// without spawning ffmpeg.exe or writing a temp TS file.
+	origPath := os.Getenv("PATH")
+	origFF := os.Getenv("TVTCLIP_FFMPEG")
+	origFP := os.Getenv("TVTCLIP_FFPROBE")
+	t.Cleanup(func() {
+		_ = os.Setenv("PATH", origPath)
+		_ = os.Setenv("TVTCLIP_FFMPEG", origFF)
+		_ = os.Setenv("TVTCLIP_FFPROBE", origFP)
+	})
+	_ = os.Setenv("PATH", dir)
+	_ = os.Setenv("TVTCLIP_FFMPEG", filepath.Join(dir, "nonexistent_ffmpeg.exe"))
+	_ = os.Setenv("TVTCLIP_FFPROBE", filepath.Join(dir, "nonexistent_ffprobe.exe"))
+
+	for _, deint := range []string{"bwdif", "none"} {
+		t.Run("deint_"+deint, func(t *testing.T) {
+			baseDir := t.TempDir()
+			cfg := defaultConfig(baseDir)
+			cfg.StillOutputDir = filepath.Join(baseDir, "out")
+			cfg.TempDir = filepath.Join(baseDir, "tmp")
+			cfg.CapturePreset = "pure"
+			cfg.SuppressLogos = false
+			cfg.EmbedSearchMetadata = true
+			cfg.AutoLocalAIMetadata = false
+			cfg.CaptureDelayMs = 400
+			cfg.Upscale4K = false
+			cfg.InstantCaptureMode = "single"
+			_ = os.MkdirAll(cfg.StillOutputDir, 0755)
+			_ = os.MkdirAll(cfg.TempDir, 0755)
+
+			res, cErr := captureFromTSBytesInternal(
+				baseDir, tsBytes, cfg, "SAMPLE CH", "Sample Show #01",
+				0, 0, 0, "pure", deint, "png", nil,
+				false, false, false, false, "interval",
+				"", nil, "", nil, true, nil, "single",
+			)
+			if cErr != nil {
+				t.Fatalf("pure-Go capture failed without ffmpeg (deint=%s): %v", deint, cErr)
+			}
+			// Verify no temp TS/workdir files were leaked or created.
+			if entries, rdErr := os.ReadDir(cfg.TempDir); rdErr == nil && len(entries) != 0 {
+				t.Fatalf("expected empty TempDir for pure-Go path, got %d entries", len(entries))
+			}
+			outPath, _ := res["path"].(string)
+			diskPath := outPath
+			if _, stErr := os.Stat(diskPath); stErr != nil {
+				diskPath = withTempPrefix(outPath)
+			}
+			raw, rErr := os.ReadFile(diskPath)
+			if rErr != nil {
+				t.Fatalf("read output PNG %s: %v", diskPath, rErr)
+			}
+			im, dErr := png.Decode(bytes.NewReader(raw))
+			if dErr != nil {
+				t.Fatalf("decode output PNG: %v", dErr)
+			}
+			if im.Bounds().Dx() != 1920 || im.Bounds().Dy() != 1080 {
+				t.Fatalf("unexpected PNG dims %dx%d", im.Bounds().Dx(), im.Bounds().Dy())
 			}
 		})
 	}

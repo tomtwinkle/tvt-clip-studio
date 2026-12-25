@@ -2105,6 +2105,86 @@ func retryCleanStillFrameYUVPipe(
 	return nil, targetT, false
 }
 
+func canUsePureGoMPEG2(preset, deintMode string, probe MediaProbe, dstW, dstH int) bool {
+	return probe.Codec == "mpeg2video" &&
+		probe.VideoPID > 0 &&
+		probe.StartTime >= 0 &&
+		preset == "pure" &&
+		(deintMode == "bwdif" || deintMode == "bwdif30" || deintMode == "bwdif60" || deintMode == "none") &&
+		canUseNativeYUVPipe(preset, probe, dstW, dstH)
+}
+
+func releaseMPEG2FrameSet(prev, curr, next *mpeg2YUVFrame) {
+	if curr != nil {
+		putMPEG2Frame(curr)
+	}
+	if prev != nil && prev != curr {
+		putMPEG2Frame(prev)
+	}
+	if next != nil && next != curr && next != prev {
+		putMPEG2Frame(next)
+	}
+}
+
+func decodeStillFramePureGoMPEG2Into(
+	tsBytes []byte,
+	probe MediaProbe,
+	targetT float64,
+	deintMode string,
+	dstW, dstH int,
+	scaleMethod string,
+	dstBuf *image.NRGBA,
+) (*image.NRGBA, float64, error) {
+	firstVidPTS := int64(math.Round(probe.StartTime * 90000.0))
+	vidOffset := 0.0
+	if probe.FormatStartTime > 0.001 && probe.StartTime > probe.FormatStartTime && probe.StartTime-probe.FormatStartTime < 30.0 {
+		vidOffset = probe.StartTime - probe.FormatStartTime
+	}
+	vidTargetT := math.Max(0, targetT-vidOffset)
+	needNeighbors := deintMode != "none"
+	prev, curr, next, gotT, err := decodeMPEG2FrameSetFromTS(tsBytes, probe.VideoPID, firstVidPTS, vidTargetT, needNeighbors)
+	if err != nil {
+		return nil, targetT, err
+	}
+	if curr.dispW != probe.SrcWidth || curr.dispH != probe.SrcHeight {
+		releaseMPEG2FrameSet(prev, curr, next)
+		return nil, targetT, errMPEG2Unsupported
+	}
+	yuvPtr, yuv := getPooledYUV420p(curr.dispW, curr.dispH)
+	if needNeighbors {
+		bwdifDeinterlaceYUV420pInto(yuv, prev, curr, next)
+	} else {
+		packMPEG2FrameToYUV420pInto(yuv, curr)
+	}
+	releaseMPEG2FrameSet(prev, curr, next)
+	img, scErr := convertYUV420pBT709ToNRGBAScaledInto(yuv, probe.SrcWidth, probe.SrcHeight, dstW, dstH, scaleMethod, dstBuf)
+	putPooledYUV420p(yuvPtr)
+	if scErr != nil {
+		return nil, targetT, scErr
+	}
+	return img, gotT + vidOffset, nil
+}
+
+func retryCleanStillFramePureGoMPEG2(
+	tsBytes []byte,
+	probe MediaProbe,
+	targetT float64,
+	deintMode string,
+	dstW, dstH int,
+	scaleMethod string,
+) (*image.NRGBA, float64, bool) {
+	for _, rt := range buildCleanRetryOffsets(targetT, probe.Duration) {
+		cand, rT, rErr := decodeStillFramePureGoMPEG2Into(tsBytes, probe, rt, deintMode, dstW, dstH, scaleMethod, nil)
+		if rErr != nil || cand == nil {
+			continue
+		}
+		if !isCorruptConcealedFrame(cand) {
+			return cand, rT, true
+		}
+	}
+	return nil, targetT, false
+}
+
 func retryCleanStillFrame(workDir string, probe MediaProbe, targetT float64, filterChain string, withPTS bool) (*image.NRGBA, []byte, float64, bool) {
 	retryPNG := filepath.Join(workDir, "retry_clean.png")
 	defer os.Remove(retryPNG)
@@ -2380,31 +2460,46 @@ func captureFromTSBytesInternal(
 		fmtName = "png"
 	}
 
-	_ = os.MkdirAll(cfg.TempDir, 0755)
-	tf, err := os.CreateTemp(cfg.TempDir, "tvtlive_*.ts")
-	if err != nil {
-		return nil, err
-	}
-	tmpTS := tf.Name()
-	_, wErr := tf.Write(tsBytes)
-	_ = tf.Close()
+	var tmpTS string
 	keepTmpTS := false
 	defer func() {
-		if !keepTmpTS {
+		if tmpTS != "" && !keepTmpTS {
 			_ = os.Remove(tmpTS)
 		}
 	}()
-	if wErr != nil {
-		return nil, wErr
+	var probe MediaProbe
+	ensureTmpTS := func() (string, error) {
+		if tmpTS != "" {
+			return tmpTS, nil
+		}
+		_ = os.MkdirAll(cfg.TempDir, 0755)
+		tf, cErr := os.CreateTemp(cfg.TempDir, "tvtlive_*.ts")
+		if cErr != nil {
+			return "", cErr
+		}
+		name := tf.Name()
+		_, wErr := tf.Write(tsBytes)
+		_ = tf.Close()
+		if wErr != nil {
+			_ = os.Remove(name)
+			return "", wErr
+		}
+		tmpTS = name
+		probe.Path = name
+		return tmpTS, nil
 	}
 
-	var probe MediaProbe
 	var fastOK bool
-	if probe, fastOK = ProbeTSBytesFast(tsBytes, tmpTS, serviceID, videoPID, subtitlePID); !fastOK {
+	var err error
+	if probe, fastOK = ProbeTSBytesFast(tsBytes, "", serviceID, videoPID, subtitlePID); !fastOK {
+		tsPath, tsErr := ensureTmpTS()
+		if tsErr != nil {
+			return nil, tsErr
+		}
 		if burnSubtitles || wantExtraSub {
-			probe, err = ProbeMedia(tmpTS, serviceID, videoPID)
+			probe, err = ProbeMedia(tsPath, serviceID, videoPID)
 		} else {
-			probe, err = ProbeMediaFast(tmpTS, serviceID, videoPID)
+			probe, err = ProbeMediaFast(tsPath, serviceID, videoPID)
 		}
 		if err != nil {
 			return nil, err
@@ -2482,6 +2577,9 @@ func captureFromTSBytesInternal(
 		if probe.SubtitlePID > 0 && !tsHasPacketsForPID(tsBytes, probe.SubtitlePID) {
 			preRawASSChecked = true
 		} else {
+			if _, tsErr := ensureTmpTS(); tsErr != nil {
+				return nil, tsErr
+			}
 			preRawASSChecked = true
 			preWg.Add(1)
 			go func(pr MediaProbe) {
@@ -2521,7 +2619,39 @@ func captureFromTSBytesInternal(
 	if burnSubtitles && sSpec != "" {
 		chainCPU := buildStillFilterChainWithMethod(preset, deintMode, targetW, targetH, false, cpuScaleMethod)
 		yuvOK := false
-		if canUseNativeYUVPipe(preset, probe, targetW, targetH) {
+		if canUsePureGoMPEG2(preset, deintMode, probe, targetW, targetH) {
+			var dstBuf *image.NRGBA
+			if !copyClipboard {
+				dstBuf, pooledPix = getPooledNRGBA(targetW, targetH)
+			}
+			if pImg, pT, pErr := decodeStillFramePureGoMPEG2Into(tsBytes, probe, targetT, deintMode, targetW, targetH, cpuScaleMethod, dstBuf); pErr == nil && pImg != nil {
+				if isCorruptConcealedFrame(pImg) {
+					if cImg, cT, ok := retryCleanStillFramePureGoMPEG2(tsBytes, probe, targetT, deintMode, targetW, targetH, cpuScaleMethod); ok {
+						if pooledPix != nil {
+							putPooledNRGBA(pooledPix)
+							pooledPix = nil
+						}
+						logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", pT, cT)
+						workImg, rawPNG, modified, actualSubT, extractedT = cImg, nil, true, cT, cT
+						yuvOK = true
+					} else if pooledPix != nil {
+						putPooledNRGBA(pooledPix)
+						pooledPix = nil
+					}
+				} else {
+					workImg, rawPNG, modified, actualSubT, extractedT = pImg, nil, true, pT, pT
+					yuvOK = true
+				}
+			} else if pooledPix != nil {
+				putPooledNRGBA(pooledPix)
+				pooledPix = nil
+			}
+		}
+		if !yuvOK && canUseNativeYUVPipe(preset, probe, targetW, targetH) {
+			if _, tsErr := ensureTmpTS(); tsErr != nil {
+				preWg.Wait()
+				return nil, tsErr
+			}
 			preChain := buildStillPreScaleFilterChain(preset, deintMode)
 			var dstBuf *image.NRGBA
 			if !copyClipboard {
@@ -2542,6 +2672,10 @@ func captureFromTSBytesInternal(
 			}
 		}
 		if !yuvOK {
+			if _, tsErr := ensureTmpTS(); tsErr != nil {
+				preWg.Wait()
+				return nil, tsErr
+			}
 			wd, wdErr := ensureTmpWorkDir()
 			if wdErr != nil {
 				preWg.Wait()
@@ -2577,6 +2711,10 @@ func captureFromTSBytesInternal(
 	} else {
 		syncAI := useAI && !asyncEnhance && !needAutoFP
 		if syncAI {
+			if _, tsErr := ensureTmpTS(); tsErr != nil {
+				preWg.Wait()
+				return nil, tsErr
+			}
 			wd, wdErr := ensureTmpWorkDir()
 			if wdErr != nil {
 				preWg.Wait()
@@ -2628,7 +2766,39 @@ func captureFromTSBytesInternal(
 			}
 			withPTS := wantExtraSub && sSpec != ""
 			yuvOK := false
-			if canUseNativeYUVPipe(cpuPreset, probe, targetW, targetH) {
+			if canUsePureGoMPEG2(cpuPreset, deintMode, probe, targetW, targetH) {
+				var dstBuf *image.NRGBA
+				if !copyClipboard {
+					dstBuf, pooledPix = getPooledNRGBA(targetW, targetH)
+				}
+				if pImg, pT, pErr := decodeStillFramePureGoMPEG2Into(tsBytes, probe, targetT, deintMode, targetW, targetH, cpuScaleMethod, dstBuf); pErr == nil && pImg != nil {
+					if isCorruptConcealedFrame(pImg) {
+						if cImg, cT, ok := retryCleanStillFramePureGoMPEG2(tsBytes, probe, targetT, deintMode, targetW, targetH, cpuScaleMethod); ok {
+							if pooledPix != nil {
+								putPooledNRGBA(pooledPix)
+								pooledPix = nil
+							}
+							logMsg("[capture-guard] Replaced concealed live frame (t=%.3fs -> %.3fs)", pT, cT)
+							workImg, rawPNG, modified, extractedT, actualSubT = cImg, nil, true, cT, cT
+							yuvOK = true
+						} else if pooledPix != nil {
+							putPooledNRGBA(pooledPix)
+							pooledPix = nil
+						}
+					} else {
+						workImg, rawPNG, modified, extractedT, actualSubT = pImg, nil, true, pT, pT
+						yuvOK = true
+					}
+				} else if pooledPix != nil {
+					putPooledNRGBA(pooledPix)
+					pooledPix = nil
+				}
+			}
+			if !yuvOK && canUseNativeYUVPipe(cpuPreset, probe, targetW, targetH) {
+				if _, tsErr := ensureTmpTS(); tsErr != nil {
+					preWg.Wait()
+					return nil, tsErr
+				}
 				preChain := buildStillPreScaleFilterChain(cpuPreset, deintMode)
 				var dstBuf *image.NRGBA
 				if !copyClipboard {
@@ -2649,6 +2819,10 @@ func captureFromTSBytesInternal(
 				}
 			}
 			if !yuvOK {
+				if _, tsErr := ensureTmpTS(); tsErr != nil {
+					preWg.Wait()
+					return nil, tsErr
+				}
 				wd, wdErr := ensureTmpWorkDir()
 				if wdErr != nil {
 					preWg.Wait()
@@ -2781,6 +2955,9 @@ func captureFromTSBytesInternal(
 		if preRawASSChecked {
 			aribASS = BuildShiftedARIBASSFromRaw(preRawASS, probe, cfg, actualSubT, actualSubT, targetW, targetH)
 		} else {
+			if _, tsErr := ensureTmpTS(); tsErr != nil {
+				return nil, tsErr
+			}
 			aribASS = BuildShiftedARIBASS(probe, cfg, actualSubT, actualSubT, targetW, targetH)
 		}
 	}
@@ -3050,6 +3227,15 @@ func captureFromTSBytesInternal(
 		}
 	}
 	if wantExtraSub && baseCleanImg != nil {
+		if !preRawASSChecked && sSpec != "" {
+			if _, tsErr := ensureTmpTS(); tsErr != nil {
+				if canOverlapClean {
+					cleanWg.Wait()
+					cleanStarted = false
+				}
+				return nil, tsErr
+			}
+		}
 		varWd, varWdErr := ensureTmpWorkDir()
 		if varWdErr != nil {
 			if canOverlapClean {
@@ -3101,6 +3287,9 @@ func captureFromTSBytesInternal(
 	}
 
 	if asyncEnhance {
+		if _, tsErr := ensureTmpTS(); tsErr != nil {
+			return nil, tsErr
+		}
 		keepTmpTS = true
 		enhT := extractedT
 		if wantExtraSub {
